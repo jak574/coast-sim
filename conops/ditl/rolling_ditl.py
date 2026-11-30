@@ -939,40 +939,65 @@ class RollingHorizonDITL(DITL):
             incumbent = self._seed_plan(start, horizon_end, self.plan)
             if incumbent.entries:
                 options["additional_start_plans"] = (incumbent,)
-        reserved_activities = {
-            e.obsid for e in leading if e.obstype == ObsType.ACTIVITY
-        }
+        # The first committed fragment fixes when an activity actually started.
+        activity_starts: dict[int, float] = {}
+        for entry in leading:
+            if entry_obstype(entry) == ObsType.ACTIVITY:
+                obsid = int(entry.obsid)
+                began = float(
+                    entry.activity_hold_begin
+                    if entry.activity_hold_begin is not None
+                    else entry.begin
+                )
+                activity_starts[obsid] = min(activity_starts.get(obsid, began), began)
+        activity_holds: dict[int, tuple[float, float]] = {}
         activities = []
-        holds = sorted(
-            (
-                e.activity_hold_begin
-                if e.activity_hold_begin is not None
-                else float(e.begin),
-                float(e.end),
-            )
-            for e in leading
-            if e.obstype == ObsType.ACTIVITY
-        )
         for activity in self.activities:
-            if activity.obsid in reserved_activities:
-                continue
-            if activity.skippable and activity.latest_start < start:
+            assert activity.obsid is not None
+            actual_start = activity_starts.get(activity.obsid)
+            if activity.begin < self.ustart:
+                assumed = activity.hold_start_for_run(self.ustart)
+                if assumed < self.ustart and actual_start is None:
+                    actual_start = assumed
+            if (
+                activity.skippable
+                and actual_start is None
+                and activity.latest_start < start
+            ):
                 # Its start window closed without the activity being
                 # committed: an earlier plan skipped it, its instrument not
                 # being in use. It is not offered again, since it could no
                 # longer be reserved.
                 continue
-            begin = activity.begin
-            # A hold due during another activity follows that activity, even
-            # when its predecessor was committed by an earlier horizon.
-            # Keep its full duration and add its data only when it starts.
-            for hold_begin, hold_end in holds:
-                if hold_begin <= begin < hold_end:
-                    begin = hold_end
-            if begin != activity.begin:
-                activity = activity.model_copy(update={"begin": begin})
-            if activity.latest_start + activity.duration_seconds > start:
-                activities.append(activity)
+            begin = max(start, activity.begin)
+            # A queued request still needs its full duration, even if overdue.
+            duration = activity.duration_seconds
+            if actual_start is not None:
+                duration -= begin - actual_start
+            if duration <= 0:
+                continue  # Already completed by the committed entries.
+            if actual_start is not None:
+                activity_holds[activity.obsid] = (
+                    actual_start,
+                    actual_start + activity.duration_seconds,
+                )
+            partial_open = (
+                activity.begin < self.ustart <= activity.latest_start
+                and actual_start is None
+            )
+            activities.append(
+                activity.model_copy(
+                    update={
+                        "begin": begin,
+                        "duration_seconds": duration,
+                        # Data is added once, when the activity first starts.
+                        "data_gb": activity.data_gb if actual_start is None else 0.0,
+                        "slide_seconds": 0.0
+                        if partial_open
+                        else max(0.0, activity.latest_start - begin),
+                    }
+                )
+            )
         scheduler = self.scheduler(
             self.config,
             # Finished and held targets too: the scheduler does not place
@@ -1000,6 +1025,10 @@ class RollingHorizonDITL(DITL):
             **options,  # type: ignore[arg-type]
         )
         entries = scheduler.schedule().entries
+        for entry in entries:
+            hold = activity_holds.get(int(entry.obsid))
+            if entry_obstype(entry) == ObsType.ACTIVITY and hold is not None:
+                entry.activity_hold_begin, entry.activity_hold_end = hold
         self._last_plan = _PlanSummary.of(scheduler, self._last_seed_entries)
         # Rejected candidate plans can also have a load-dependent search.
         # Keep every attempt's endings even if an earlier plan is selected.

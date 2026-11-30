@@ -3011,9 +3011,7 @@ class PriorityScheduler:
                 # The target's own windows, computed once and kept with
                 # it from plan to plan: a candidate at its pointing, or
                 # along its track, has the same.
-                if not target.windows or target._visibility_key is not None:
-                    # A caller may have queried only part of this target's span.
-                    # The planner needs complete coverage for its existing API.
+                if not target.windows:
                     target.visibility()
                 windows = [list(w) for w in target.windows]
             else:
@@ -3279,7 +3277,10 @@ class PriorityScheduler:
             ):
                 if (
                     self.ctx.first_hold_violation(
-                        target, block.ready, self.ctx.ceil_step(block.end), mode
+                        target,
+                        block.ready,
+                        self.ctx.ceil_step(self._required_hold_end(block)),
+                        mode,
                     )
                     is not None
                 ):
@@ -3429,7 +3430,10 @@ class PriorityScheduler:
             if wait_violation is None:
                 mode = block.entry.activity_mode
                 wait_violation = self.ctx.first_hold_violation(
-                    target, block.ready, self.ctx.ceil_step(block.end), mode
+                    target,
+                    block.ready,
+                    self.ctx.ceil_step(self._required_hold_end(block)),
+                    mode,
                 )
         elif block.is_charge:
             # A following block holds the attitude it is given through its
@@ -3744,7 +3748,10 @@ class PriorityScheduler:
             self._settle_block(block, previous.end if previous is not None else None)
             mode = block.entry.activity_mode
             violation = self.ctx.first_hold_violation(
-                block.attitude_out, block.ready, self.ctx.ceil_step(block.end), mode
+                block.attitude_out,
+                block.ready,
+                self.ctx.ceil_step(self._required_hold_end(block)),
+                mode,
             )
             if block.arrival > block.ready or violation is not None:
                 activity = block.activity or self._known_activity(
@@ -3790,14 +3797,17 @@ class PriorityScheduler:
         block.entry.activity_hold_begin = begin
         block.entry.activity_hold_end = begin + activity.duration_seconds
 
-    def _activity_end(self, activity: ScheduledActivity, begin: float) -> float:
-        """Keep a reserved activity whole across an internal planning cutoff.
+    def _required_hold_end(self, block: _Block) -> float:
+        """Validate the whole reservation, even when this horizon exports a fragment."""
+        held_end = block.entry.activity_hold_end
+        end = block.end if held_end is None else max(block.end, held_end)
+        return min(end, self.ctx.simulation_end.timestamp(), self.ctx.ephem_end)
 
-        Its tail is committed with it by a rolling run. Only the physical run
-        and the ephemeris limit how far that hold can be executed and checked.
-        """
+    def _activity_end(self, activity: ScheduledActivity, begin: float) -> float:
+        """Reserve the activity's fragment inside this horizon."""
         return min(
             begin + activity.duration_seconds,
+            self.ctx.uend,
             self.ctx.simulation_end.timestamp(),
             self.ctx.ephem_end,
         )
@@ -3919,7 +3929,9 @@ class PriorityScheduler:
                 )
                 block.entry.end = block.end
                 try:
-                    for pose in self.ctx.activity_attitudes(activity, trial, block.end):
+                    for pose in self.ctx.activity_attitudes(
+                        activity, trial, self._required_hold_end(block)
+                    ):
                         block.attitude_in = block.attitude_out = pose
                         block.entry.ra, block.entry.dec, block.entry.roll = pose
                         if self._insert_fixed(block):

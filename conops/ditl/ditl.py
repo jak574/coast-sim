@@ -991,7 +991,9 @@ class DITL(DITLMixin, DITLStats):
             and utime >= entry.activity_hold_begin
         ):
             self.acs.begin_activity_hold()
-        resumed = entry.activity_resumed or entry.activity_hold_begin < self.ustart
+        resumed = entry.activity_resumed or entry.activity_hold_begin < max(
+            float(entry.begin), self.ustart
+        )
         entry.begin = max(float(entry.begin), self.ustart)
         entry.end = min(float(entry.end), self.uend)
         if resumed:

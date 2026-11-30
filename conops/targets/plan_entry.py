@@ -443,9 +443,6 @@ class PlanEntry(BaseModel):
     _frame_axes: (
         tuple[tuple[float, float, float], tuple[float, float, float]] | None
     ) = PrivateAttr(default=None)
-    _visibility_key: tuple[object, ...] | None = PrivateAttr(default=None)
-    _visibility_spans: list[tuple[float, float]] = PrivateAttr(default_factory=list)
-    _bounded_windows: list[list[float]] = PrivateAttr(default_factory=list)
 
     def __deepcopy__(self, memo: dict[int, object] | None = None) -> PlanEntry:
         """Copy request constraints without their native evaluation caches."""
@@ -1138,107 +1135,14 @@ class PlanEntry(BaseModel):
             return combined
         return combined | telescope_constraint
 
-    def visibility(
-        self,
-        *,
-        begin: float | int | str | datetime | None = None,
-        end: float | int | str | datetime | None = None,
-    ) -> int:
-        """Compute visibility over the ephemeris, or only a requested interval.
-
-        Bounded calls accumulate known windows on this entry. Wider/later calls
-        extend coverage; changes to geometry, track, roll or configuration
-        invalidate it. Omitting both bounds retains the whole-ephemeris API.
-        Evaluations use the original grid with adjacent samples so interval
-        boundaries agree with clipping a whole-window evaluation.
-        """
-        if begin is None and end is None:
-            self._visibility_key = None
-            self._visibility_spans = []
-            self._bounded_windows = []
-            return self._evaluate_visibility()
-        assert self.ephem is not None and self.config is not None
-        assert self.constraint is not None
-        timestamps = list(self.ephem.timestamp)
-        grid = [float(t.timestamp()) for t in timestamps]
-        if not grid:
-            raise ValueError("Cannot calculate visibility on an empty ephemeris")
-        first = grid[0] if begin is None else unixtime_from(begin)
-        last = grid[-1] if end is None else unixtime_from(end)
-        if not np.isfinite(first) or not np.isfinite(last) or first > last:
-            raise ValueError("Visibility bounds must be finite and begin <= end")
-        first, last = max(first, grid[0]), min(last, grid[-1])
-        key = (
-            id(self.ephem),
-            len(grid),
-            grid[0],
-            grid[-1],
-            self.ra,
-            self.dec,
-            self.roll,
-            self.instrument_name,
-            self.obsid,
-            tuple((p.utime, p.ra, p.dec) for p in self.track),
-            sha256(self.config.model_dump_json().encode()).digest(),
-            sha256(self.constraint.model_dump_json().encode()).digest(),
-            self.own_constraints_key(),
-        )
-        if key != self._visibility_key:
-            self._visibility_key = key
-            self._visibility_spans = []
-            self._bounded_windows = []
-        for missing_begin, missing_end in self._uncovered_visibility(first, last):
-            left = max(0, bisect_left(grid, missing_begin) - 1)
-            right = min(len(grid), bisect_right(grid, missing_end) + 1)
-            self._evaluate_visibility(timestamps[left:right])
-            clipped = [
-                [max(a, missing_begin), min(b, missing_end)]
-                for a, b in self.windows
-                if a <= missing_end and b >= missing_begin
-            ]
-            self._bounded_windows = self._merge_visibility(
-                [*self._bounded_windows, *clipped]
-            )
-            self._visibility_spans = [
-                (w[0], w[1])
-                for w in self._merge_visibility(
-                    [*self._visibility_spans, (missing_begin, missing_end)]
-                )
-            ]
-        self.windows = [list(w) for w in self._bounded_windows]
+    def visibility(self) -> int:
+        """Calculate the visibility windows over the whole ephemeris range and
+        store them on :attr:`windows`."""
+        self.windows = [
+            list(window)
+            for window in self.observing_windows(self._visibility_windows())
+        ]
         return 0
-
-    def _uncovered_visibility(
-        self, begin: float, end: float
-    ) -> list[tuple[float, float]]:
-        """Intervals whose visibility is unknown, including shared endpoints.
-
-        Each missing interval is evaluated with its original-grid halo. Shared
-        endpoints preserve transitions when its windows join the cached ones.
-        """
-        if begin > end:
-            return []
-        if begin == end:
-            return (
-                []
-                if any(a <= begin <= b for a, b in self._visibility_spans)
-                else [(begin, end)]
-            )
-        missing = []
-        cursor = begin
-        for first, last in self._visibility_spans:
-            if last < cursor:
-                continue
-            if first > end:
-                break
-            if cursor < first:
-                missing.append((cursor, first))
-            cursor = max(cursor, last)
-            if cursor >= end:
-                break
-        if cursor < end:
-            missing.append((cursor, end))
-        return missing
 
     def visibility_in(
         self,
@@ -1246,7 +1150,7 @@ class PlanEntry(BaseModel):
         end: float | int | str | datetime,
     ) -> list[list[float]]:
         """Visibility windows within ``[begin, end]`` only, leaving
-        :attr:`windows` and the windows already known untouched.
+        :attr:`windows` untouched.
 
         Only the ephemeris samples inside the interval, plus one sample of halo
         on each side, are evaluated, so the result equals the whole-ephemeris
@@ -1261,28 +1165,18 @@ class PlanEntry(BaseModel):
         grid = [t.timestamp() for t in times]
         left = max(0, bisect_left(grid, first) - 1)
         right = min(len(grid), bisect_right(grid, last) + 1)
-        held = self.windows
-        try:
-            self._evaluate_visibility(times[left:right])
-            found = self.windows
-        finally:
-            self.windows = held
         return [
-            [max(a, first), min(b, last)] for a, b in found if a <= last and b >= first
+            [max(a, first), min(b, last)]
+            for a, b in self.observing_windows(
+                self._visibility_windows(times[left:right])
+            )
+            if a <= last and b >= first
         ]
 
-    @staticmethod
-    def _merge_visibility(windows: Sequence[Sequence[float]]) -> list[list[float]]:
-        merged: list[list[float]] = []
-        for begin, end in sorted(windows, key=lambda w: (w[0], w[1])):
-            if merged and begin <= merged[-1][1]:
-                merged[-1][1] = max(merged[-1][1], end)
-            else:
-                merged.append([begin, end])
-        return merged
-
-    def _evaluate_visibility(self, times: list[datetime] | None = None) -> int:
-        """Evaluate original grid samples; bounded callers provide a grid halo."""
+    def _visibility_windows(
+        self, times: list[datetime] | None = None
+    ) -> list[list[float]]:
+        """Windows over the whole ephemeris, or over the given grid samples."""
         assert self.config is not None, "Config must be set to calculate visibility"
         assert self.config.constraint is not None, (
             "Constraint must be set to calculate visibility"
@@ -1293,18 +1187,9 @@ class PlanEntry(BaseModel):
         assert self.constraint is not None, (
             "Constraint must be set to calculate visibility"
         )
-        if times is not None:
-            # A bounded cache miss can follow configuration mutation. Rebuild
-            # composite trees and the backend rather than reuse their old geometry.
-            self.constraint.invalidate_combined_constraint_cache()
         # The mission's constraint, or this entry's own in its place.
         constraint = self.observing_constraint()
         assert constraint is not None
-        if times is not None:
-            constraint.invalidate_combined_constraint_cache()
-            telescope = self.science_telescope()
-            if telescope is not None and telescope.constraint is not None:
-                telescope.constraint.invalidate_combined_constraint_cache()
         if self.uses_mounted_attitude():
             # Visibility belongs to the selected science line of sight. Physical
             # bus hardware constraints are checked after a concrete instrument
@@ -1333,25 +1218,19 @@ class PlanEntry(BaseModel):
             combined_constraint = constraint.constraint
             effective_roll = self.roll
 
-        if times is not None and combined_constraint is not None:
-            combined_constraint = CombinedConstraintConfig.validate_json(
-                combined_constraint.model_dump_json()
-            )
-
         if combined_constraint is None:
-            self.windows = [
+            return [
                 [
                     float((times[0] if times else self.ephem.begin).timestamp()),
                     float((times[-1] if times else self.ephem.end).timestamp()),
                 ]
             ]
-            self.windows = [list(w) for w in self.observing_windows(self.windows)]
-            return 0
 
         if self.track:
             # A moving target: the constraint along its track, resampled on
             # the ephemeris grid, which the moving-body evaluation wants.
-            times = list(self.ephem.timestamp) if times is None else times
+            if times is None:
+                times = list(self.ephem.timestamp)
             ras, decs = positions_along(
                 self.track, [float(t.timestamp()) for t in times]
             )
@@ -1362,37 +1241,22 @@ class PlanEntry(BaseModel):
                 times=times,
                 target_roll=effective_roll,
             )
-            self.windows = [
+            return [
                 [v.start_time.timestamp(), v.end_time.timestamp()]
                 for v in moving.visibility
             ]
-            self.windows = [list(w) for w in self.observing_windows(self.windows)]
-            return 0
 
-        if times is None:
-            in_constraint = combined_constraint.evaluate(
-                ephemeris=self.ephem,
-                target_ra=self.ra,  # already in degrees
-                target_dec=self.dec,
-                target_roll=effective_roll,
-            )
-        else:
-            in_constraint = combined_constraint.evaluate(
-                ephemeris=self.ephem,
-                target_ra=self.ra,
-                target_dec=self.dec,
-                target_roll=effective_roll,
-                times=times,
-            )
-        # Construct the visibility windows
-
-        self.windows = [
+        in_constraint = combined_constraint.evaluate(
+            ephemeris=self.ephem,
+            target_ra=self.ra,  # already in degrees
+            target_dec=self.dec,
+            target_roll=effective_roll,
+            times=times,
+        )
+        return [
             [v.start_time.timestamp(), v.end_time.timestamp()]
             for v in in_constraint.visibility
         ]
-
-        self.windows = [list(w) for w in self.observing_windows(self.windows)]
-        return 0
 
     def visible(self, begin: float, end: float) -> list[float] | Literal[False]:
         """Is the target visible between these two times, if yes, return the visibility window"""

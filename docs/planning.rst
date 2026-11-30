@@ -236,22 +236,11 @@ Visibility over part of the ephemeris
 Calling ``visibility()`` on a pointing without bounds computes visibility over the
 whole ephemeris. Queue intake and the planners use it this way.
 
-``Pointing.visibility(begin=..., end=...)`` evaluates only the selected interval.
-Bounds accept UTC datetimes, ISO strings or Unix seconds. The interval is evaluated
-on the original ephemeris grid, with the adjacent samples included to preserve
-boundary semantics.
-
-Bounded queries accumulate the windows they find on the request:
-
-* A query contained in an interval that is already known reuses those results.
-* A wider or disjoint query evaluates only the missing intervals, with a grid-sample
-  halo around each interval.
-* Changes to pointing, track, roll, ephemeris or configuration invalidate the
-  bounded results.
-* Unknown intervals are not assumed visible.
-
-Calling ``visibility()`` without bounds afterwards restores the whole-ephemeris
-behavior.
+``Pointing.visibility_in(begin, end)`` returns the windows within one interval
+without storing them on the request. It evaluates only the ephemeris samples inside
+the interval, plus one sample on each side, so the result equals the whole-ephemeris
+windows clipped to the interval. Bounds accept UTC datetimes, ISO strings or Unix
+seconds.
 
 For a moving target that names a ``body``, the live body lookup follows the
 backend's whole-ephemeris ``get_body`` API, so the bounds limit only the constraint
@@ -754,19 +743,21 @@ the settled hold bounds when an exact earlier reservation is available.
 Activities in rolling replans
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-An activity reserved within a rolling planning horizon keeps its full hold even when
-it ends beyond that horizon. Replans commit the remaining hold with the activity, so
-science cannot use its tail and its data is not generated again. The physical
-simulation end and the ephemeris end still bound the hold. An internal planning
-cutoff does not.
+An activity that overlaps a planning horizon is reserved for the part of it inside
+that horizon, including when it is already under way. Its plan entry ends at the
+horizon and records the bounds of the full hold. The next plan reserves the remaining
+duration, so science cannot use the rest of the hold, and the activity's data is
+generated once, when it first begins. The attitude is checked through the full hold,
+up to the physical simulation end and the ephemeris end, and not only through the part
+inside the horizon.
 
 A replan handles an activity according to its state:
 
 * An uncommitted activity whose nominal start has passed is retained while its slide
   window remains open. The replan reserves a new full hold after the committed work,
   on an execution step, and does not treat the activity as resumed.
-* Committed and completed activities are excluded by identity so they are not
-  repeated.
+* A committed activity that has not finished has its remaining duration reserved,
+  measured from when its hold began. A completed activity is not reserved again.
 * An unstarted activity whose window has already closed is reported with
   ``ActivitySchedulingError``.
 
