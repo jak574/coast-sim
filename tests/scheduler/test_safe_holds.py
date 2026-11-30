@@ -535,3 +535,40 @@ def test_dispatch_checks_inherited_safe_pose_before_start(duration, allowed):
         assert not run.acs.scheduled_safe_hold
         assert run._active_activity is None
         assert any(pending.name == hold.name for pending in run._activities_left)
+
+
+@pytest.mark.parametrize("lit_until,allowed", [(HOUR, True), (20 * MIN, False)])
+def test_dispatch_checks_power_to_the_end_of_an_ingress_delayed_hold(
+    lit_until, allowed
+):
+    """A request with no latest start it must keep begins when its ingress
+    arrives, so its hold ends after the interval its pose was chosen for."""
+    config = configuration(hours=1)
+    hold = ScheduledActivity(
+        name="Flexible SAFE",
+        begin=T0,
+        duration_seconds=20 * MIN,
+        safe_hold=True,
+        attitude=POLICY,
+    )
+    run = QueueDITL(
+        config=config, begin=BEGIN, end=BEGIN + timedelta(hours=1), activities=[hold]
+    )
+    with (
+        patch.object(type(config.constraint), "in_eclipse", return_value=False),
+        patch.object(
+            SolarPanelSet,
+            "power",
+            side_effect=lambda t, *args, **kw: 3000 if t < T0 + lit_until else 0,
+        ),
+    ):
+        if not allowed:
+            with pytest.raises(ActivitySchedulingError, match="Flexible SAFE"):
+                run.calc()
+            return
+        assert run.calc()
+    [entry] = [entry for entry in run.plan if entry.obstype == ObsType.ACTIVITY]
+    # The ingress delays the hold past the 20 minutes from its start.
+    assert entry.activity_hold_begin > hold.begin
+    assert entry.activity_hold_end > hold.begin + hold.duration_seconds
+    assert not run.validate_plan_matches_execution()

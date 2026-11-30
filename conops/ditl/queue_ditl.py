@@ -56,6 +56,7 @@ from ..simulation.momentum_planning import (
 )
 from ..simulation.passes import Pass, pass_slew_trigger_buffer
 from ..simulation.roll import optimum_body_roll, optimum_instrument_roll
+from ..simulation.safe_hold import holds_power_positive
 from ..simulation.slew import Slew
 from ..targets import (
     DESATURATION_OBSID,
@@ -1264,9 +1265,25 @@ class QueueDITL(DITLMixin, DITLStats):
                     if bounded and hold_begin > activity.latest_start:
                         continue
                     hold_end = hold_begin + activity.duration_seconds
-                if self._activity_path_allowed(
-                    activity, ingress, hold_begin, min(hold_end, self.uend)
+                held_end = min(hold_end, self.uend)
+                # The poses are power-qualified up to ``end``. A request with
+                # no latest start it must keep begins at the ingress's
+                # arrival, which may hold it past ``end``.
+                if (
+                    activity.attitude.kind == "power_positive"
+                    and held_end > end
+                    and not holds_power_positive(
+                        self.config,
+                        activity.attitude,
+                        pose,
+                        hold_begin,
+                        held_end,
+                        activity.hold_mode,
+                        activity.instrument_modes,
+                    )
                 ):
+                    continue
+                if self._activity_path_allowed(activity, ingress, hold_begin, held_end):
                     return ingress
         except ValueError as exc:
             raise ActivitySchedulingError(activity, str(exc)) from exc
