@@ -50,7 +50,10 @@ from ..simulation.attitude import AttitudeState, AttitudeTrajectory
 from ..simulation.emergency_charging import EmergencyCharging
 from ..simulation.idle_safety import IdleSafetyPlanner
 from ..simulation.momentum_budget import MomentumLimitError
-from ..simulation.momentum_planning import MomentumObservationPlanner
+from ..simulation.momentum_planning import (
+    IdleMomentumCertificate,
+    MomentumObservationPlanner,
+)
 from ..simulation.passes import Pass, pass_slew_trigger_buffer
 from ..simulation.roll import optimum_body_roll, optimum_instrument_roll
 from ..simulation.slew import Slew
@@ -277,7 +280,7 @@ class QueueDITL(DITLMixin, DITLStats):
 
         self.activities = assign_obsids(activities)
         """Fixed-time activities, in time order: the observation under way
-        ends when one begins, the spacecraft holds its attitude in IDLE for
+        ends when one begins, the spacecraft holds its attitude in ACTIVITY mode for
         its length, and no observation starts before it ends."""
         self._active_activity: ScheduledActivity | None = None
         self._activities_left: list[ScheduledActivity] = list(self.activities)
@@ -351,6 +354,7 @@ class QueueDITL(DITLMixin, DITLStats):
         self._temporary_rejected_ppts: list[tuple[Pointing, bool]] | None = None
         self._retry_ppt_fetch_requested = False
         self._momentum_recovery: Slew | None = None
+        self._momentum_idle_certificate: IdleMomentumCertificate | None = None
 
         # Track whether the last PPT fetch attempt was unsuccessful (no target dispatched).
         # Set True when the queue is empty or all candidates are rejected; False on
@@ -949,6 +953,7 @@ class QueueDITL(DITLMixin, DITLStats):
             self._ppt_unavailable = None
         self._ppt_optimum_roll_cache.clear()
         self._momentum_recovery = None
+        self._momentum_idle_certificate = None
 
         # If begin/end datetimes are naive, assume UTC by making them timezone-aware
         if self.begin.tzinfo is None:
@@ -1131,6 +1136,12 @@ class QueueDITL(DITLMixin, DITLStats):
             and utime >= self._activity_hold_begin
         ):
             self.acs.begin_desaturation()
+        elif (
+            active is not None
+            and not active.desaturation
+            and utime >= self._activity_hold_begin
+        ):
+            self.acs.begin_activity_hold()
         if self._active_activity is None:
             self._call_for_desaturation(utime)
             due = next(
@@ -2192,10 +2203,13 @@ class QueueDITL(DITLMixin, DITLStats):
                     )
                 )
         self._activity_end = self._activity_hold_begin + activity.duration_seconds
-        if activity.safe_hold and utime >= self._activity_hold_begin:
-            self.acs.begin_safe_hold()
-        if activity.desaturation and utime >= self._activity_hold_begin:
-            self.acs.begin_desaturation()
+        if utime >= self._activity_hold_begin:
+            if activity.safe_hold:
+                self.acs.begin_safe_hold()
+            elif activity.desaturation:
+                self.acs.begin_desaturation()
+            else:
+                self.acs.begin_activity_hold()
         if not resumed:
             self._add_activity_data(float(activity.data_gb), activity)
         description = (
@@ -2264,6 +2278,7 @@ class QueueDITL(DITLMixin, DITLStats):
         self._active_activity = None
         if activity.safe_hold:
             self.acs.end_safe_hold()
+        self.acs.end_activity_hold()
         if activity.desaturation:
             self.acs.end_desaturation()
             if entry.activity_finishes and not interrupted:
@@ -3545,8 +3560,8 @@ class QueueDITL(DITLMixin, DITLStats):
         self._momentum_recovery = admitted.recovery
         return admitted.slew
 
-    def _validate_idle_slew(self, slew: Slew, hold_end: float) -> bool:
-        """The same pass, motion and hold geometry for every idle recovery."""
+    def _idle_slew_fits_pass(self, slew: Slew) -> bool:
+        """Check current pass deadlines, including for a retained escape proof."""
         destination = (slew.endra, slew.enddec, slew.endroll)
         next_pass = self.acs.passrequests.next_pass(slew.slewstart)
         if next_pass is not None and any(
@@ -3556,8 +3571,14 @@ class QueueDITL(DITLMixin, DITLStats):
             )
         ):
             return False
+        return True
+
+    def _validate_idle_slew(self, slew: Slew, hold_end: float) -> bool:
+        """The same pass, motion and hold geometry for every idle recovery."""
+        destination = (slew.endra, slew.enddec, slew.endroll)
         return (
-            self._slew_attitude_constraint_violation(slew, ACSMode.SLEWING) is None
+            self._idle_slew_fits_pass(slew)
+            and self._slew_attitude_constraint_violation(slew, ACSMode.SLEWING) is None
             and self._check_attitude_hold_window(
                 slew.slewend, hold_end, destination, ACSMode.IDLE
             )
@@ -3570,7 +3591,11 @@ class QueueDITL(DITLMixin, DITLStats):
             self.config.spacecraft_bus.attitude_control.stored_momentum.capacity_enabled
             is True
         ):
-            if self.acs.get_mode(utime) not in (ACSMode.IDLE, ACSMode.SAA):
+            if self.acs.get_mode(utime) not in (
+                ACSMode.IDLE,
+                ACSMode.ACTIVITY,
+                ACSMode.SAA,
+            ):
                 return
             recovery = self._momentum_recovery
             self._momentum_recovery = None
@@ -3588,6 +3613,7 @@ class QueueDITL(DITLMixin, DITLStats):
         planner = self._idle_safety
         if planner is None or self.acs.get_mode(utime) not in (
             ACSMode.IDLE,
+            ACSMode.ACTIVITY,
             ACSMode.SAA,
         ):
             return

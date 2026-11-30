@@ -379,14 +379,17 @@ def test_ledger_counts_safe_load_only_from_hold_start_and_invalidates_mode_cache
     ledger = BatteryLedger(config, T0, T0 + 4 * HOUR, start_deficit_wh=0, step_size=MIN)
     addition = ledger.addition(entry)
     idle = config.spacecraft_bus.power(ACSMode.IDLE) + config.payload.power(
-        ACSMode.IDLE, instrument_modes=hold.instrument_modes
+        ACSMode.IDLE
     )
     safe = config.spacecraft_bus.power(ACSMode.SAFE) + config.payload.power(
         ACSMode.SAFE, instrument_modes=hold.instrument_modes
     )
     assert addition.amount == pytest.approx(idle / 6 + safe * 5 / 6)
     entry.safe_hold = False
-    assert ledger.addition(entry).amount == pytest.approx(idle)
+    ordinary = config.spacecraft_bus.power(ACSMode.ACTIVITY) + config.payload.power(
+        ACSMode.ACTIVITY, instrument_modes=hold.instrument_modes
+    )
+    assert ledger.addition(entry).amount == pytest.approx(idle / 6 + ordinary * 5 / 6)
 
 
 def test_fixed_fault_safe_pose_is_retained():

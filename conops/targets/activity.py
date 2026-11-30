@@ -3,7 +3,7 @@
 A maintenance window, a calibration that needs the spacecraft still, or a
 block set aside for an engineering test is a :class:`ScheduledActivity`: it
 has a start and a duration, the spacecraft holds the attitude it has in
-``IDLE`` mode for its length, and no science is observed meanwhile. The
+``ACTIVITY`` mode for its length, and no science is observed meanwhile. The
 schedulers reserve activities as fixed blocks, as they reserve ground passes,
 and both simulations execute them: dispatch ends the observation under way at
 the activity's start, starts none whose slew or collection would run into it,
@@ -114,16 +114,6 @@ class ScheduledActivity(BaseModel):
         return self
 
     @property
-    def hold_mode(self) -> ACSMode:
-        return (
-            ACSMode.SAFE
-            if self.safe_hold
-            else ACSMode.DESAT
-            if self.desaturation
-            else ACSMode.IDLE
-        )
-
-    @property
     def end(self) -> float:
         return self.begin + self.duration_seconds
 
@@ -135,6 +125,13 @@ class ScheduledActivity(BaseModel):
     @property
     def slides(self) -> bool:
         return self.slide_seconds > 0.0
+
+    @property
+    def hold_mode(self) -> ACSMode:
+        """The ACS mode during the stationary part of this activity."""
+        if self.safe_hold:
+            return ACSMode.SAFE
+        return ACSMode.DESAT if self.desaturation else ACSMode.ACTIVITY
 
     def hold_start_for_run(self, run_begin: float) -> float:
         """Start assumed by an independent run without prior execution state."""

@@ -544,6 +544,13 @@ class PlanEntry(BaseModel):
             return None
         return datetime.fromtimestamp(v, tz=timezone.utc).isoformat()
 
+    @property
+    def activity_mode(self) -> ACSMode:
+        """The ACS mode during the stationary part of this activity."""
+        if self.safe_hold:
+            return ACSMode.SAFE
+        return ACSMode.DESAT if self.desaturation else ACSMode.ACTIVITY
+
     @computed_field  # type: ignore[prop-decorator]
     @property
     def exptime(self) -> float | None:
@@ -572,16 +579,6 @@ class PlanEntry(BaseModel):
         ) or (
             self.activity_hold_end is not None
             and float(self.end) < self.activity_hold_end
-        )
-
-    @property
-    def activity_mode(self) -> ACSMode:
-        return (
-            ACSMode.SAFE
-            if self.safe_hold
-            else ACSMode.DESAT
-            if self.desaturation
-            else ACSMode.IDLE
         )
 
     @property
