@@ -164,33 +164,39 @@ class MeritModel:
         """The observation group a target belongs to, if any."""
         return self.groups.group_of(int(target.obsid))
 
-    def group_bounds(self, target: "Pointing") -> tuple[float | None, float | None]:
-        """The start and deadline of the target's group window, each None
-        where the target has no group or the group no bound."""
-        group = self.group(target)
-        return group.bounds if group is not None else (None, None)
-
-    def collected_by_group(self, targets: Iterable["Pointing"]) -> dict[str, float]:
-        """Science collected so far by each group's targets, by group name."""
-        collected: dict[str, float] = defaultdict(float)
+    def collected(
+        self, targets: Iterable["Pointing"]
+    ) -> tuple[dict[str, float], dict[str, float]]:
+        """Science collected so far, by category name and by group name."""
+        by_category: dict[str, float] = defaultdict(float)
+        by_group: dict[str, float] = defaultdict(float)
         for target in targets:
             seconds = getattr(target, "collected_seconds", 0.0)
             if not isinstance(seconds, (int, float)) or seconds <= 0.0:
                 continue
+            by_category[self.category(target).name] += float(seconds)
             group = self.group(target)
             if group is not None:
-                collected[group.name] += float(seconds)
-        return dict(collected)
+                by_group[group.name] += float(seconds)
+        return dict(by_category), dict(by_group)
 
-    def group_budget_left(
-        self, target: "Pointing", collected: Mapping[str, float]
+    def budget_left(
+        self,
+        target: "Pointing",
+        by_category: Mapping[str, float],
+        by_group: Mapping[str, float],
     ) -> float | None:
-        """Science the target's group may still collect within its time
-        budget, given ``collected`` by group; None without a budget."""
-        group = self.group(target)
-        if group is None or group.time_budget_seconds is None:
-            return None
-        return max(0.0, group.time_budget_seconds - collected.get(group.name, 0.0))
+        """Science the target may still collect within its category's and
+        group's time budgets, given what each has collected; None without one."""
+        category, group = self.category(target), self.group(target)
+        lefts = []
+        if category.time_budget_seconds is not None:
+            lefts.append(
+                category.time_budget_seconds - by_category.get(category.name, 0.0)
+            )
+        if group is not None and group.time_budget_seconds is not None:
+            lefts.append(group.time_budget_seconds - by_group.get(group.name, 0.0))
+        return max(0.0, min(lefts)) if lefts else None
 
     def contiguity_bonus(self, target: "Pointing", previous_obsid: int | None) -> float:
         """Merit added to ``target`` for following the target ``previous_obsid``
@@ -203,28 +209,6 @@ class MeritModel:
         if group is None or not group.prefer_contiguous:
             return 0.0
         return self.group_contiguity_weight if previous_obsid in group.members else 0.0
-
-    def collected_by_category(self, targets: Iterable["Pointing"]) -> dict[str, float]:
-        """Science collected so far by each category's targets, by category
-        name, for the categories' time budgets."""
-        collected: dict[str, float] = defaultdict(float)
-        for target in targets:
-            seconds = getattr(target, "collected_seconds", 0.0)
-            if isinstance(seconds, (int, float)) and seconds > 0.0:
-                collected[self.category(target).name] += float(seconds)
-        return dict(collected)
-
-    def budget_left(
-        self, target: "Pointing", collected: Mapping[str, float]
-    ) -> float | None:
-        """Science the target's category may still collect within its time
-        budget, given ``collected`` by category; None without a budget."""
-        category = self.category(target)
-        if category.time_budget_seconds is None:
-            return None
-        return max(
-            0.0, category.time_budget_seconds - collected.get(category.name, 0.0)
-        )
 
     def delivered_shares(self, targets: Iterable["Pointing"]) -> dict[str, float]:
         """Return each program's fraction of the science collected so far."""

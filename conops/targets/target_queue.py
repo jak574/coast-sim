@@ -36,10 +36,6 @@ if TYPE_CHECKING:
     from ..simulation.coverage import StationCoverage
 
 
-_BOUNDS_PAIR = 2
-"""A group window is a start and a deadline."""
-
-
 class TargetSlewEstimate(BaseModel):
     """Estimated slew cost used for target selection."""
 
@@ -117,6 +113,8 @@ class TargetQueue:
         )
         self.random_seed = config.random_seed if config.random_seed is not None else 0
         self.merit_model = MeritModel(config)
+        self._previous_obsid: int | None = None
+        self._collected_at: float | None = None
         self.prefer = None
         self.allocation_bonus = 0.5
 
@@ -495,7 +493,7 @@ class TargetQueue:
 
         upper_bound = (float(target.merit) + self.merit_model.max_dynamic_value) * (
             1.0 + self._bonus(target)
-        ) + self._contiguity_weight()
+        ) + self.merit_model.group_contiguity_weight
         if self.collection_time_weight > 0.0:
             collection_seconds = self._candidate_collection_seconds(
                 target=target,
@@ -554,7 +552,8 @@ class TargetQueue:
         group's deadline is a deadline for collection to begin, as the
         target's own is."""
         start, deadline = self._own_bounds(target, utime)
-        group_start, group_deadline = self._group_bounds(target)
+        group = self.merit_model.group(target)
+        group_start, group_deadline = group.bounds if group else (None, None)
         if group_start is not None:
             start = group_start if start is None else max(start, group_start)
         if group_deadline is not None:
@@ -602,36 +601,6 @@ class TargetQueue:
             return False
         # Selected now, it collects after now.
         return start is None or utime >= start
-
-    def _contiguity_weight(self) -> float:
-        weight = getattr(self.merit_model, "group_contiguity_weight", 0.0)
-        return float(weight) if isinstance(weight, (int, float)) else 0.0
-
-    def _group_bounds(self, target: Pointing) -> tuple[float | None, float | None]:
-        """The target's group window; none for a test double's merit model."""
-        groups = getattr(self.merit_model, "groups", None)
-        if isinstance(groups, ObservationGroups) and not groups.groups:
-            return None, None
-        bounds = getattr(self.merit_model, "group_bounds", None)
-        result = bounds(target) if callable(bounds) else None
-        if isinstance(result, tuple) and len(result) == _BOUNDS_PAIR:
-            start, deadline = result
-            return (
-                start if isinstance(start, (int, float)) else None,
-                deadline if isinstance(deadline, (int, float)) else None,
-            )
-        return None, None
-
-    def _contiguity_bonus(self, target: Pointing) -> float:
-        """Merit for following a target of the same group; 0 for a test
-        double's merit model."""
-        bonus = getattr(self.merit_model, "contiguity_bonus", None)
-        result = (
-            bonus(target, getattr(self, "_previous_obsid", None))
-            if callable(bonus)
-            else 0.0
-        )
-        return float(result) if isinstance(result, (int, float)) else 0.0
 
     def _finished(self, target: Pointing) -> bool:
         """Whether ``target`` takes no more science: done, or with less
@@ -791,24 +760,12 @@ class TargetQueue:
         return under_way
 
     def science_budget_left(self, target: Pointing) -> float | None:
-        """Science the target's category may still collect within its time
-        budget, from what the queue's targets have collected; None without
-        a budget."""
-        # Cached for the selection under way: the same time is checked for
-        # every candidate.
-        utime = self.utime
-        if getattr(self, "_collected_at", None) != utime:
-            self._collected_at = utime
-            self._collected = self.merit_model.collected_by_category(self.targets)
-            by_group = getattr(self.merit_model, "collected_by_group", None)
-            groups = by_group(self.targets) if callable(by_group) else {}
-            self._collected_groups = groups if isinstance(groups, dict) else {}
-        lefts = [self.merit_model.budget_left(target, self._collected)]
-        group_left = getattr(self.merit_model, "group_budget_left", None)
-        if callable(group_left):
-            lefts.append(group_left(target, self._collected_groups))
-        numbers = [left for left in lefts if isinstance(left, (int, float))]
-        return min(numbers) if numbers else None
+        """Science the target may still collect within its time budgets; None without one."""
+        # Cached for the selection under way: every candidate checks one time.
+        if self._collected_at != self.utime:
+            self._collected_at = self.utime
+            self._collected = self.merit_model.collected(self.targets)
+        return self.merit_model.budget_left(target, *self._collected)
 
     def _within_budget(self, target: Pointing) -> bool:
         """Whether the target's category has budget left for a visit of it:
@@ -1196,7 +1153,7 @@ class TargetQueue:
             or self.radiator_sun_exposure_weight != 0.0
             or self.radiator_earth_exposure_weight != 0.0
             or merit_model.is_dynamic
-            or self._contiguity_weight() > 0.0
+            or self.merit_model.group_contiguity_weight > 0.0
             or (self.prefer is not None and self.allocation_bonus > 0.0)
         )
         overfill = 0
@@ -1468,7 +1425,9 @@ class TargetQueue:
                         "collection": self.collection_time_weight * collection_minutes,
                         "radiator": radiator,
                         "data": -(self.data_volume_weight * data_gb),
-                        "group": self._contiguity_bonus(target),
+                        "group": self.merit_model.contiguity_bonus(
+                            target, self._previous_obsid
+                        ),
                     }
                 )
                 if breakdown.score > best_score:

@@ -2233,7 +2233,9 @@ class PriorityScheduler:
                 )
                 if request.visit is None:
                     request.remaining = 0.0
-            request.budget_left = self._budget_left(request)
+            request.budget_left = self._budget_left_in(
+                request, self._category_seconds, self._group_seconds
+            )
             not_before = self._cadence_release(request)
             if request is continuing and continue_from is not None:
                 not_before = max(not_before or continue_from, continue_from)
@@ -2311,7 +2313,9 @@ class PriorityScheduler:
         for request in requests:
             if id(request) in self._rest_of:
                 continue
-            request.budget_left = self._budget_left(request)
+            request.budget_left = self._budget_left_in(
+                request, self._category_seconds, self._group_seconds
+            )
             if (
                 request.remaining > 0
                 and not request.wants_more
@@ -2760,23 +2764,23 @@ class PriorityScheduler:
             None,
         )
 
-    def _budget_left(self, request: _Request) -> float | None:
-        """Science the request's category may still collect within its time
-        budget, as the plan stands; None without a budget."""
+    @staticmethod
+    def _budget_left_in(
+        request: _Request,
+        categories: Mapping[str, float],
+        groups: Mapping[str, float],
+    ) -> float | None:
+        """Science the request's category and group may still collect within
+        their time budgets, with ``categories`` and ``groups`` collected and
+        planned; None without a budget."""
         lefts = []
         cap = request.category.time_budget_seconds
         if cap is not None:
-            lefts.append(
-                max(0.0, cap - self._category_seconds.get(request.category.name, 0.0))
-            )
+            lefts.append(max(0.0, cap - categories.get(request.category.name, 0.0)))
         group = request.group
         if group is not None and group.time_budget_seconds is not None:
             lefts.append(
-                max(
-                    0.0,
-                    group.time_budget_seconds
-                    - self._group_seconds.get(group.name, 0.0),
-                )
+                max(0.0, group.time_budget_seconds - groups.get(group.name, 0.0))
             )
         return min(lefts) if lefts else None
 
@@ -4062,7 +4066,9 @@ class PriorityScheduler:
         )
         if index is None:
             return False
-        request.budget_left = self._budget_left(request)
+        request.budget_left = self._budget_left_in(
+            request, self._category_seconds, self._group_seconds
+        )
         succ = self.timeline[index + 1] if index + 1 < len(self.timeline) else None
         fit = self._fit_in_gap(
             request, block, succ, block.end, beyond=self.timeline[index + 2 :]

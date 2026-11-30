@@ -1,5 +1,5 @@
 from bisect import bisect_left, bisect_right
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from copy import copy, deepcopy
 from datetime import datetime, timezone
 from math import ceil, floor
@@ -19,7 +19,6 @@ from ..common import (
     radec2vec,
     scbodyvector,
     unixtime2date,
-    unixtime_from,
     whole_steps,
 )
 from ..common.enums import ACSCommandType, SlewAlgorithm
@@ -34,7 +33,6 @@ from ..config import (
     DAY_SECONDS,
     AttitudeConstraintScope,
     MissionConfig,
-    ScienceData,
 )
 from ..config.acs import AttitudeControlSystem, scheduled_slew_time
 from ..config.constraint import (
@@ -312,7 +310,7 @@ class QueueDITL(DITLMixin, DITLStats):
         dump has no start it must keep, and waits for its firing attitude."""
         self._activity_slew: Slew | None = None
         self._activity_context: SchedulingContext | None = None
-        self._started_activity_ids: set[int] = set()
+        self._activities_left: list[ScheduledActivity] = list(self.activities)
         self.skipped_activities: list[ScheduledActivity] = []
         """Activities not held because the instrument each serves observed
         nothing around it (``ScheduledActivity.skip_if_unused_seconds``)."""
@@ -411,106 +409,6 @@ class QueueDITL(DITLMixin, DITLStats):
             else None,
             "acs_mode": self.acs.acsmode.name,
         }
-
-    def submit_too(
-        self,
-        obsid: int | TOORequest,
-        ra: float = 0.0,
-        dec: float = 0.0,
-        merit: float = 0.0,
-        exptime: int = 0,
-        name: str = "",
-        submit_time: float | datetime | None = None,
-        deadline: float | datetime | None = None,
-        science_data: Mapping[str, ScienceData] | None = None,
-        interrupt: bool = True,
-        instrument_modes: Mapping[str, str] | None = None,
-    ) -> TOORequest:
-        """Submit a Target of Opportunity (TOO) request: a
-        :class:`~conops.targets.TOORequest` holding any request, or the
-        fields of a plain pointing.
-
-        A TOO is an ordinary queue request with a short window. Once its
-        ``submit_time`` is reached it joins the target queue with its own merit
-        and deadline, and is selected whenever it ranks highest. It interrupts
-        the observation in progress only when it is visible, its value,
-        evaluated now, beats the value frozen onto the current observation when
-        it was selected, it is allowed to interrupt (``interrupt``), and the
-        observation's category is ``interruptible``.
-
-        Args:
-            obsid: Unique observation identifier for this TOO
-            ra: Right ascension in degrees
-            dec: Declination in degrees
-            merit: Base merit. A TOO interrupts only if its value exceeds the
-                current observation's.
-            exptime: Requested exposure time in seconds
-            name: Human-readable name for the TOO target
-            submit_time: When the TOO becomes active, as a Unix timestamp or a
-                datetime. None means active from the start of the simulation.
-            deadline: Latest time science collection may begin, as a Unix
-                timestamp or a datetime. None means no deadline.
-            science_data: Science data observing the TOO generates, keyed by
-                instrument name; other instruments generate their own.
-            interrupt: Whether the TOO may interrupt the observation in
-                progress; if False it is chosen when that observation ends.
-            instrument_modes: The instruments observing the TOO uses and the
-                mode each is in, by name; None: every instrument with modes,
-                in SCIENCE.
-
-        Returns:
-            The created TOORequest object
-
-        Example:
-            >>> # TOO active immediately, to be observed within 4 hours
-            >>> ditl.submit_too(
-            ...     obsid=1000001,
-            ...     ra=180.0,
-            ...     dec=45.0,
-            ...     merit=10000.0,
-            ...     exptime=3600,
-            ...     name="GRB 250101A",
-            ...     deadline=ditl.ustart + 4 * 3600,
-            ... )
-
-            >>> # TOO arriving 1 hour into the simulation
-            >>> ditl.submit_too(
-            ...     obsid=1000002,
-            ...     ra=90.0,
-            ...     dec=-30.0,
-            ...     merit=10000.0,
-            ...     exptime=1800,
-            ...     name="GRB 250101B",
-            ...     submit_time=ditl.ustart + 3600,
-            ... )
-        """
-        if isinstance(obsid, TOORequest):
-            too = obsid
-            self.config.payload.check_request(dict(too.instrument_modes))
-            self.too_register.append(too)
-            return too
-        self.config.payload.check_request(dict(instrument_modes or {}))
-        too = TOORequest.model_validate(
-            {
-                "config": self.config,
-                "obsid": obsid,
-                "ra": ra,
-                "dec": dec,
-                "merit": merit,
-                "exptime": exptime,
-                "name": name,
-                # None means active immediately (0.0 is always <= any simulation time)
-                "submit_time": unixtime_from(submit_time)
-                if submit_time is not None
-                else 0.0,
-                "deadline": unixtime_from(deadline) if deadline is not None else None,
-                "science_data": dict(science_data or {}),
-                "interrupt": interrupt,
-                "instrument_modes": dict(instrument_modes or {}),
-            }
-        )
-        self.too_register.append(too)
-        return too
 
     def _too_target(self, too: TOORequest) -> Pointing:
         """Return the queue target for an active TOO, adding it on first use."""
@@ -1239,21 +1137,6 @@ class QueueDITL(DITLMixin, DITLStats):
 
     # ── Scheduled activities ──────────────────────────────────────────────
 
-    def _unstarted_activities(self) -> Iterator[ScheduledActivity]:
-        """Activities still eligible for this run, with their original IDs.
-
-        A sliding block expires only after its latest possible end. Keep the
-        source list intact so filtering a partial run never renumbers activities
-        or discards ones needed by a later interval.
-        """
-        return (
-            activity
-            for activity in self.activities
-            if activity.obsid not in self._started_activity_ids
-            and activity.begin < self.uend
-            and activity.latest_start + activity.duration_seconds > self.ustart
-        )
-
     def _instrument_unused(self, instrument: str, utime: float) -> tuple[float, float]:
         """The stretch around ``utime`` in which ``instrument`` is known to
         observe nothing: from its last observation in this run, or the run's
@@ -1280,14 +1163,15 @@ class QueueDITL(DITLMixin, DITLStats):
         """Skip each activity whose instrument is known to observe nothing
         for long enough around it (``skip_if_unused_seconds``). A skipped
         activity is not held and reserves no time."""
-        for activity in list(self._unstarted_activities()):
+        for activity in list(self._activities_left):
             if not activity.skippable or activity.for_instrument is None:
                 continue
             since, until = self._instrument_unused(activity.for_instrument, utime)
             if not activity.skipped_in(since, until):
                 continue
-            assert activity.obsid is not None
-            self._started_activity_ids.add(activity.obsid)
+            self._activities_left = [
+                a for a in self._activities_left if a is not activity
+            ]
             self.skipped_activities.append(activity)
             self.log.log_event(
                 utime=utime,
@@ -1367,7 +1251,7 @@ class QueueDITL(DITLMixin, DITLStats):
             due = next(
                 (
                     a
-                    for a in self._unstarted_activities()
+                    for a in self._activities_left
                     if a.begin <= utime and not self._dump_held_back(a, utime)
                 ),
                 None,
@@ -1375,6 +1259,7 @@ class QueueDITL(DITLMixin, DITLStats):
             if due is None:
                 due = self._activity_needing_ingress(utime)
             if due is not None:
+                pending_source = due
                 if self.charging_ppt is not None:
                     self._defer_activity_for_charging(due, utime)
                     return changed
@@ -1429,6 +1314,9 @@ class QueueDITL(DITLMixin, DITLStats):
                 self._begin_activity(due, utime, (ra, dec, roll))
                 assert due.obsid is not None
                 self._charge_deferred_activities.discard(due.obsid)
+                self._activities_left = [
+                    a for a in self._activities_left if a is not pending_source
+                ]
                 changed = True
         return changed
 
@@ -1662,7 +1550,7 @@ class QueueDITL(DITLMixin, DITLStats):
         # activity that follows at once. The attitude has to be allowed for
         # as long, or the spacecraft is kept at one it has to leave.
         kept = firing_end
-        for a in self._unstarted_activities():
+        for a in self._activities_left:
             if (
                 a.obsid in self._automatic_dumps
                 or a.begin + a.duration_seconds <= utime
@@ -1696,7 +1584,7 @@ class QueueDITL(DITLMixin, DITLStats):
         One that has run from its start by ``started``, when the turn to the
         firing attitude begins, is over."""
         ctx = self._activity_model()
-        for a in self._unstarted_activities():
+        for a in self._activities_left:
             if (
                 a.obsid in self._automatic_dumps
                 or a.begin + a.duration_seconds <= started
@@ -1755,7 +1643,7 @@ class QueueDITL(DITLMixin, DITLStats):
         if self.acs.in_safe_mode:
             # Safe mode takes no turn but its own.
             return None
-        for activity in self._unstarted_activities():
+        for activity in self._activities_left:
             if (
                 # Any attitude of its own needs the turn, a power-positive
                 # one as much as a fixed one.
@@ -1853,7 +1741,7 @@ class QueueDITL(DITLMixin, DITLStats):
         tracker = self._stored_momentum_tracker
         if level is None or tracker is None:
             return
-        if any(a.desaturation for a in self._unstarted_activities()):
+        if any(a.desaturation for a in self._activities_left):
             return
         if self.acs.in_safe_mode:
             # The thrusters do not fire in safe mode.
@@ -1975,6 +1863,9 @@ class QueueDITL(DITLMixin, DITLStats):
         self._desaturations += 1
         self._automatic_dumps.add(obsid)
         self.activities = sorted([*self.activities, activity], key=lambda a: a.begin)
+        self._activities_left = sorted(
+            [*self._activities_left, activity], key=lambda a: a.begin
+        )
         # The dump answers any dump called for while an observation ran.
         self._dump_pending = False
 
@@ -1982,11 +1873,7 @@ class QueueDITL(DITLMixin, DITLStats):
         """The dump the simulation called for that has not begun, if any. One
         with a fixed firing attitude can wait some time for that attitude."""
         return next(
-            (
-                a
-                for a in self._unstarted_activities()
-                if a.obsid in self._automatic_dumps
-            ),
+            (a for a in self._activities_left if a.obsid in self._automatic_dumps),
             None,
         )
 
@@ -2462,9 +2349,8 @@ class QueueDITL(DITLMixin, DITLStats):
                     interrupted=True,
                 )
         self.acs.end_science_observation(utime)
+        self._activities_left = [a for a in self._activities_left if a is not activity]
         self._active_activity = activity
-        assert activity.obsid is not None
-        self._started_activity_ids.add(activity.obsid)
         self._activity_started = utime
         self._activity_attitude = attitude
         # Delayed by a slew, an observation or the activity that was under
@@ -2696,7 +2582,7 @@ class QueueDITL(DITLMixin, DITLStats):
         return next(
             (
                 a.latest_start
-                for a in self._unstarted_activities()
+                for a in self._activities_left
                 if a.latest_start > after
                 and not (
                     protected_visit
@@ -2713,11 +2599,7 @@ class QueueDITL(DITLMixin, DITLStats):
         """An activity due now that has not begun: one that slides is
         waiting for the observation under way, and nothing starts before it."""
         return next(
-            (
-                a
-                for a in self._unstarted_activities()
-                if a.begin <= utime < a.latest_start
-            ),
+            (a for a in self._activities_left if a.begin <= utime < a.latest_start),
             None,
         )
 
@@ -4422,6 +4304,12 @@ class QueueDITL(DITLMixin, DITLStats):
     def _setup_simulation_timing(self) -> bool:
         """Set up timing aspect of simulation."""
         self.ustart = self.begin.timestamp()
+        self._activities_left = [
+            a
+            for a in self._activities_left
+            if a.latest_start + a.duration_seconds > self.ustart
+            and a.begin < self.end.timestamp()
+        ]
         self.uend = self.end.timestamp()
         # Check that the start/end times fall within the ephemeris
         # Ephemeris uses timestamp attribute which is a list of datetime objects

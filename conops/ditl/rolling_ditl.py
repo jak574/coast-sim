@@ -11,8 +11,8 @@ import numpy as np
 import rust_ephem
 from pydantic import BaseModel, ConfigDict, Field
 
-from ..common import ACSMode, ObsType, unixtime_from
-from ..config import MissionConfig, ObservationTiming, ScienceData
+from ..common import ACSMode, ObsType
+from ..config import MissionConfig, ObservationTiming
 from ..config.data_storage import DataStorage, RecorderView
 from ..config.solar_panel import SolarArrayDriveState
 from ..schedulers.allocator import Allocation, LongRangeAllocator
@@ -322,69 +322,6 @@ class RollingHorizonDITL(DITL):
         self._next_replan: float | None = None
 
     # ── Public API ────────────────────────────────────────────────────────
-
-    def submit_too(
-        self,
-        obsid: int | TOORequest,
-        ra: float = 0.0,
-        dec: float = 0.0,
-        merit: float = 0.0,
-        exptime: int = 0,
-        name: str = "",
-        submit_time: float | datetime | None = None,
-        deadline: float | datetime | None = None,
-        science_data: Mapping[str, ScienceData] | None = None,
-        interrupt: bool = True,
-        instrument_modes: Mapping[str, str] | None = None,
-    ) -> TOORequest:
-        """Submit a Target of Opportunity that joins the target pool when active.
-
-        Args:
-            obsid: Unique observation identifier
-            ra: Right ascension in degrees
-            dec: Declination in degrees
-            merit: Base merit
-            exptime: Requested exposure time in seconds, observed in one snapshot
-            name: Human-readable name
-            submit_time: When the ToO becomes active (Unix time or datetime);
-                None means from the start of the simulation.
-            deadline: Latest time science collection may begin (Unix time or
-                datetime), or None for no deadline.
-            science_data: Science data observing the ToO generates, keyed by
-                instrument name; other instruments generate their own.
-            interrupt: Whether it may cut short the observation in progress.
-                If False, a rapid replan for it starts it once that
-                observation ends.
-            instrument_modes: The instruments observing the ToO uses and the
-                mode each is in, by name; None: every instrument with modes,
-                in SCIENCE.
-        """
-        if isinstance(obsid, TOORequest):
-            too = obsid
-            self.config.payload.check_request(dict(too.instrument_modes))
-            self.too_register.append(too)
-            return too
-        self.config.payload.check_request(dict(instrument_modes or {}))
-        too = TOORequest.model_validate(
-            {
-                "config": self.config,
-                "obsid": obsid,
-                "ra": ra,
-                "dec": dec,
-                "merit": merit,
-                "exptime": exptime,
-                "name": name,
-                "submit_time": unixtime_from(submit_time)
-                if submit_time is not None
-                else 0.0,
-                "deadline": unixtime_from(deadline) if deadline is not None else None,
-                "science_data": dict(science_data or {}),
-                "interrupt": interrupt,
-                "instrument_modes": dict(instrument_modes or {}),
-            }
-        )
-        self.too_register.append(too)
-        return too
 
     def too_response_times(self) -> dict[int, float | None]:
         """Seconds from each ToO's submission to its first science, by obsid.

@@ -1538,28 +1538,6 @@ class LocalSearchScheduler(PriorityScheduler):
             )
         return state
 
-    @staticmethod
-    def _budget_left_in(
-        request: _Request,
-        categories: Mapping[str, float],
-        groups: Mapping[str, float] | None = None,
-    ) -> float | None:
-        """Science the request's category and group may still collect within
-        their time budgets, with ``categories`` and ``groups`` collected and
-        planned; None without a budget."""
-        lefts = []
-        cap = request.category.time_budget_seconds
-        if cap is not None:
-            lefts.append(max(0.0, cap - categories.get(request.category.name, 0.0)))
-        group = request.group
-        if group is not None and group.time_budget_seconds is not None:
-            lefts.append(
-                max(
-                    0.0, group.time_budget_seconds - (groups or {}).get(group.name, 0.0)
-                )
-            )
-        return min(lefts) if lefts else None
-
     def _same_state(self, a: _State, b: _State) -> bool:
         """Return whether decoding continues identically from two states.
 
