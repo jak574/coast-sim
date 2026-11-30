@@ -8,7 +8,8 @@ from pydantic import Field, SerializeAsAny, field_validator, model_validator
 from rust_ephem.constraints import ConstraintConfig
 
 from ..common.enums import ACSMode
-from ..requirements.base import Requirement, parse_requirement
+from ..requirements.base import KIND_KEY, Requirement, parse_requirement
+from ..requirements.slew import SlewTimeRequirement
 from ._base import ConfigModel
 from .battery import Battery
 from .constraint import AttitudeConstraintScope, Constraint, DefaultConstraint
@@ -210,6 +211,35 @@ class MissionConfig(ConfigModel):
             "scheduler does not change a plan to meet one"
         ),
     )
+
+    @model_validator(mode="before")
+    @classmethod
+    def _move_slew_requirements_from_the_acs(cls, data: object) -> object:
+        """Read a file written when the slew classes were configured as
+        ``spacecraft_bus.attitude_control.slew_requirements``: the classes
+        become a slew time requirement."""
+        if not isinstance(data, Mapping):
+            return data
+        bus = data.get("spacecraft_bus")
+        if not isinstance(bus, Mapping):
+            return data
+        acs = bus.get("attitude_control")
+        if not isinstance(acs, Mapping) or "slew_requirements" not in acs:
+            return data
+        classes = acs["slew_requirements"]
+        moved = dict(data)
+        moved["spacecraft_bus"] = {
+            **bus,
+            "attitude_control": {
+                key: value for key, value in acs.items() if key != "slew_requirements"
+            },
+        }
+        if classes:
+            moved["requirements"] = [
+                *(data.get("requirements") or []),
+                {KIND_KEY: SlewTimeRequirement.kind, "classes": classes},
+            ]
+        return moved
 
     @field_validator("requirements", mode="before")
     @classmethod

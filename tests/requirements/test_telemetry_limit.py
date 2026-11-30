@@ -1,7 +1,6 @@
 """The telemetry limit requirement: a recorded quantity stays within limits."""
 
 from datetime import datetime, timedelta, timezone
-from types import SimpleNamespace
 
 import pytest
 from pydantic import ValidationError
@@ -68,30 +67,24 @@ def test_a_maximum_and_a_mode_filter() -> None:
 def test_a_mapping_field_is_checked_by_key() -> None:
     requirement = TelemetryLimitRequirement(
         name="Radiator",
-        quantity="temperatures_k",
+        quantity="radiator_temperatures_k",
         key="Bus",
         minimum=250.0,
         maximum=300.0,
     )
-
-    # A stand-in for telemetry with a field that holds a value per name.
-    def sample(minute: int, temperatures: dict[str, float] | None) -> SimpleNamespace:
-        return SimpleNamespace(
-            timestamp=START + timedelta(minutes=minute),
-            acs_mode=ACSMode.IDLE,
-            temperatures_k=temperatures,
-        )
-
     samples = [
-        sample(0, {"Bus": 280.0}),
-        sample(1, {"Bus": 305.0, "Other": 100.0}),
-        sample(2, None),
+        Housekeeping(timestamp=START, radiator_temperatures_k={"Bus": 280.0}),
+        Housekeeping(
+            timestamp=START + timedelta(minutes=1),
+            radiator_temperatures_k={"Bus": 305.0, "Other": 100.0},
+        ),
+        Housekeeping(timestamp=START + timedelta(minutes=2)),
     ]
     result = _check(requirement, samples)
     assert result.checked == 2
     [violation] = result.violations
     assert violation.measured == 305.0 and violation.limit == 300.0
-    assert "temperatures_k['Bus']" in violation.message
+    assert "radiator_temperatures_k['Bus']" in violation.message
 
 
 def test_what_cannot_be_checked_is_reported() -> None:

@@ -25,6 +25,7 @@ from rust_ephem.constraints import CombinedConstraintConfig, ConstraintConfig
 
 from ..common import givename, unixtime2date, unixtime_from
 from ..common.enums import ACSMode, ObsType
+from ..common.ephemeris import sun_vector_change_deg
 from ..common.vector import (
     attitude_to_quat,
     quat_to_attitude,
@@ -47,6 +48,7 @@ from ..config.constraint import (
     mounted_science_attitude_constraint_names,
 )
 from ..config.data_storage import RecorderView
+from ..config.observation_categories import ObservationCategories
 from ..config.observation_timing import ObservationTiming, timing_for
 from ..simulation.saa import SAA
 from .track import (
@@ -156,6 +158,16 @@ class TargetAttitudeSchema(BaseModel):
     pointing: AttitudePointingSchema
 
 
+class ActivityInterruption(BaseModel):
+    """An emergency override and the disposition of unexecuted activity time."""
+
+    model_config = ConfigDict(frozen=True)
+    time: float
+    reason: Literal["emergency_recharge"] = "emergency_recharge"
+    remaining_seconds: float = Field(ge=0)
+    disposition: Literal["resume", "restart"]
+
+
 class PlanEntry(BaseModel):
     """Class to define a entry in the Plan"""
 
@@ -170,6 +182,8 @@ class PlanEntry(BaseModel):
             "roll",
             "slewdist",
             "great_circle_deg",
+            "sun_vector_change_deg",
+            "settle_seconds",
             "done",
             "exposure",
             "exporig",
@@ -181,15 +195,14 @@ class PlanEntry(BaseModel):
             "spacecraft_attitude",
             "visit",
             "slewpath",
-            # Contact and tracking end points are run state too.
+            # A ground contact's station and times, and a tracked entry's
+            # end points, are a run's state as much as the rest.
             "station",
             "station_lat_deg",
             "station_lon_deg",
             "station_alt_m",
             "contact_begin",
             "contact_end",
-            "activity_hold_begin",
-            "activity_hold_end",
             "track_start_ra",
             "track_start_dec",
             "track_start_roll",
@@ -284,6 +297,11 @@ class PlanEntry(BaseModel):
         default=None,
         exclude_if=lambda v: v is None,
         description="Full activity hold start, including any part before this run",
+    )
+    safe_hold: bool = Field(default=False, exclude_if=lambda v: v is False)
+    activity_resumed: bool = Field(default=False, exclude_if=lambda v: v is False)
+    activity_interruption: ActivityInterruption | None = Field(
+        default=None, exclude_if=lambda v: v is None
     )
     activity_hold_end: float | None = Field(
         default=None,
@@ -400,6 +418,12 @@ class PlanEntry(BaseModel):
             "recorded, as in a plan written before the field existed"
         ),
     )
+    sun_vector_change_deg: float = 0.0
+    """How far the entry's slew moves the Sun's direction in the body frame,
+    in degrees; what the thermal settling table is written in. Zero without
+    a table."""
+    settle_seconds: float = 0.0
+    """The settle the entry's ``slewtime`` includes, in seconds."""
     ss_min: float = 1000
     ss_max: float = 1e6
     _exptime: float | None = PrivateAttr(default=None)
@@ -450,7 +474,8 @@ class PlanEntry(BaseModel):
         instance = handler(data)
         if exptime is not None:
             instance._exptime = exptime
-            # Without run state, the original exposure is the exposure.
+            # A request written without its run state has its exposure as
+            # its original exposure, as a request built in code has.
             if exporig is None:
                 instance._exporig = exptime
         if exporig is not None:
@@ -554,12 +579,6 @@ class PlanEntry(BaseModel):
             return None
         return datetime.fromtimestamp(v, tz=timezone.utc).isoformat()
 
-    @property
-    def activity_mode(self) -> ACSMode:
-        """The ACS mode an activity entry is held in: DESAT for a thruster
-        momentum dump, ACTIVITY for any other."""
-        return ACSMode.DESAT if self.desaturation else ACSMode.ACTIVITY
-
     @computed_field  # type: ignore[prop-decorator]
     @property
     def exptime(self) -> float | None:
@@ -583,17 +602,36 @@ class PlanEntry(BaseModel):
     def activity_partial(self) -> bool:
         """Whether this entry covers only part of its full activity hold."""
         return (
-            self.activity_hold_begin is not None
-            and float(self.begin) > self.activity_hold_begin
-        ) or (
-            self.activity_hold_end is not None
-            and float(self.end) < self.activity_hold_end
+            self.activity_resumed
+            or self.activity_interruption is not None
+            or (
+                self.activity_hold_begin is not None
+                and float(self.begin) > self.activity_hold_begin
+            )
+            or (
+                self.activity_hold_end is not None
+                and float(self.end) < self.activity_hold_end
+            )
+        )
+
+    @property
+    def activity_mode(self) -> ACSMode:
+        return (
+            ACSMode.SAFE
+            if self.safe_hold
+            else ACSMode.DESAT
+            if self.desaturation
+            else ACSMode.ACTIVITY
         )
 
     @property
     def activity_finishes(self) -> bool:
-        """Whether the reserved interval reaches the full hold's end."""
-        return (
+        """Whether the reserved interval reaches the full hold's end.
+
+        Legacy entries without hold metadata retain their original meaning:
+        their entry end is the activity's completion time.
+        """
+        return self.activity_interruption is None and (
             self.activity_hold_end is None or float(self.end) >= self.activity_hold_end
         )
 
@@ -613,11 +651,9 @@ class PlanEntry(BaseModel):
         """Credit executed science collection to this target.
 
         Reduces the remaining exposure time and records when the target was
-        last observed. A remainder shorter than ``step``, the step the
-        simulation runs at, ends the target: it is rounding, not science.
-        Not so while the remainder is more than the target has collected: a
-        request shorter than two steps, cut short before half of it, still
-        owes the rest.
+        last observed. A remainder that is rounding at ``step``, the step
+        the simulation runs at, ends the target (see
+        :func:`is_rounding_remainder`).
 
         Args:
             utime: Time the collection ended.
@@ -626,13 +662,13 @@ class PlanEntry(BaseModel):
         """
         if seconds <= 0:
             return
-        self._collected_seconds += seconds
         if self.exptime is not None:
             self.exptime = max(0, self.exptime - seconds)
-            if 0 < self.exptime < min(step, self._collected_seconds):
-                # A remainder shorter than a simulation step is rounding,
-                # unless it is most of the request.
+            if self.exptime > 0 and is_rounding_remainder(
+                self.exptime, step, self.exporig
+            ):
                 self.exptime = 0
+        self._collected_seconds += seconds
         self._last_collection_time = utime
 
     @property
@@ -665,13 +701,31 @@ class PlanEntry(BaseModel):
         """When this target's observations were cut short, in order."""
         return tuple(self._interruptions)
 
-    def record_interruption(self, utime: float) -> None:
-        """Record that an observation of this target was cut short at ``utime``."""
+    def record_interruption(
+        self,
+        utime: float,
+        *,
+        began: float | None = None,
+        visit: int | None = None,
+    ) -> None:
+        """Record that an observation of this target was cut short at
+        ``utime``. ``began`` is when that observation began and ``visit`` is
+        the visit it flew, where the caller has them; a target with visit
+        windows uses them (see :meth:`Pointing.record_interruption`)."""
         self._interruptions.append(utime)
 
     def end_visit_attempt(self) -> None:
         """The observation under way has ended. Nothing to do without visit
         windows; see :meth:`Pointing.end_visit_attempt`."""
+
+    @property
+    def last_observation_cut(self) -> bool:
+        """Whether the target's most recent observation was cut short: it
+        has an interruption at or after its last collection."""
+        if not self._interruptions:
+            return False
+        last = self._last_collection_time
+        return last is None or self._interruptions[-1] >= last
 
     @computed_field  # type: ignore[prop-decorator]
     @property
@@ -1232,11 +1286,16 @@ class PlanEntry(BaseModel):
         lastra: float,
         lastdec: float,
         lastroll: float | None = None,
+        utime: float | None = None,
     ) -> int:
         """Calculate time to slew from the prior pointing or attitude.
 
         Scalar slew limits support legacy RA/Dec-only callers. Direction-dependent
-        limits require the complete starting RA/Dec/roll attitude.
+        limits require the complete starting RA/Dec/roll attitude. With a
+        thermal settling table the settle is the table's for the Sun-vector
+        change of the slew at ``utime``, when the time and both rolls are
+        known, and the table's longest otherwise; a category that skips the
+        thermal settle takes ``settle_time``.
         """
 
         # Slew endpoints are physical body attitudes even when the science
@@ -1274,13 +1333,57 @@ class PlanEntry(BaseModel):
                 enddec,
                 endroll,
             )
-            slewtime = scheduled_slew_time(
+        else:
+            rotation_axis_body = None
+        settle = self._thermal_settle(
+            (lastra, lastdec, lastroll), (endra, enddec, endroll), utime
+        )
+        if settle is None:
+            # The calls a configuration without a table saw before.
+            if rotation_axis_body is None:
+                return scheduled_slew_time(limits.slew_time(self.slewdist))
+            return scheduled_slew_time(
                 limits.slew_time(self.slewdist, rotation_axis_body)
             )
-        else:
-            slewtime = scheduled_slew_time(limits.slew_time(self.slewdist))
+        if self.slewdist <= 0.0 or np.isnan(self.slewdist):
+            return 0
+        return scheduled_slew_time(
+            limits.motion_time(self.slewdist, rotation_axis_body) + settle
+        )
 
-        return slewtime
+    def _thermal_settle(
+        self,
+        start: tuple[float, float, float | None],
+        end: tuple[float, float, float],
+        utime: float | None,
+    ) -> float | None:
+        """The thermal settling table's settle for a slew between the
+        attitudes at ``utime``; None where ``settle_time`` applies: without
+        a table, or for an observation whose category skips the thermal
+        settle. Without the time or either roll, the table's longest."""
+        acs = self.acs_config
+        table = getattr(acs, "thermal_settling", None)
+        if acs is None or not isinstance(table, list) or not table:
+            return None
+        categories = getattr(self.config, "observation_categories", None)
+        if isinstance(
+            categories, ObservationCategories
+        ) and categories.skips_thermal_settling(int(self.obsid)):
+            return None
+        ephem = self.ephem
+        startroll = start[2]
+        if (
+            utime is None
+            or ephem is None
+            or startroll is None
+            or startroll == -1.0
+            or end[2] == -1.0
+        ):
+            return acs.max_settle_seconds
+        change = sun_vector_change_deg(
+            ephem, utime, (start[0], start[1], float(startroll)), end
+        )
+        return acs.settle_seconds(change)
 
     def _great_circle_from(
         self,
@@ -1319,15 +1422,40 @@ class PlanEntry(BaseModel):
         )
 
 
+ROUNDING_REMAINDER_FRACTION = 0.1
+"""The largest part of a request's exposure that a remainder shorter than
+the simulation step may be and still count as rounding."""
+
+
+def is_rounding_remainder(
+    remaining: float, step: float, exposure: float | None
+) -> bool:
+    """Whether ``remaining`` seconds of a request for ``exposure`` seconds
+    are rounding, not science to observe.
+
+    The remainder is rounding when it is shorter than ``step``, the step
+    the simulation runs at, and no more than
+    :data:`ROUNDING_REMAINDER_FRACTION` of the exposure. A request only a
+    few steps long can have most of its science left and still less than a
+    step of it, and that remainder is observed. Without an exposure to
+    compare with, any remainder shorter than the step is rounding.
+    """
+    if remaining >= step:
+        return False
+    if exposure is None or exposure <= 0.0:
+        return True
+    return remaining <= ROUNDING_REMAINDER_FRACTION * exposure
+
+
 def snapshot_min_seconds(entry: PlanEntry, step: float = 0.0) -> float:
     """The least a snapshot of ``entry`` may collect, in seconds.
 
     ``ss_min`` for its first snapshot; once it has collected anything, the
     smaller of ``ss_min`` and what remains, so a target cut short by an
     interruption, or left with a remainder, finishes its exposure instead
-    of losing what is below ``ss_min``. A remainder shorter than ``step``,
-    the step the simulation runs at, is rounding rather than science and
-    gets no snapshot: the minimum stays ``ss_min``. Reads the public
+    of losing what is below ``ss_min``. A remainder that is rounding at
+    ``step`` (see :func:`is_rounding_remainder`) gets no snapshot: the
+    minimum stays ``ss_min``. Reads the public
     attributes, so a test double with a numeric ``ss_min`` and no
     collection record gets its ``ss_min``.
     """
@@ -1338,7 +1466,11 @@ def snapshot_min_seconds(entry: PlanEntry, step: float = 0.0) -> float:
         not isinstance(collected, (int, float))
         or collected <= 0.0
         or not isinstance(remaining, (int, float))
-        or float(remaining) < step
+    ):
+        return ss_min
+    exposure = getattr(entry, "exporig", None)
+    if is_rounding_remainder(
+        float(remaining), step, exposure if isinstance(exposure, (int, float)) else None
     ):
         return ss_min
     return min(ss_min, max(0.0, float(remaining)))

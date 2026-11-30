@@ -69,6 +69,9 @@ class TestACSInitialization:
         acs.begin_desaturation()
         assert acs.get_mode(1000.0) == ACSMode.DESAT
         acs.end_desaturation()
+        acs.begin_safe_hold()
+        assert acs.get_mode(1000.0) == ACSMode.SAFE
+        acs.end_safe_hold()
         acs.end_activity_hold()
         assert acs.get_mode(1000.0) == ACSMode.IDLE
 

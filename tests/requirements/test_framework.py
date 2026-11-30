@@ -131,6 +131,18 @@ def test_requirement_names_are_unique() -> None:
         )
 
 
+def test_slew_classes_configured_on_the_acs_are_moved() -> None:
+    """A file written before requirements had their own section."""
+    old = {"spacecraft_bus": {"attitude_control": {"slew_requirements": CLASSES}}}
+    config = MissionConfig.model_validate(old)
+    [requirement] = config.requirements
+    assert isinstance(requirement, SlewTimeRequirement)
+    assert requirement.classes == [SlewClass(**CLASSES[0])]
+    assert old["spacecraft_bus"]["attitude_control"] == {"slew_requirements": CLASSES}
+    empty = {"spacecraft_bus": {"attitude_control": {"slew_requirements": []}}}
+    assert MissionConfig.model_validate(empty).requirements == []
+
+
 def test_a_plan_alone_leaves_telemetry_requirements_unevaluated() -> None:
     config = make_config(2)
     config.requirements = [

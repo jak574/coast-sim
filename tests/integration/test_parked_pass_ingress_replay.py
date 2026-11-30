@@ -100,7 +100,7 @@ def test_flown_and_replayed(monkeypatch: pytest.MonkeyPatch) -> None:
     ditl.acs.passrequests.get(begin.year, begin.timetuple().tm_yday, 1)
     assert ditl.calc()
 
-    (contact,) = [e for e in ditl.plan if e.obstype == ObsType.GSP]
+    (contact,) = (e for e in ditl.plan if e.obstype == ObsType.GSP)
     assert contact.contact_ingress == "reposition"
     assert ACSMode.PASS in ditl.mode
     assert ditl.validate_plan_matches_execution() == []

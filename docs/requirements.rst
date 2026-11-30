@@ -156,11 +156,13 @@ value furthest outside the limit.
 
 .. code-block:: python
 
-   # The battery never falls below 40% charge
+   # A radiator with a thermal mass stays between 250 K and 300 K
    TelemetryLimitRequirement(
-       name="Battery reserve",
-       quantity="battery_level",
-       minimum=0.4,
+       name="Bus radiator temperature",
+       quantity="radiator_temperatures_k",
+       key="BusRad-Y",
+       minimum=250.0,
+       maximum=300.0,
    )
 
    # The recorder is never more than 80% full while observing
@@ -246,3 +248,29 @@ loaded:
 
 Two classes cannot use the same ``kind``. A subclass that sets no ``kind`` is
 treated as a base class for other requirements and is not registered.
+
+Mission files written before this page
+--------------------------------------
+
+Slew classes used to be configured on the ACS, as
+``spacecraft_bus.attitude_control.slew_requirements``. A mission file that
+still has that key loads: the classes become a ``slew_time`` requirement named
+"Slew time", and the file is written back in the new form. In Python the
+changes are:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 50 50
+
+   * - Before
+     - Now
+   * - ``AttitudeControlSystem(slew_requirements=[SlewRequirement(...)])``
+     - ``config.requirements = [SlewTimeRequirement(classes=[SlewClass(...)])]``
+   * - ``conops.simulation.slew_requirements.check_plan(plan, acs)``
+     - ``conops.requirements.check_requirements(config, list(plan)).violations``
+   * - ``conops.simulation.slew_requirements.summarise_plan(plan, acs)``
+     - ``requirement.summarise(plan)`` or ``ditl.slew_class_summary()``
+   * - ``ditl.slew_requirement_mismatches()``
+     - ``ditl.check_requirements().violations``
+   * - ``acs.slew_class(angle)``
+     - ``requirement.slew_class(angle)``
