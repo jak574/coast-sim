@@ -314,6 +314,8 @@ How a plan is built
    A recoverable engineering safe hold sets ``safe_hold=True``. Its stationary
    part uses ACS ``SAFE`` power, constraint scopes and instrument modes; it
    returns to scheduling at its end without latching fault safe mode.
+   With an inherited attitude, dispatch checks that the spacecraft can hold
+   its current pose safely through the remaining activity before entering SAFE.
    ``periodic_activities`` accepts ``safe_hold`` too. To select a power-positive
    hold, use::
 
@@ -336,8 +338,9 @@ How a plan is built
    exists. It currently supports fixed body-mounted arrays; finite panel drives
    are explicitly rejected because their ingress drive-state forecast is not
    yet included. The planners also check ingress and surrounding reservations;
-   dispatch checks one pose over the union of possible holds in a sliding
-   window, conservatively rejecting a window that needs different poses.
+   dispatch tries power-qualified poses until it finds a safe slew that arrives
+   in time and a safe wait until the hold starts. For a sliding window, the
+   selected pose must qualify over the union of possible hold intervals.
    Infeasibility raises ``ActivitySchedulingError`` rather than silently changing
    the requested policy or omitting the hold. Thruster firing poses remain
    inherited or fixed; the power-positive policy does not define thruster

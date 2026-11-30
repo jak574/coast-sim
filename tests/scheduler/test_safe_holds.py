@@ -6,6 +6,7 @@ from unittest.mock import patch
 import numpy as np
 import pytest
 from pydantic import ValidationError
+from rust_ephem import EarthLimbConstraint
 
 from conops import DITL, QueueDITL
 from conops.common import ACSMode, ObsType
@@ -38,7 +39,10 @@ from .test_activity_safety import _planner
 POLICY = ActivityAttitude(kind="power_positive", minimum_margin_w=100)
 
 
-def test_future_collection_must_not_consume_the_activity_handoff_window():
+@pytest.mark.parametrize(
+    "pose", [ActivityAttitude(kind="fixed", ra_deg=105, dec_deg=10, roll_deg=0), POLICY]
+)
+def test_future_collection_must_not_consume_the_activity_handoff_window(pose):
     config = configuration(hours=2)
     config.payload.observation_timing = ObservationTiming(cleanup_seconds=10 * MIN)
     hold = ScheduledActivity(
@@ -47,7 +51,7 @@ def test_future_collection_must_not_consume_the_activity_handoff_window():
         duration_seconds=20 * MIN,
         fixed=True,
         safe_hold=True,
-        attitude=ActivityAttitude(kind="fixed", ra_deg=105, dec_deg=10, roll_deg=0),
+        attitude=pose,
     )
     run = QueueDITL(
         config=config, begin=BEGIN, end=BEGIN + timedelta(hours=2), activities=[hold]
@@ -475,3 +479,56 @@ def test_power_policy_checks_the_reserved_tail_after_an_internal_horizon():
                 include_passes=False,
                 **options,
             ).schedule()
+
+
+def test_dispatch_finds_power_positive_pose_reachable_by_fixed_start():
+    config = configuration(hours=1)
+    hold = activity().model_copy(
+        update={"begin": T0 + 2 * MIN, "duration_seconds": 20 * MIN}
+    )
+    run = QueueDITL(
+        config=config, begin=BEGIN, end=BEGIN + timedelta(hours=1), activities=[hold]
+    )
+    assert run.calc()
+    [entry] = [entry for entry in run.plan if entry.obstype == ObsType.ACTIVITY]
+    assert entry.activity_hold_begin == hold.begin
+    assert entry.activity_finishes
+    assert not run.validate_plan_matches_execution()
+    samples = [
+        hk
+        for hk in run.telemetry.housekeeping
+        if hold.begin <= hk.timestamp.timestamp() < hold.end
+        and not config.constraint.in_eclipse(0, 0, hk.timestamp.timestamp())
+    ]
+    assert samples
+    for hk in samples:
+        power = config.solar_panel.power(
+            hk.timestamp.timestamp(),
+            hk.ra,
+            hk.dec,
+            config.constraint.ephem,
+            roll=hk.roll,
+        )
+        assert hk.acs_mode == ACSMode.SAFE
+        assert power - hk.power_bus - hk.power_payload > POLICY.minimum_margin_w
+
+
+@pytest.mark.parametrize("duration,allowed", [(20 * MIN, True), (2 * HOUR, False)])
+def test_dispatch_checks_inherited_safe_pose_before_start(duration, allowed):
+    config = make_config(2, open_sky=True)
+    config.constraint.safety_constraint = EarthLimbConstraint(min_angle=0)
+    hold = ScheduledActivity(
+        name="Inherited SAFE", begin=T0, duration_seconds=duration, safe_hold=True
+    )
+    run = QueueDITL(
+        config=config, begin=BEGIN, end=BEGIN + timedelta(hours=2), activities=[hold]
+    )
+    if allowed:
+        assert run.calc()
+        assert not run.validate_plan_matches_execution()
+    else:
+        with pytest.raises(ActivitySchedulingError, match="Inherited SAFE"):
+            run.calc()
+        assert not run.acs.scheduled_safe_hold
+        assert run._active_activity is None
+        assert any(pending.name == hold.name for pending in run._activities_left)

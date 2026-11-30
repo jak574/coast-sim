@@ -158,7 +158,11 @@ class SchedulingContext:
         if fixed is not None:
             yield fixed
         elif activity.attitude.kind == "power_positive":
-            yield from power_positive_attitudes(
+            key = (activity.model_dump_json(), begin, end)
+            preferred = self._activity_attitudes.get(key)
+            if preferred is not None:
+                yield preferred
+            candidates = power_positive_attitudes(
                 self.config,
                 activity.attitude,
                 begin,
@@ -166,16 +170,19 @@ class SchedulingContext:
                 activity.hold_mode,
                 activity.instrument_modes,
             )
+            for pose in candidates:
+                if preferred is None:
+                    # Repeated dispatch lookahead usually needs only this pose.
+                    preferred = pose
+                    self._activity_attitudes[key] = pose
+                elif pose == preferred:
+                    continue
+                yield pose
 
     def activity_attitude(
         self, activity: ScheduledActivity, begin: float, end: float
     ) -> Attitude:
-        key = (activity.model_dump_json(), begin, end)
-        if key not in self._activity_attitudes:
-            self._activity_attitudes[key] = next(
-                self.activity_attitudes(activity, begin, end)
-            )
-        return self._activity_attitudes[key]
+        return next(self.activity_attitudes(activity, begin, end))
 
     def ceil_step(self, utime: float) -> float:
         """Return the first grid step at or after ``utime``."""
