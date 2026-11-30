@@ -33,6 +33,25 @@ if TYPE_CHECKING:
     from .attitude import AttitudeTrajectory
 
 
+def pointing_great_circle_deg(
+    config: object,
+    start: tuple[float, float, float],
+    end: tuple[float, float, float],
+) -> float:
+    """The great-circle angle between the pointings of two body attitudes
+    (RA, Dec and roll, in degrees), in degrees. The rolls matter only where
+    ``config`` has a spacecraft frame that is not the identity."""
+    frame = getattr(getattr(config, "spacecraft_bus", None), "frame", None)
+    if isinstance(frame, SpacecraftFrame) and not frame.is_identity:
+        inverse = np.asarray(frame.quaternion_wxyz)
+        inverse[1:] *= -1
+        start = quat_to_attitude(_quat_mul(inverse, attitude_to_quat(*start)))
+        end = quat_to_attitude(_quat_mul(inverse, attitude_to_quat(*end)))
+    return angular_separation(
+        float(start[0]), float(start[1]), float(end[0]), float(end[1])
+    )
+
+
 # The constraint-avoiding planner inserts at most one waypoint.
 _MAX_CONSTRAINT_AVOIDING_SEGMENTS = 2
 
@@ -224,18 +243,11 @@ class Slew(BaseModel):
     @property
     def great_circle_deg(self) -> float:
         """The great-circle angle between the pointings the slew joins, in
-        degrees: what a slew requirement is written in, where ``slewdist`` is
-        the rotation flown, which the roll lengthens."""
-        start = (self.startra, self.startdec, self.startroll)
-        end = (self.endra, self.enddec, self.endroll)
-        frame = getattr(getattr(self.config, "spacecraft_bus", None), "frame", None)
-        if isinstance(frame, SpacecraftFrame) and not frame.is_identity:
-            inverse = np.asarray(frame.quaternion_wxyz)
-            inverse[1:] *= -1
-            start = quat_to_attitude(_quat_mul(inverse, attitude_to_quat(*start)))
-            end = quat_to_attitude(_quat_mul(inverse, attitude_to_quat(*end)))
-        return angular_separation(
-            float(start[0]), float(start[1]), float(end[0]), float(end[1])
+        degrees; ``slewdist`` measures the rotation flown, including roll."""
+        return pointing_great_circle_deg(
+            self.config,
+            (self.startra, self.startdec, self.startroll),
+            (self.endra, self.enddec, self.endroll),
         )
 
     def ra_dec(self, utime: float) -> tuple[float, float]:

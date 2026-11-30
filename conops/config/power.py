@@ -41,6 +41,7 @@ class PowerDraw(ConfigModel):
         if in_eclipse:
             if mode is not None and mode in self.eclipse_power_mode:
                 return self.eclipse_power_mode[mode]
+            # An activity draws the IDLE power unless it has its own.
             if mode == ACSMode.ACTIVITY and ACSMode.IDLE in self.eclipse_power_mode:
                 return self.eclipse_power_mode[ACSMode.IDLE]
             if self.eclipse_power is not None:

@@ -130,7 +130,7 @@ the same physical attitude: at ``RA=0`` and ``Dec=0`` the roll component of the
 quaternion applies the inverse rotation ``R_x(-roll)``.
 
 **ACS State**
-   - ``acs_mode``: Current ACS mode (SCIENCE, SLEWING, SAFE, SAA, etc.). The mode is DESAT while the spacecraft holds for a thruster momentum dump.
+   - ``acs_mode``: Current ACS mode (SCIENCE, SLEWING, SAFE, SAA, DESAT while a thruster momentum dump holds, ACTIVITY while any other scheduled activity holds, etc.)
    - ``gravity_gradient_torque_body_n_m``: Gravity-gradient torque vector in spacecraft body coordinates (N m), or ``None`` when tracking is disabled
    - ``disturbance_torques_body_n_m``: Torque vector of each tracked torque source in body coordinates (N m), keyed by source name (``gravity_gradient``, ``solar_radiation_pressure``, ``residual_dipole``, ``magnetorquer_unloading``), or ``None`` when tracking is disabled
    - ``disturbance_torque_body_n_m``: Total torque vector of the tracked sources in body coordinates (N m), or ``None`` when tracking is disabled

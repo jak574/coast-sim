@@ -55,7 +55,7 @@ class TestACSInitialization:
         assert acs.current_pass is None
         assert acs.slew_dists == []
 
-    def test_activity_hold_mode_and_higher_priority_states(self, acs):
+    def test_activity_hold_mode_and_the_modes_that_take_precedence(self, acs):
         acs.saa = None
         assert acs.get_mode(1000.0) == ACSMode.IDLE
         acs.begin_activity_hold()

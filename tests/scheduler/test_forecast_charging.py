@@ -240,3 +240,61 @@ def test_charge_planning_does_not_rewrite_a_reserved_block(monkeypatch, reserved
     assert block.step_slews == step_slews
     if reserved == "charge":  # kept although not needed
         assert [b.entry.obsid for b in planned if b.is_charge] == [block.entry.obsid]
+
+
+@pytest.mark.parametrize("desaturation", [False, True], ids=["idle", "desat"])
+def test_charge_trials_reconnect_an_activity_in_its_hold_mode(
+    monkeypatch,
+    desaturation,
+):
+    from conops.targets import ScheduledActivity
+
+    configured = builder(monkeypatch)
+    planner = PriorityScheduler(
+        configured.config,
+        [],
+        BEGIN,
+        BEGIN + timedelta(hours=4),
+        include_passes=False,
+        start_deficit_wh=100,
+        start_state=StartState(time=T0, attitude=(105, 10, 0)),
+        activities=[
+            ScheduledActivity(
+                name="Calibration",
+                begin=T0 + 2 * HOUR,
+                duration_seconds=30 * MIN,
+                desaturation=desaturation,
+            )
+        ],
+    )
+    planner._reserve_fixed()
+    activity = next(b for b in planner.timeline if b.is_activity)
+    before = activity.entry.model_dump_json()
+    candidates = planner._all_charge_timeline(planner.timeline)
+    index = next(
+        i
+        for i, block in enumerate(candidates[:-1])
+        if block.is_charge and candidates[i + 1].is_activity
+    )
+    hold_modes = []
+    original_hold_check = planner.ctx.first_hold_violation
+
+    def hold_check(attitude, begin, end, mode, *args, **kwargs):
+        hold_modes.append(mode)
+        return original_hold_check(attitude, begin, end, mode, *args, **kwargs)
+
+    monkeypatch.setattr(planner.ctx, "first_hold_violation", hold_check)
+    # The later charge starts as the activity ends, leaving no time to turn
+    # from a changed hold attitude. Removing the ingress charge must refuse
+    # that complete chain; the isolated activity can safely inherit the origin.
+    assert planner._replace_charge(candidates, index, None) is None
+    trial = planner._replace_charge(candidates[: index + 2], index, None)
+    assert trial is not None
+    assert hold_modes[-1] == (ACSMode.DESAT if desaturation else ACSMode.ACTIVITY)
+    reconnected = next(b for b in trial if b.is_activity)
+    assert reconnected.ready == T0 + 2 * HOUR
+    assert reconnected.end - reconnected.ready == 30 * MIN
+    assert activity.entry.model_dump_json() == before
+    planned = planner._charged_timeline(planner.timeline)
+    assert planner._within_level(planner._timeline_energy(planned))
+    assert activity.entry.model_dump_json() == before

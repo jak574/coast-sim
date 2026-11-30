@@ -156,7 +156,7 @@ class ACS:
         self.desaturation_active = False
         """Whether the held attitude is a thruster momentum dump's."""
         self.activity_active = False
-        """Whether an ordinary scheduled activity's hold is active."""
+        """Whether a scheduled activity other than a dump is being held."""
         self.in_eclipse = False  # Initialize eclipse state
         self.in_safe_mode = False  # Safe mode flag - once True, cannot be exited
 
@@ -942,10 +942,12 @@ class ACS:
         self.desaturation_active = False
 
     def begin_activity_hold(self) -> None:
-        """Report an ordinary activity once its ingress has finished."""
+        """A scheduled activity's hold begins: the mode is ACTIVITY once any
+        slew into it is over."""
         self.activity_active = True
 
     def end_activity_hold(self) -> None:
+        """The scheduled activity's hold ends."""
         self.activity_active = False
 
     def cancel_pending_slews(self, obsid: int) -> None:
@@ -1307,6 +1309,7 @@ class ACS:
         if self.saa is not None and self.saa.insaa(utime):
             return ACSMode.SAA
 
+        # Holding for a scheduled activity
         if self.activity_active:
             return ACSMode.ACTIVITY
 

@@ -262,6 +262,10 @@ An empty list disables post-run attitude constraint validation for that ACS mode
    * - ``IDLE``
      - ``hardware_safety``
      - Idle hold attitude must avoid hard hardware keepouts.
+   * - ``ACTIVITY``
+     - The scopes of ``IDLE``
+     - A scheduled activity's hold meets the scopes configured for ``IDLE``,
+       unless ``ACTIVITY`` is given scopes of its own.
 
 **Overriding scopes for individual modes:**
 

@@ -108,7 +108,8 @@ angle. Each summary gives:
 - the duration of the longest of those slews, including its settling;
 - how many of them took longer than the class allows.
 
-A last row covers slews wider than the widest class. The list is empty when no table is
+A further row covers slews wider than the widest class, and another covers slews with no
+great-circle angle recorded, where there are any. The list is empty when no table is
 configured. The printed ``SLEWS BY REQUIREMENT CLASS`` table follows the group table.
 
 ``visit_table()``

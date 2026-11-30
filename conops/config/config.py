@@ -90,6 +90,7 @@ def _normalize_attitude_constraint_scopes(
         scopes[_mode_name(mode)] = normalized
         activity_configured |= _mode_name(mode) == ACSMode.ACTIVITY.name
     if not activity_configured:
+        # An activity is held under the IDLE scopes unless it has its own.
         scopes[ACSMode.ACTIVITY.name] = list(scopes[ACSMode.IDLE.name])
     return scopes
 

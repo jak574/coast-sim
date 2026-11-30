@@ -3823,7 +3823,7 @@ class PriorityScheduler:
         return ready
 
     def _place_activity(self, activity: ScheduledActivity) -> None:
-        """Reserve an activity as a fixed block in IDLE mode.
+        """Reserve an activity as a fixed block in its hold mode.
 
         It holds the attitude of whatever precedes it: as reserved, the
         block before it or the start attitude, and later the science placed

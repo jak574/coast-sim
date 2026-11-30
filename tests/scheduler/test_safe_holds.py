@@ -380,9 +380,13 @@ def test_ledger_counts_safe_load_only_from_hold_start_and_invalidates_mode_cache
     safe = config.spacecraft_bus.power(ACSMode.SAFE) + config.payload.power(
         ACSMode.SAFE, instrument_modes=hold.instrument_modes
     )
-    assert addition.amount == pytest.approx(idle / 6 + safe * 5 / 6)
+    # The wait before the hold is idle time without the activity's modes.
+    waiting = config.spacecraft_bus.power(ACSMode.IDLE) + config.payload.power(
+        ACSMode.IDLE
+    )
+    assert addition.amount == pytest.approx(waiting / 6 + safe * 5 / 6)
     entry.safe_hold = False
-    assert ledger.addition(entry).amount == pytest.approx(idle)
+    assert ledger.addition(entry).amount == pytest.approx(waiting / 6 + idle * 5 / 6)
 
 
 def test_fixed_fault_safe_pose_is_retained():

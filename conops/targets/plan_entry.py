@@ -408,10 +408,16 @@ class PlanEntry(BaseModel):
         default_factory=lambda: ([], []), exclude=True
     )
     slewdist: float = 0.0
-    great_circle_deg: float = 0.0
-    """The great-circle angle between the pointings the entry's slew joins,
-    in degrees, beside ``slewdist``, the rotation flown; what a slew
-    requirement class is written in."""
+    great_circle_deg: float | None = Field(
+        default=None,
+        exclude_if=lambda v: v is None,
+        description=(
+            "The great-circle angle between the pointings the entry's slew "
+            "joins, in degrees, beside slewdist, the rotation flown; what a "
+            "slew requirement class is written in. None where it was not "
+            "recorded, as in a plan written before the field existed"
+        ),
+    )
     sun_vector_change_deg: float = 0.0
     """How far the entry's slew moves the Sun's direction in the body frame,
     in degrees; what the thermal settling table is written in. Zero without
@@ -1432,6 +1438,9 @@ class PlanEntry(BaseModel):
         # coordinates are defined in an off-axis instrument frame.
         endra, enddec, endroll = self.target_body_attitude()
         self.predict_slew(lastra, lastdec, endra=endra, enddec=enddec)
+        self.great_circle_deg = self._great_circle_from(
+            lastra, lastdec, lastroll, (endra, enddec, endroll)
+        )
 
         assert self.acs_config is not None, (
             "ACS config must be set to calculate slew time"
@@ -1511,6 +1520,26 @@ class PlanEntry(BaseModel):
             ephem, utime, (start[0], start[1], float(startroll)), end
         )
         return acs.settle_seconds(change)
+
+    def _great_circle_from(
+        self,
+        lastra: float,
+        lastdec: float,
+        lastroll: float | None,
+        end: tuple[float, float, float],
+    ) -> float | None:
+        """The great-circle angle of the slew from a prior attitude to
+        ``end``; None where a spacecraft frame makes it depend on rolls that
+        are not known."""
+        from ..simulation.slew import pointing_great_circle_deg
+
+        frame = getattr(getattr(self.config, "spacecraft_bus", None), "frame", None)
+        rolls_known = lastroll is not None and -1.0 not in (lastroll, self.roll)
+        if frame is not None and not frame.is_identity and not rolls_known:
+            return None
+        return pointing_great_circle_deg(
+            self.config, (lastra, lastdec, lastroll or 0.0), end
+        )
 
     def predict_slew(
         self,
