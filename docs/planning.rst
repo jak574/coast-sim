@@ -161,8 +161,7 @@ Plan entries record the position at the slew's end and the track itself, which a
 plan replay without the track observes as a fixed pointing.
 
 The priority planner reserves the tracking endpoint and braking time before
-planning the next slew. Sequence steps without coordinates follow the target's
-track; steps with explicit coordinates observe a fixed reference.
+planning the next slew. Every step of a sequence follows the target's track.
 ``SequentialScheduler`` (and its ``DumbScheduler`` alias) rejects moving targets;
 use ``PriorityScheduler`` or ``QueueDITL`` for these observations.
 
@@ -645,26 +644,32 @@ generate, less what a committed contact downlinks.
 Observation sequences
 ^^^^^^^^^^^^^^^^^^^^^
 
-Some observations are a fixed series of steps rather than one pointing held for a
-time: a reference star, then the target, then the reference again, each for its own
-duration and perhaps with its own instrument, with calibration steps that take time
-but collect no science. A :class:`~conops.targets.ObservationSequence` on a
+Some observations are a fixed series of steps at one target rather than one exposure
+held for a time: an acquisition, then the science, then a calibration, each for its
+own duration and perhaps with its own instrument or roll, with calibration steps that
+take time but collect no science. A :class:`~conops.targets.ObservationSequence` on a
 :class:`~conops.targets.Pointing` lists the steps (``SequenceStep``: a name, a
-duration, an optional pointing and instrument, whether it collects science, and
+duration, an optional instrument, whether it collects science, and
 whether it pays the setup budget, and an optional ``roll_offset_deg`` on top of the
 target's own roll), and ``visits`` says how many times the sequence is
 wanted. A sequence target's snapshot is one visit's science, no more and no less, and
 its exposure is its visits' science unless given.
 
+Every step observes the target the sequence is on. A step has no coordinates of its
+own, and a step that names ``ra`` or ``dec`` is rejected. An observation of another
+pointing, such as a reference star, is a target of its own. An observation group
+(``observation_groups``, see :doc:`configuration`) keeps such targets under one window
+and prefers them one after another.
+
 Dispatch observes a visit step by step. The target is selected as any other, with the
-visit's calibration, the slews between steps that point elsewhere and any step setup
+visit's calibration, the roll slews between steps and any step setup
 counted in the time it needs; its first step is the observation admitted, paying the
 payload's setup, and when a step's time is up the next starts at once, with a real
-slew where it points elsewhere, no setup unless the step asks for it, and cleanup and
-handoff after the last step only. A step at the pointing of the step before keeps the
-power-optimal roll found there, as the planners do, so its roll offset is a roll-only
+slew where it rolls, no setup unless the step asks for it, and cleanup and
+handoff after the last step only. A step after the first keeps the
+power-optimal roll found at the first, as the planners do, so its roll offset is a roll-only
 slew and the same offset leaves the attitude where it is. Nothing is inserted inside
-a visit: a Target of Opportunity waits for it to end. A step that cannot be observed, because its pointing
+a visit: a Target of Opportunity waits for it to end. A step that cannot be observed, because the target
 is not visible throughout, its attitude or slew is constrained, or a ground pass
 falls in it, cuts the visit short, as does any other termination of a step; the cut
 is recorded on the target, which is revisited for the rest from its first step.
@@ -676,7 +681,7 @@ fixed science readout amount.
 
 The planners place a visit as one block of steps. The priority-first scheduler
 builds the chain from a candidate start: the first step's collection begins its
-setup after the slew in, each later step follows a slew where it points elsewhere
+setup after the slew in, each later step follows a slew where it rolls
 and the setup budget where it asks, and cleanup and handoff come after the last;
 every step must be visible and allowed throughout and every slew between steps
 allowed, else the start is tried later. The visit fits before the next activity or
@@ -687,8 +692,7 @@ data and the battery ledger the slews and holds of every step. A visit that woul
 run past the end of the horizon is not placed, and nothing of it is checked beyond
 the horizon, which can end with the ephemeris. Local search moves a
 visit as one block, and CP-SAT models it as one task whose length includes the
-calibration, the slews between steps, pointing elsewhere or rolling at the same
-pointing, and any step setup, arriving at the first
+calibration, the roll slews between steps and any step setup, arriving at the first
 step's attitude and leaving from the last's. A rolling run credits each executed
 step to its target, science or calibration, and ``DITL`` commands the steps as it
 commands any science entries. Each planned step carries the same ``visit_begin``

@@ -69,8 +69,6 @@ def test_sequence_planning_counts_only_the_science_steps(
                     name="calibration",
                     duration_seconds=1800,
                     science=False,
-                    ra=107,
-                    dec=11,
                 ),
                 SequenceStep(name="science B", duration_seconds=300),
             ]

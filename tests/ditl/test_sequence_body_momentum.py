@@ -46,8 +46,6 @@ def test_sequence_momentum_forecast_uses_each_steps_physical_body_attitude(
                 SequenceStep(
                     name="b",
                     duration_seconds=600,
-                    ra=85,
-                    dec=-22,
                     roll_offset_deg=20,
                     instrument_name=("Scope" if instrument == "Camera" else "Camera")
                     if switch_instrument

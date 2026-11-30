@@ -20,7 +20,7 @@ from .planning_scenario import BEGIN, MIN, PATCH, T0
 from .planning_scenario import make_config as _config
 from .planning_scenario import make_target as _target
 from .test_instrument_modes import _moded_config
-from .test_observation_sequences import REFERENCE, SCIENCE, SEQUENCE, TARGET, TIMING
+from .test_observation_sequences import OFFSET, SCIENCE, SEQUENCE, TARGET, TIMING
 
 HOURS = 6
 STEP = 60
@@ -85,10 +85,9 @@ def _check_chain(chain: list, timing: ObservationTiming = TIMING) -> None:
     )
     for entry, step in zip(chain, SEQUENCE.steps):
         assert entry.exposure == pytest.approx(step.duration_seconds)
-    assert (chain[1].ra, chain[1].dec) == REFERENCE
-    assert (chain[2].ra, chain[2].dec) == TARGET
-    # Reference to target and back: real slews; same pointing: none.
-    assert chain[1].slewdist == 0 and chain[2].slewdist > 0 and chain[3].slewdist > 0
+    assert all((entry.ra, entry.dec) == TARGET for entry in chain)
+    # To the target's own roll and on past it: real slews; the same roll: none.
+    assert chain[1].slewtime == 0 and chain[2].slewtime > 0 and chain[3].slewtime > 0
 
 
 def _execute(config: MissionConfig, plan: Plan, hours: int = HOURS) -> DITL:
@@ -220,9 +219,7 @@ class TestPriorityScheduler:
             steps=[
                 SequenceStep(name="a", duration_seconds=STEP),
                 SequenceStep(name="b", duration_seconds=STEP, roll_offset_deg=30.0),
-                SequenceStep(
-                    name="c", duration_seconds=STEP, ra=PATCH[1][0], dec=PATCH[1][1]
-                ),
+                SequenceStep(name="c", duration_seconds=STEP, roll_offset_deg=-30.0),
             ]
         )
         target = Pointing(
@@ -438,7 +435,7 @@ class TestReplanCutoff:
         )
         ditl.step_size = STEP
         # The visit is the first observation: its target step begins after
-        # the two reference steps and the setup.
+        # the two offset steps and the setup.
         submit = T0 + 20 * MIN
         ditl.submit_too(
             obsid=900,
@@ -473,8 +470,7 @@ class TestReplanCutoff:
     def test_a_visit_closing_on_a_step_named_like_its_first_is_finished(
         self,
     ) -> None:
-        """A visit that returns to the reference at its end carries the
-        first step's name again. Kept across a replan cutoff by the
+        """A visit whose last step has the same name as its first. Kept across a replan cutoff by the
         sequence's step order, not the first step's name, the closing
         steps stay committed and every executed visit is complete."""
         closing = ObservationSequence(
@@ -482,16 +478,14 @@ class TestReplanCutoff:
                 SequenceStep(
                     name="ref",
                     duration_seconds=10 * MIN,
-                    ra=REFERENCE[0],
-                    dec=REFERENCE[1],
+                    roll_offset_deg=OFFSET,
                     science=False,
                 ),
                 SequenceStep(name="target", duration_seconds=20 * MIN),
                 SequenceStep(
                     name="ref",
                     duration_seconds=5 * MIN,
-                    ra=REFERENCE[0],
-                    dec=REFERENCE[1],
+                    roll_offset_deg=OFFSET,
                 ),
             ]
         )
@@ -616,18 +610,16 @@ class TestStepBudgets:
         moving = ObservationSequence(
             steps=[
                 SequenceStep(
-                    name="reference",
+                    name="offset",
                     duration_seconds=5 * MIN,
-                    ra=REFERENCE[0],
-                    dec=REFERENCE[1],
+                    roll_offset_deg=OFFSET,
                     science=False,
                 ),
                 SequenceStep(name="target", duration_seconds=20 * MIN, setup=True),
                 SequenceStep(
-                    name="reference again",
+                    name="offset again",
                     duration_seconds=5 * MIN,
-                    ra=REFERENCE[0],
-                    dec=REFERENCE[1],
+                    roll_offset_deg=OFFSET,
                 ),
             ]
         )

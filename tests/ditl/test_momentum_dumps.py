@@ -392,7 +392,7 @@ class TestDispatch:
             sequence=ObservationSequence(
                 steps=[
                     SequenceStep(name="a", duration_seconds=step),
-                    SequenceStep(name="b", duration_seconds=step, ra=82.0, dec=-20.0),
+                    SequenceStep(name="b", duration_seconds=step, roll_offset_deg=30.0),
                     SequenceStep(name="c", duration_seconds=step),
                 ]
             ),

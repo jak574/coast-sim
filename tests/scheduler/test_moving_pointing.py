@@ -165,16 +165,18 @@ class TestPlanner:
             "Tracking moving target 700" in e.description for e in replay.log.events
         )
 
-    @pytest.mark.parametrize("reference_first", [True, False])
+    @pytest.mark.parametrize("calibration_first", [True, False])
     @pytest.mark.parametrize("backend", ["priority", "queue"])
-    def test_sequence_tracks_only_implicit_target_steps(
-        self, reference_first: bool, backend: str
+    def test_every_step_of_a_sequence_tracks_the_target(
+        self, calibration_first: bool, backend: str
     ) -> None:
         config = _config(1)
         end = BEGIN + timedelta(hours=1)
-        reference = SequenceStep(name="reference", duration_seconds=120, ra=110, dec=10)
+        calibration = SequenceStep(
+            name="calibration", duration_seconds=120, science=False
+        )
         science = SequenceStep(name="target", duration_seconds=120)
-        steps = [reference, science] if reference_first else [science, reference]
+        steps = [calibration, science] if calibration_first else [science, calibration]
         mover = MovingPointing(
             config=config,
             obsid=700,
@@ -183,9 +185,7 @@ class TestPlanner:
             sequence=ObservationSequence(steps=steps),
         )
         # Dispatch and offline planning derive exactly the same step requests.
-        assert [mover.step_pointing(i).moves for i in range(2)] == [
-            step.name == "target" for step in steps
-        ]
+        assert all(mover.step_pointing(i).moves for i in range(2))
         if backend == "priority":
             plan = PriorityScheduler(
                 config, [mover], BEGIN, end, step_size=2
@@ -197,11 +197,8 @@ class TestPlanner:
             assert dispatch.validate_plan_matches_execution() == []
             plan = dispatch.plan
         assert len(plan) == 2
-        assert [entry.moves for entry in plan] == [
-            step.name == "target" for step in steps
-        ]
-        ref = next(entry for entry in plan if entry.step == "reference")
-        assert (ref.ra, ref.dec) == (110, 10)
+        assert [entry.step for entry in plan] == [step.name for step in steps]
+        assert all(entry.moves for entry in plan)
         replay = DITL(
             config=config,
             plan=Plan.model_validate_json(plan.model_dump_json()),

@@ -1976,10 +1976,6 @@ class QueueDITL(DITLMixin, DITLStats):
             )
             target = run.parent.step_pointing(index)
             previous = motions[-1]
-            if sequence.pointing_of(
-                index, run.parent.ra, run.parent.dec
-            ) != sequence.pointing_of(index - 1, run.parent.ra, run.parent.dec):
-                optimum = self._power_optimal_roll(target, execution_time)
             motion = self._new_ppt_slew(target, execution_time)
             motion.slewstart = execution_time
             motion.startra, motion.startdec, motion.startroll = (
@@ -2321,10 +2317,6 @@ class QueueDITL(DITLMixin, DITLStats):
             if start >= context.uend:
                 return False
             pointing = parent.step_pointing(index)
-            if sequence.pointing_of(
-                index, parent.ra, parent.dec
-            ) != sequence.pointing_of(index - 1, parent.ra, parent.dec):
-                optimum = self._power_optimal_roll(pointing, start)
             roll = pointing.requested_roll(optimum, limit)
             if roll is None:
                 return False
@@ -2414,7 +2406,7 @@ class QueueDITL(DITLMixin, DITLStats):
 
     def _start_sequence_step(self, utime: float) -> None:
         """Observe the visit's next step straight after the last: slew to it
-        where it points elsewhere, with no setup unless the step asks, and
+        where it rolls, with no setup unless the step asks, and
         cleanup only after the last step. A step that cannot be observed
         (not visible, constrained, or over a pass) cuts the visit."""
         run = self._sequence
@@ -2427,15 +2419,11 @@ class QueueDITL(DITLMixin, DITLStats):
         execution_time = (
             utime + ceil((execution_time - utime) / self.step_size) * self.step_size
         )
-        # A step at the pointing of the step before keeps the power-optimal
-        # roll found there, as the planners do: its own roll offset is then a
-        # roll-only slew, and the same offset leaves the attitude where it
-        # is. A step elsewhere finds the optimum afresh.
-        parent = run.parent
-        same_pointing = run.index > 0 and run.sequence.pointing_of(
-            run.index, parent.ra, parent.dec
-        ) == run.sequence.pointing_of(run.index - 1, parent.ra, parent.dec)
-        if run.optimum is None or not same_pointing:
+        # Every step is at the target's pointing, so a step after the first
+        # keeps the power-optimal roll found there, as the planners do: its
+        # own roll offset is then a roll-only slew, and the same offset
+        # leaves the attitude where it is.
+        if run.optimum is None or run.index == 0:
             run.optimum = self._power_optimal_roll(ppt, execution_time)
         self._complete_ppt_slew(slew, ppt, utime, execution_time, optimum=run.optimum)
         # The checks below read the observation under way.

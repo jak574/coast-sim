@@ -192,7 +192,7 @@ def _visit(
         merit=100,
         sequence=ObservationSequence(
             steps=[
-                SequenceStep(name="reference", duration_seconds=300, ra=30, dec=0),
+                SequenceStep(name="offset", duration_seconds=300, roll_offset_deg=10.0),
                 SequenceStep(name="target", duration_seconds=900),
             ]
         ),
@@ -479,15 +479,15 @@ def test_the_batterys_own_alert_gives_up_nothing_without_a_charging_attitude(
 def _distant_visit(
     monkeypatch: pytest.MonkeyPatch, alert: tuple[float, float], steps: int = 2
 ) -> tuple[QueueDITL, Pointing]:
-    """A visit whose steps are 150 degrees apart, so a long slew separates them."""
+    """A visit whose steps are 150 degrees apart in roll, so a long slew
+    separates them."""
     ditl, target = _visit(monkeypatch, alert)
     target.sequence = ObservationSequence(
         steps=[
             SequenceStep(
                 name=f"step{i}",
                 duration_seconds=300,
-                ra=20 if i % 2 == 0 else 170,
-                dec=0,
+                roll_offset_deg=None if i % 2 == 0 else 150.0,
             )
             for i in range(steps)
         ]
@@ -500,7 +500,7 @@ def _check_distant_cut(
 ) -> None:
     charge = _entries(ditl, ObsType.CHARGE)[0]
     entries = _entries(ditl, ObsType.AT)
-    first, abandoned = [e for e in entries if e.begin < charge.begin]
+    first, abandoned = (e for e in entries if e.begin < charge.begin)
     assert first.collection_end - first.collection_begin == 300
     assert abandoned.collection_end == abandoned.collection_begin
     assert abandoned.end - abandoned.collection_end == 125

@@ -16,7 +16,6 @@ from conops.ditl import QueueDITL, RollingHorizonDITL
 from conops.schedulers import PriorityScheduler
 from conops.schedulers.context import SchedulingContext
 from conops.targets import ObservationSequence, Plan, Pointing, SequenceStep
-from conops.targets.sequence import _separation_deg as _separation
 
 from .planning_scenario import BEGIN, MIN, PATCH, T0
 from .planning_scenario import make_config as _config
@@ -26,28 +25,21 @@ HOURS = 6
 STEP = 60
 END = BEGIN + timedelta(hours=HOURS)
 TARGET = PATCH[0]
-REFERENCE = PATCH[2]
+OFFSET = 30.0
+"""The roll, in degrees, the offset steps are observed at."""
+BORESIGHT = (1.0, 0.0, 0.0)
 SEQUENCE = ObservationSequence(
     steps=[
         SequenceStep(
-            name="reference calibration",
+            name="offset calibration",
             duration_seconds=10 * MIN,
-            ra=REFERENCE[0],
-            dec=REFERENCE[1],
+            roll_offset_deg=OFFSET,
             science=False,
         ),
-        SequenceStep(
-            name="reference",
-            duration_seconds=5 * MIN,
-            ra=REFERENCE[0],
-            dec=REFERENCE[1],
-        ),
+        SequenceStep(name="offset", duration_seconds=5 * MIN, roll_offset_deg=OFFSET),
         SequenceStep(name="target", duration_seconds=20 * MIN),
         SequenceStep(
-            name="reference again",
-            duration_seconds=5 * MIN,
-            ra=REFERENCE[0],
-            dec=REFERENCE[1],
+            name="opposite offset", duration_seconds=5 * MIN, roll_offset_deg=-OFFSET
         ),
     ]
 )
@@ -85,8 +77,18 @@ class TestModel:
     def test_science_and_calibration_seconds(self) -> None:
         assert SEQUENCE.science_seconds == SCIENCE
         assert SEQUENCE.calibration_seconds == 10 * MIN
-        assert SEQUENCE.pointing_of(2, 1.0, 2.0) == (1.0, 2.0)
-        assert SEQUENCE.pointing_of(1, 1.0, 2.0) == REFERENCE
+
+    @pytest.mark.parametrize("given", [{"ra": 10.0}, {"dec": -5.0}])
+    def test_a_step_has_no_pointing_of_its_own(self, given: dict[str, float]) -> None:
+        """Every step observes the sequence's target, so a step that names
+        coordinates is rejected; empty values from an older file are
+        dropped."""
+        with pytest.raises(ValueError, match="every step observes"):
+            SequenceStep(name="elsewhere", duration_seconds=60, **given)  # type: ignore[arg-type]
+        step = SequenceStep.model_validate(
+            {"name": "here", "duration_seconds": 60, "ra": None, "dec": None}
+        )
+        assert "ra" not in step.model_dump() and "dec" not in step.model_dump()
 
     def test_a_sequence_sets_the_targets_snapshot_and_exposure(self) -> None:
         config = _config(2)
@@ -111,15 +113,17 @@ class TestModel:
         )
         assert with_setup.step_timing(TIMING, 1).setup_seconds == 120
 
-    def test_overhead_counts_calibration_and_the_slews_between_pointings(self) -> None:
+    def test_overhead_counts_calibration_and_the_rolls_between_steps(self) -> None:
         config = _config(2)
         acs = config.spacecraft_bus.attitude_control
         target = _sequence_target(config)
         overhead = target.sequence_overhead_seconds(acs, TIMING)
-        # Two slews between the reference and the target, each a few
-        # degrees plus settling, on top of the calibration step.
+        # Two rolls, to the target's own roll and on past it, each with its
+        # settling, on top of the calibration step.
         assert overhead > 10 * MIN + 2 * acs.settle_time
-        assert overhead < 10 * MIN + 2 * acs.slew_time(10.0)
+        assert overhead == pytest.approx(
+            10 * MIN + 2 * acs.slew_time(OFFSET, BORESIGHT)
+        )
         assert (
             _target(config, 1, 10.0, 10.0).sequence_overhead_seconds(acs, TIMING) == 0
         )
@@ -145,47 +149,21 @@ class TestModel:
             + acs.slew_time(30.0, axis)
             + acs.slew_time(175.0, axis)
         )
-        assert rolls.overhead_seconds(acs, TIMING, 10.0, 10.0) == pytest.approx(
-            expected
-        )
-        # A roll with a change of pointing is flown in that slew.
-        elsewhere = ObservationSequence(
-            steps=[
-                SequenceStep(name="a", duration_seconds=60),
-                SequenceStep(
-                    name="b",
-                    duration_seconds=60,
-                    ra=REFERENCE[0],
-                    dec=REFERENCE[1],
-                    roll_offset_deg=15.0,
-                ),
-            ]
-        )
-        no_roll = ObservationSequence(
-            steps=[
-                SequenceStep(name="a", duration_seconds=60),
-                SequenceStep(
-                    name="b", duration_seconds=60, ra=REFERENCE[0], dec=REFERENCE[1]
-                ),
-            ]
-        )
-        assert elsewhere.overhead_seconds(acs, TIMING, *TARGET) == pytest.approx(
-            no_roll.overhead_seconds(acs, TIMING, *TARGET)
-        )
+        assert rolls.overhead_seconds(acs, TIMING) == pytest.approx(expected)
 
     def test_step_starts_place_each_step_after_the_slews_and_setups(self) -> None:
-        """Each step begins after the steps before it, the slews between
-        pointings and the setup of a step that asks for it; the overhead is
+        """Each step begins after the steps before it, the rolls between
+        steps and the setup of a step that asks for it; the overhead is
         the visit's length beyond its science."""
         config = _config(2)
         acs = config.spacecraft_bus.attitude_control
-        starts = SEQUENCE.step_starts(acs, TIMING, *TARGET)
-        slew = acs.slew_time(_separation(REFERENCE, TARGET))
+        starts = SEQUENCE.step_starts(acs, TIMING)
+        slew = acs.slew_time(OFFSET, BORESIGHT)
         assert starts[0] == 0.0
         assert starts[1] == pytest.approx(10 * MIN)
         assert starts[2] == pytest.approx(15 * MIN + slew)
         assert starts[3] == pytest.approx(35 * MIN + 2 * slew)
-        assert SEQUENCE.overhead_seconds(acs, TIMING, *TARGET) == pytest.approx(
+        assert SEQUENCE.overhead_seconds(acs, TIMING) == pytest.approx(
             starts[3] + 5 * MIN - SCIENCE
         )
         with_setup = ObservationSequence(
@@ -194,15 +172,15 @@ class TestModel:
                 SequenceStep(name="b", duration_seconds=60, setup=True),
             ]
         )
-        assert with_setup.step_starts(acs, TIMING, *TARGET) == [0.0, 60.0 + 120.0]
+        assert with_setup.step_starts(acs, TIMING) == [0.0, 60.0 + 120.0]
 
     def test_step_pointings(self) -> None:
         config = _config(2)
         target = _sequence_target(config)
         calibration = target.step_pointing(0)
         science = target.step_pointing(2)
-        assert (calibration.ra, calibration.dec) == REFERENCE
-        assert calibration.calibration and calibration.step == "reference calibration"
+        assert (calibration.ra, calibration.dec) == TARGET
+        assert calibration.calibration and calibration.step == "offset calibration"
         assert calibration.science_data == {}
         assert (science.ra, science.dec) == TARGET and not science.calibration
         assert science.obsid == 500 and science.name == "Campaign: target"
@@ -268,10 +246,10 @@ class TestDispatch:
         ditl = self._run()
         steps = _steps(ditl.plan)
         assert [e.step for e in steps] == [
-            "reference calibration",
-            "reference",
+            "offset calibration",
+            "offset",
             "target",
-            "reference again",
+            "opposite offset",
         ]
         assert [e.calibration for e in steps] == [True, False, False, False]
         for earlier, later in zip(steps, steps[1:]):
@@ -289,17 +267,18 @@ class TestDispatch:
         )
         assert float(steps[3].end) - float(steps[3].collection_end) == 60
         assert float(steps[2].end) - float(steps[2].collection_end) == 0
-        # Each step collects its duration; the reference steps point elsewhere.
+        # Each step collects its duration, and all are at the target.
         for entry, step in zip(steps, SEQUENCE.steps):
             assert entry.exposure == pytest.approx(step.duration_seconds, abs=STEP)
-        assert (steps[1].ra, steps[1].dec) == REFERENCE
-        assert (steps[2].ra, steps[2].dec) == TARGET
-        # The reference step keeps the roll of the calibration step at the
-        # same pointing, with no slew, rather than following the drift of
-        # the power-optimal roll; the steps elsewhere find it afresh.
+        assert all((step.ra, step.dec) == TARGET for step in steps)
+        # The offset step keeps the roll of the calibration step before it,
+        # with no slew, rather than following the drift of the
+        # power-optimal roll; the steps at another roll slew about the
+        # boresight.
         assert float(steps[1].roll) == float(steps[0].roll)
         assert steps[1].slewdist == 0 and steps[1].slewtime == 0
-        assert steps[2].slewdist > 0 and steps[3].slewdist > 0
+        assert steps[2].slewtime > 0 and steps[3].slewtime > 0
+        assert float(steps[2].roll) != float(steps[1].roll)
         # The target is credited the science and the calibration separately.
         target = next(t for t in ditl.queue.targets if t.obsid == 500)
         assert target.collected_seconds == pytest.approx(SCIENCE, abs=STEP)
@@ -314,10 +293,10 @@ class TestDispatch:
         ditl = self._run(visits=2)
         steps = _steps(ditl.plan)
         assert [e.step for e in steps] == 2 * [
-            "reference calibration",
-            "reference",
+            "offset calibration",
+            "offset",
             "target",
-            "reference again",
+            "opposite offset",
         ]
         target = next(t for t in ditl.queue.targets if t.obsid == 500)
         assert target.collected_seconds == pytest.approx(2 * SCIENCE, abs=2 * STEP)
@@ -345,10 +324,10 @@ class TestDispatch:
         assert ditl.calc()
         steps = _steps(ditl.plan)
         assert [e.step for e in steps] == [
-            "reference calibration",
-            "reference",
+            "offset calibration",
+            "offset",
             "target",
-            "reference again",
+            "opposite offset",
         ]
         burst = [e for e in ditl.plan if e.obsid == 9000]
         assert burst and float(burst[0].begin) >= float(steps[-1].end)

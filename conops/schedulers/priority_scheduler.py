@@ -3579,8 +3579,7 @@ class PriorityScheduler:
         unreachable = 0
         search_end = min(idle_limit, gap_end)
 
-        # A visit arrives at its first step, which may point elsewhere than
-        # the target and ask for its own roll.
+        # A visit arrives at its first step, which may ask for its own roll.
         arrival_pointing = (
             target.step_pointing(0) if target.sequence is not None else target
         )
@@ -3948,16 +3947,11 @@ class PriorityScheduler:
         for index, step in enumerate(sequence.steps):
             pointing = target.step_pointing(index)
             if index > 0:
-                # A step at the pointing of the one before keeps the
-                # power-optimal roll found there, so its own roll offset is
-                # a roll-only slew and no offset leaves it where it is,
-                # though ACS still settles as for any commanded slew; one
-                # elsewhere slews to its own attitude.
-                same_pointing = sequence.pointing_of(
-                    index, target.ra, target.dec
-                ) == sequence.pointing_of(index - 1, target.ra, target.dec)
-                if not same_pointing:
-                    previous_optimum = self.ctx.optimum_roll(pointing, cursor)
+                # Every step is at the target's pointing, so a step after
+                # the first keeps the power-optimal roll found there: its
+                # own roll offset is a roll-only slew and no offset leaves
+                # it where it is, though ACS still settles as for any
+                # commanded slew.
                 requested = pointing.requested_roll(previous_optimum, limit)
                 if requested is None:
                     # The step's roll is beyond the ACS limit now.
@@ -3965,8 +3959,7 @@ class PriorityScheduler:
                 step_roll = float(requested)
                 step_attitude = (
                     previous
-                    if same_pointing
-                    and abs(step_roll - previous_roll) < ROLL_TOLERANCE_DEG
+                    if abs(step_roll - previous_roll) < ROLL_TOLERANCE_DEG
                     else pointing.target_body_attitude(step_roll, at=cursor)
                 )
                 # Commands execute on simulation steps: the slew starts on the

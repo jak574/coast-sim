@@ -142,16 +142,13 @@ class TestStepRolls:
         assert ditl.validate_plan_matches_execution() == []
 
     def test_a_visit_arrives_at_its_first_step(self) -> None:
-        """A visit whose first step points elsewhere than the target is
-        reached at that step's attitude."""
+        """A visit whose first step asks for a roll of its own is reached at
+        that step's attitude, not at the target's own roll."""
         config = _roll_config()
         away = ObservationSequence(
             steps=[
                 SequenceStep(
-                    name="reference",
-                    duration_seconds=5 * MIN,
-                    ra=PATCH[2][0],
-                    dec=PATCH[2][1],
+                    name="offset", duration_seconds=5 * MIN, roll_offset_deg=10.0
                 ),
                 SequenceStep(name="target", duration_seconds=10 * MIN),
             ]
@@ -168,9 +165,11 @@ class TestStepRolls:
         scheduler = PriorityScheduler(config, [target], BEGIN, END, step_size=STEP)
         plan = scheduler.schedule()
         steps = [e for e in plan if e.obsid == 601]
-        assert (steps[0].ra, steps[0].dec) == PATCH[2]
+        assert all((step.ra, step.dec) == PATCH[0] for step in steps)
+        assert float(steps[0].roll) - float(steps[1].roll) == pytest.approx(10.0)
         visit = next(b for b in scheduler.timeline if b.is_visit)
-        assert visit.attitude_in[:2] == pytest.approx(PATCH[2])
+        assert visit.attitude_in[2] == pytest.approx(float(steps[0].roll))
+        assert visit.attitude_out[2] == pytest.approx(float(steps[1].roll))
         replay = Plan.model_validate_json(plan.model_dump_json())
         ditl = DITL(
             config=config,

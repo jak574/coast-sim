@@ -233,20 +233,13 @@ class TestDispatch:
         assert any(e.startswith("Thruster dump unloads") for e in events)
 
 
-@pytest.mark.parametrize("roll_only", [False, True])
-def test_every_visit_step_is_flown_at_the_admitted_rate(roll_only: bool) -> None:
+def test_every_visit_step_is_flown_at_the_admitted_rate() -> None:
     config = _config()
     target = _target(config)
     sequence = ObservationSequence(
         steps=[
             SequenceStep(name="first", duration_seconds=600),
-            SequenceStep(
-                name="second",
-                duration_seconds=600,
-                ra=80.0 if roll_only else 110.0,
-                dec=-20.0 if roll_only else 10.0,
-                roll_offset_deg=90.0 if roll_only else None,
-            ),
+            SequenceStep(name="second", duration_seconds=600, roll_offset_deg=90.0),
         ]
     )
     target = Pointing(
@@ -310,7 +303,7 @@ def test_an_impossible_internal_slew_rejects_the_visit_before_it_starts() -> Non
         sequence=ObservationSequence(
             steps=[
                 SequenceStep(name="first", duration_seconds=600),
-                SequenceStep(name="second", duration_seconds=600, ra=110, dec=10),
+                SequenceStep(name="second", duration_seconds=600, roll_offset_deg=90.0),
             ]
         ),
     )
