@@ -326,6 +326,22 @@ class TargetQueue:
         seconds = overhead(self.acs_config, self._timing(target))
         return float(seconds) if isinstance(seconds, (int, float)) else 0.0
 
+    def _member_seconds(self, target: Pointing) -> float:
+        """Seconds ``target`` still takes as a member of a group: the science
+        it has left, the calibration steps and step slews of a sequence
+        visit, and its setup and cleanup. The slews between members are not
+        counted."""
+        timing = self._timing(target)
+        budgets = (
+            getattr(timing, "setup_seconds", 0.0),
+            getattr(timing, "cleanup_seconds", 0.0),
+        )
+        return (
+            float(target.exptime or 0.0)
+            + self._visit_overhead(target)
+            + sum(float(b) for b in budgets if isinstance(b, (int, float)))
+        )
+
     def _repoints_forbidden(self, target: Pointing) -> bool:
         """Whether an antenna repoint must not fall in an observation of ``target``."""
         if self.coverage is None or not self.coverage.repoints:
@@ -706,7 +722,7 @@ class TargetQueue:
                 # request whose window would close while the group runs
                 # cannot. The group waits for it (see group_start_wait).
                 members = set(group.members)
-                needed = sum(float(t.exptime or 0.0) for t in unfinished)
+                needed = sum(self._member_seconds(t) for t in unfinished)
                 closing = [
                     (obsid, closes)
                     for obsid, target in queued.items()

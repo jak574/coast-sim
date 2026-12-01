@@ -525,3 +525,54 @@ def test_a_group_under_way_does_not_wait_for_a_request_it_holds_back() -> None:
         assert collected == 40 * MIN
     # Slews and settling between the members, and no wait for the timed visit.
     assert max(_gaps_in_group(ditl.plan)) < 15 * MIN
+
+
+def test_dispatch_holds_the_group_for_its_calibration_time_too() -> None:
+    """A group whose visits are mostly calibration runs far longer than its
+    science. A window that closes after the science would be collected, but
+    before the group would end, still holds the group."""
+    from conops.targets import ObservationSequence, SequenceStep
+
+    config = _config()
+    visit = ObservationSequence(
+        steps=[
+            SequenceStep(name="calibration", duration_seconds=50 * MIN, science=False),
+            SequenceStep(name="science", duration_seconds=10 * MIN),
+        ]
+    )
+    members = [
+        Pointing(
+            config=config,
+            obsid=k,
+            name=f"T{k}",
+            ra=PATCH[k][0],
+            dec=PATCH[k][1],
+            merit=60,
+            fom=60,
+            sequence=visit,
+        )
+        for k in (1, 2, 3)
+    ]
+    # Half an hour of science in the group, three hours of visits. The
+    # window closes an hour and a half in.
+    window = (T0 + 60 * MIN, T0 + 90 * MIN)
+    timed = Pointing(
+        config=config,
+        obsid=TIMED,
+        name="Timed",
+        ra=PATCH[4][0],
+        dec=PATCH[4][1],
+        merit=30,
+        fom=30,
+        ss_min=20 * MIN,
+        ss_max=20 * MIN,
+        visit_windows=[VisitWindow(start=window[0], deadline=window[1])],
+    )
+    ditl = _dispatch(config, [*members, timed])
+    science = [e for e in _science(ditl.plan) if not e.calibration]
+    timed_science = [e for e in science if int(e.obsid) == TIMED]
+    assert sum(float(e.exposure or 0) for e in timed_science) == 20 * MIN
+    assert window[0] <= float(timed_science[0].collection_begin) <= window[1]
+    order = _order(ditl.plan)
+    assert order.index(TIMED) < order.index(ORDER[0])
+    _assert_consecutive(ditl.plan, ORDER)
