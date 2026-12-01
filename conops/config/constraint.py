@@ -99,6 +99,22 @@ class _TargetVariants(BaseModel):
         return result
 
 
+class _VisibilityMemo:
+    """Visibility windows already evaluated over the whole of one ephemeris
+    (see :meth:`Constraint.visibility_memo`). Discarded when a configuration
+    is copied deeply."""
+
+    def __init__(self) -> None:
+        self.ephem: object | None = None
+        self.entries: dict[tuple[object, ...], list[list[float]]] = {}
+
+    def __deepcopy__(self, memo: dict[int, Any] | None = None) -> "_VisibilityMemo":
+        result = type(self)()
+        if memo is not None:
+            memo[id(self)] = result
+        return result
+
+
 ConstraintOverrides = dict[str, dict[str, JsonValue]]
 """Parameter values by rust_ephem constraint ``type``, then by parameter
 name, to set on every constraint of that type in a tree."""
@@ -364,6 +380,7 @@ class Constraint(ConfigModel):
     _body_safety_key: tuple[object, ...] | None = PrivateAttr(default=None)
     _body_safety: ConstraintConfig | None = PrivateAttr(default=None)
     _target_variants: _TargetVariants = PrivateAttr(default_factory=_TargetVariants)
+    _visibility_memo: _VisibilityMemo = PrivateAttr(default_factory=_VisibilityMemo)
     _held_over: list[float] | None = PrivateAttr(default=None)
     """The times a pointing is being checked over, while it is (see
     :meth:`held_over`): a miss then evaluates them all in one call."""
@@ -565,6 +582,20 @@ class Constraint(ConfigModel):
         self._science_sample_context = None
 
     _default_clear_cache = clear_cache
+
+    def visibility_memo(
+        self, ephem: object
+    ) -> dict[tuple[object, ...], list[list[float]]]:
+        """Visibility windows already evaluated over the whole of ``ephem``,
+        by what they were evaluated from (see
+        :meth:`PlanEntry._visibility_windows`). They depend on nothing else,
+        so they are kept from plan to plan, and start empty for another
+        ephemeris."""
+        memo = self._visibility_memo
+        if memo.ephem is not ephem:
+            memo.ephem = ephem
+            memo.entries = {}
+        return memo.entries
 
     def cache_stats(self) -> tuple[int, int]:
         """Return (hits, misses) for cache performance monitoring."""
