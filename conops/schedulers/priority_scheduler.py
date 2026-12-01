@@ -1646,6 +1646,11 @@ class PriorityScheduler:
             own = getattr(target, "own_timing", None)
             if isinstance(own, ObservationTiming):
                 self.ctx.register_timing(int(target.obsid), own)
+            # A visit series not yet begun is planned as its first visit,
+            # in the next span the rest of the series can follow from. The
+            # later visits are planned once the first has begun.
+            if getattr(target, "visit_series", None) is not None:
+                target.open_series(self.ctx.ustart)
         self.ctx.slew_rate_fractions = self._slew_caps
         self._battery = self._battery_ledger()
         self._momentum: MomentumForecast | None = None

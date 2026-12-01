@@ -170,6 +170,32 @@ This differs from a category's ``cadence_seconds``, which spaces visits by a
 minimum interval without fixing when they happen. Use visit windows when the times
 themselves matter, and a category cadence when only the spacing does.
 
+Where the spacing matters but the first visit may be taken whenever it fits, give
+the target a :class:`~conops.targets.VisitSeries` in place of visit windows. The
+scheduler places the first visit; each later visit is then due a whole number of
+intervals after the first visit's collection began, and may begin for
+``slack_seconds`` after that. The series keeps its phase from the first visit, so a
+visit taken late in its slack does not move the ones after it.
+
+.. code-block:: python
+
+   from conops.targets import VisitSeries
+
+   Pointing(
+       ...,
+       ss_max=3 * 3600,
+       visit_series=VisitSeries(
+           interval_seconds=9 * 3600, count=4, slack_seconds=3600
+       ),
+   )
+
+The first visit is offered only where every later visit has the target visible in
+its window. ``earliest_start`` and ``deadline`` on the series bound the first visit.
+Once it begins, the later visits are ordinary visit windows on the target
+(``series_anchor`` records when it began). Dispatch then takes them as they open; a
+rolling run replans at once to place them. A planner does not hold time for the
+later visits when it places the first one.
+
 **A sequence of steps.** A request with a ``sequence`` is observed as a fixed
 series of steps, such as a reference star followed by the target. A step can have
 its own pointing, duration and instrument, and can be marked as collecting no
