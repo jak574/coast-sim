@@ -799,6 +799,9 @@ class QueueDITL(DITLMixin, DITLStats):
         self._committed_too = None
         target = commitment.target
         prepared = commitment.prepared
+        # Freeze the admitted value on the parent before creating its first
+        # step. Every later step is built from this parent as well.
+        target.merit_breakdown = commitment.value
         if isinstance(getattr(target, "sequence", None), ObservationSequence):
             # The admitted observation is the sequence's first step.
             target = self._begin_sequence(target, utime)
@@ -817,7 +820,7 @@ class QueueDITL(DITLMixin, DITLStats):
             "merit",
         ):
             setattr(target, name, getattr(prepared, name))
-        target.merit_breakdown = prepared.merit_breakdown
+        target.merit_breakdown = commitment.value
         commitment.slew.at = target
         self.log.log_event(
             utime=utime,
