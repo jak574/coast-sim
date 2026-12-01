@@ -242,6 +242,9 @@ def test_a_higher_value_proposal_cannot_discard_committed_science(monkeypatch, p
     monkeypatch.setattr(scheduler, "_plan_within_momentum", drops_commitment)
     monkeypatch.setattr(scheduler, "_refine_settled_plan", lambda plan: plan)
     monkeypatch.setattr(scheduler, "_augment_selected_plan", lambda plan: plan)
+    # The stand-in proposal acts on this scheduler, so it cannot also serve
+    # as the unseeded search, which runs on a copy.
+    monkeypatch.setattr(scheduler, "_independent_incumbent", lambda: None)
     plan = scheduler.schedule()
     assert scheduler.incumbent_retained
     assert any(

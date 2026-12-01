@@ -85,6 +85,44 @@ def test_seed_dump_cannot_hide_a_feasible_higher_value_visit(planner):
 
 
 @pytest.mark.parametrize("planner", [LocalSearchScheduler, CpSatScheduler])
+def test_no_priority_baseline_is_built_where_the_unseeded_search_succeeds(
+    planner, monkeypatch
+):
+    config, ordinary, urgent, seed = support_scenario()
+    scheduler = planner(
+        config,
+        [ordinary, urgent],
+        BEGIN,
+        BEGIN + timedelta(hours=1),
+        start_plan=seed,
+        include_passes=False,
+        time_limit=0,
+    )
+    searched = []
+    unseeded = scheduler._independent_incumbent
+
+    def counted():
+        searched.append(unseeded())
+        return searched[-1]
+
+    def unwanted():
+        raise AssertionError("the unseeded search already holds the priority plan")
+
+    monkeypatch.setattr(scheduler, "_independent_incumbent", counted)
+    monkeypatch.setattr(scheduler, "_priority_incumbent", unwanted)
+    plan = scheduler.schedule()
+    assert len(searched) == 1 and searched[0] is not None
+    assert (
+        sum(
+            entry.collection_seconds_between(float(entry.begin), float(entry.end))
+            for entry in plan
+            if entry.obsid == urgent.obsid
+        )
+        == 40 * MIN
+    )
+
+
+@pytest.mark.parametrize("planner", [LocalSearchScheduler, CpSatScheduler])
 def test_failed_native_search_retains_a_stronger_feasible_priority_plan(
     planner, monkeypatch
 ):

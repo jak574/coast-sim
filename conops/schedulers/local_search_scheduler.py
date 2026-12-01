@@ -314,17 +314,22 @@ class LocalSearchScheduler(PriorityScheduler):
 
         independent = None
         if incumbent is not None and incumbent.dumps:
-            # Retain the separately feasible priority baseline even if a native
-            # search fails or loses value while repairing its momentum. Keep
-            # its support available to the ordinary seeded search too.
-            priority = self._priority_incumbent()
-            if priority is not None and priority._improves(
-                priority.score, priority.timeline, incumbent.score, incumbent.timeline
-            ):
-                incumbent = priority
-            # A weaker priority baseline can still lead to a better optimized
-            # plan, so also search without advisory seed science or support.
+            # Also search without advisory seed science or support. That
+            # search starts from the priority plan built with its own dumps
+            # and keeps it where it finds nothing better, so a separate
+            # priority baseline is built only where the search fails: there
+            # it is the feasible plan to retain, and its support is given to
+            # the ordinary seeded search too.
             independent = self._independent_incumbent()
+            if independent is None:
+                priority = self._priority_incumbent()
+                if priority is not None and priority._improves(
+                    priority.score,
+                    priority.timeline,
+                    incumbent.score,
+                    incumbent.timeline,
+                ):
+                    incumbent = priority
 
         if incumbent is not None:
             # Give the optimizer the feasible incumbent's support layout too;
