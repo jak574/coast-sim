@@ -330,6 +330,15 @@ class LocalSearchScheduler(PriorityScheduler):
                     incumbent.timeline,
                 ):
                     incumbent = priority
+            elif independent._improves(
+                independent.score,
+                independent.timeline,
+                incumbent.score,
+                incumbent.timeline,
+            ):
+                # The better complete plan is the one to beat, and its
+                # support layout the one the seeded search is given.
+                incumbent = independent
 
         if incumbent is not None:
             # Give the optimizer the feasible incumbent's support layout too;
@@ -351,11 +360,6 @@ class LocalSearchScheduler(PriorityScheduler):
         if incumbent is None:
             assert plan is not None
             return plan
-
-        if independent is not None and independent._improves(
-            independent.score, independent.timeline, incumbent.score, incumbent.timeline
-        ):
-            incumbent = independent
 
         self.incumbent_score = (
             incumbent._seed_value

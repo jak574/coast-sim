@@ -85,6 +85,51 @@ def test_seed_dump_cannot_hide_a_feasible_higher_value_visit(planner):
 
 
 @pytest.mark.parametrize("planner", [LocalSearchScheduler, CpSatScheduler])
+def test_the_seeded_search_is_given_the_dumps_of_the_better_complete_plan(
+    planner, monkeypatch
+):
+    config, ordinary, urgent, seed = support_scenario()
+    scheduler = planner(
+        config,
+        [ordinary, urgent],
+        BEGIN,
+        BEGIN + timedelta(hours=1),
+        start_plan=seed,
+        include_passes=False,
+        time_limit=0,
+    )
+    checked_seed = scheduler._complete_seed(seed)
+    assert checked_seed is not None and checked_seed.dumps
+    searched = []
+    unseeded = scheduler._independent_incumbent
+
+    def kept():
+        searched.append(unseeded())
+        return searched[-1]
+
+    given = []
+    build = planner._plan_within_momentum
+
+    def seeded(self, plan_once):
+        # The unseeded search builds on a copy of the scheduler.
+        if self is scheduler:
+            given.append([(dump.obsid, dump.begin) for dump in self.dumps])
+        return build(self, plan_once)
+
+    monkeypatch.setattr(scheduler, "_independent_incumbent", kept)
+    monkeypatch.setattr(planner, "_plan_within_momentum", seeded)
+    scheduler.schedule()
+    [independent] = searched
+    assert independent is not None
+    # The unseeded plan takes the urgent visit the seed's dump is in the way
+    # of, so it is the better one and holds no dump where the seed's is.
+    assert independent.score > checked_seed.score
+    theirs = [(dump.obsid, dump.begin) for dump in independent.dumps]
+    assert theirs != [(dump.obsid, dump.begin) for dump in checked_seed.dumps]
+    assert given[-1] == theirs
+
+
+@pytest.mark.parametrize("planner", [LocalSearchScheduler, CpSatScheduler])
 def test_no_priority_baseline_is_built_where_the_unseeded_search_succeeds(
     planner, monkeypatch
 ):
