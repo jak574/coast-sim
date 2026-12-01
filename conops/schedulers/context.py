@@ -127,6 +127,12 @@ class SchedulingContext:
         """Power-optimal safe-hold rolls at exact directions and times in
         this planning context, shared by repeated candidate searches."""
         self._activity_attitudes: dict[tuple[str, float, float], Attitude] = {}
+        self._roll_memo: dict[
+            tuple[float, float, float, int, int], tuple[object, object, float]
+        ] = {}
+        """Power-optimal instrument rolls by direction, time, constraint and
+        telescope (see :meth:`optimum_roll`): a gap is tried for many
+        requests and a request in many gaps, at the same times."""
         # A quaternion slew's path does not depend on when it starts, so one
         # slew per attitude pair is predicted and retimed for each start: its
         # settle follows the Sun where a thermal settling table is configured.
@@ -258,15 +264,35 @@ class SchedulingContext:
     def optimum_roll(self, target: PlanEntry, utime: float) -> float:
         """Return the power-optimal instrument roll for a target at ``utime``."""
         ra, dec = target.position_at(utime)
-        return optimum_roll(
+        constraint = observing_constraint_of(target, self.config.constraint)
+        telescope = target.science_telescope()
+        # The two are held with the roll: an identifier alone could be that
+        # of another object made after the one it was taken from was freed.
+        key = (ra, dec, utime, id(constraint), id(telescope))
+        held = self._roll_memo.get(key)
+        if held is not None and held[0] is constraint and held[1] is telescope:
+            return held[2]
+        roll = optimum_roll(
             ra,
             dec,
             utime,
             self.ephem,
             self.config.solar_panel,
-            observing_constraint_of(target, self.config.constraint),
-            telescope=target.science_telescope(),
+            constraint,
+            telescope=telescope,
         )
+        self._roll_memo[key] = (constraint, telescope, roll)
+        return roll
+
+    def share_memos(self, other: "SchedulingContext") -> None:
+        """Take over the slews and rolls ``other`` has worked out. Both
+        contexts must be of the same configuration, ephemeris and span, as
+        the contexts a scheduler makes for the passes of one plan are: a
+        slew is kept by its attitudes, rate and start, and a roll by its
+        direction, time, constraint and telescope, which then give the same
+        in either."""
+        self._slew_cache = other._slew_cache
+        self._roll_memo = other._roll_memo
 
     def select_instrument_roll(
         self, target: PlanEntry, utime: float
