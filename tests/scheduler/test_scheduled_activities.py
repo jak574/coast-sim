@@ -1106,3 +1106,62 @@ def test_partial_dump_across_horizons_retains_coverage_data_and_momentum():
     assert run._add_activity_data.call_args.args[0] == activity.data_gb
     run._unload_stored_momentum.assert_called_once_with(activity.end, entries[-1].obsid)
     assert run.validate_plan_matches_execution() == []
+
+
+@pytest.mark.parametrize("kind", ["priority", "local_search", "cp_sat"])
+@pytest.mark.parametrize("window", [(95, 105), (130, 140)])
+def test_a_visit_with_a_deadline_is_placed_after_an_activity_held_early(
+    kind: str, window: tuple[int, int]
+) -> None:
+    """An activity that may begin late is reserved from its latest start.
+    A visit that must begin while the activity might still be under way
+    fits only after the activity begun at its start, so the activity is
+    held there."""
+    from conops.targets import VisitWindow
+
+    from .planning_scenario import planner, replay
+
+    scheduler, options = planner(kind)
+    config = _config(6)
+    begin, slide, length = T0 + 60 * MIN, 60 * MIN, 30 * MIN
+    activity = ScheduledActivity(
+        name="Calibration",
+        begin=begin,
+        duration_seconds=length,
+        slide_seconds=slide,
+        obsid=998000,
+    )
+    opens, closes = T0 + window[0] * MIN, T0 + window[1] * MIN
+    timed = Pointing(
+        config=config,
+        obsid=200,
+        name="Timed",
+        ra=PATCH[4][0],
+        dec=PATCH[4][1],
+        merit=2000,
+        fom=2000,
+        ss_min=40 * MIN,
+        ss_max=40 * MIN,
+        visit_windows=[VisitWindow(start=opens, deadline=closes)],
+    )
+    filler = _target(config, 100, *PATCH[2], merit=10, minutes=300, snapshot=20)
+    plan = scheduler(
+        config,
+        [timed, filler],
+        BEGIN,
+        BEGIN + timedelta(hours=6),
+        step_size=60,
+        activities=[activity],
+        include_passes=False,
+        **options,
+    ).schedule()
+    [visit] = [e for e in plan if int(e.obsid) == 200]
+    assert opens <= float(visit.collection_begin) <= closes
+    assert float(visit.collection_end) - float(visit.collection_begin) == 40 * MIN
+    [held] = [e for e in plan if int(e.obsid) == 998000]
+    assert begin <= float(held.activity_hold_begin) <= begin + slide
+    assert float(held.activity_hold_end) - float(held.activity_hold_begin) == length
+    assert float(held.activity_hold_end) <= float(visit.begin) or float(
+        visit.end
+    ) <= float(held.activity_hold_begin)
+    replay(config, plan, end=BEGIN + timedelta(hours=6))

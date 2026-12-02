@@ -2183,10 +2183,11 @@ class PriorityScheduler:
         # all of it allocated, and take allocated seconds that do not fit.
         active = [request for request in requests if request.wants_more]
         self._group_needed: dict[str, float] = defaultdict(float)
-        """Exposure the requests of each consecutive group have to place."""
+        """Time the requests of each consecutive group still take (see
+        :meth:`_member_seconds`)."""
         for request in active:
             if request.group is not None and request.group.consecutive:
-                self._group_needed[request.group.name] += request.remaining
+                self._group_needed[request.group.name] += self._member_seconds(request)
         order = {id(request): k for k, request in enumerate(requests)}
         placed = dict.fromkeys(order, 0)
         self._program_seconds = dict(self._delivered)
@@ -2544,6 +2545,27 @@ class PriorityScheduler:
             if float(timeline[following].entry.begin) - free_from < needed:
                 closed.add(index)
         return lowest, highest, frozenset(closed)
+
+    def _member_seconds(self, request: _Request) -> float:
+        """Seconds a request still takes as a member of a consecutive group:
+        the science it has left, the calibration steps and step slews of a
+        sequence visit, and its setup and cleanup, as dispatch counts them.
+        The slews between members are not counted. A group whose visits are
+        mostly calibration runs far longer than its science, and it is the
+        whole run that closes another request's window."""
+        target = request.target
+        timing = self.ctx.timing_for(int(target.obsid))
+        overhead = 0.0
+        if isinstance(target, Pointing) and target.sequence is not None:
+            overhead = target.sequence_overhead_seconds(
+                self.config.spacecraft_bus.attitude_control, timing
+            )
+        return (
+            float(request.remaining)
+            + float(overhead)
+            + float(timing.setup_seconds)
+            + float(timing.cleanup_seconds)
+        )
 
     def _group_start_wait(self, request: _Request, block: _Block) -> float | None:
         """Until when the first observation of a consecutive group with no
@@ -4092,6 +4114,81 @@ class PriorityScheduler:
         return fit is not None
 
     def _place_snapshot(
+        self, request: _Request, not_before: float | None = None
+    ) -> _Block | None:
+        """Place one snapshot of a request in the earliest slot that fits,
+        or, for a request that must begin by a deadline and fits nowhere,
+        in the room an activity that may begin late leaves by beginning
+        early (see :meth:`_place_after_early_activity`)."""
+        block = self._place_snapshot_as_reserved(request, not_before)
+        if block is not None or request.deadline is None:
+            return block
+        return self._place_after_early_activity(request, not_before)
+
+    def _place_after_early_activity(
+        self, request: _Request, not_before: float | None
+    ) -> _Block | None:
+        """Place a snapshot that has a deadline with one activity that may
+        begin late held early instead.
+
+        Such an activity is reserved from its latest start while science is
+        placed, so that science before it may run into its window. A
+        snapshot that has to begin while the activity might still be under
+        way then fits neither before the reservation nor after it, though it
+        would fit after the activity begun at its start. Each such activity
+        is tried in turn held where it would settle, after what already
+        precedes it and at its start at the earliest: it stays there if the
+        snapshot is then placed, and goes back to its reservation if not.
+        """
+        for index, held in enumerate(self.timeline):
+            if held.activity is None or held.latest_ready is None:
+                continue
+            reserved = self._copy_for_reconnection(held)
+            previous = self.timeline[index - 1] if index > 0 else None
+            self._settle_block(held, previous.end if previous is not None else None)
+            volumes, energy = self._volumes, self._energy
+            if held.ready < reserved.ready and self._holds_early(held):
+                # It no longer slides: nothing placed later may delay it.
+                held.latest_ready = held.ready
+                changes = self._fixed_data_changes([reserved], [held])
+                if self._ledger.fits_all(self._volumes, changes):
+                    self._volumes = self._ledger.add_all(self._volumes, changes)
+                    self._energy = self._charged_energy(self.timeline)
+                    block = self._place_snapshot_as_reserved(request, not_before)
+                    if block is not None:
+                        self._log(
+                            held.ready,
+                            f"Activity {held.activity.name} is held from "
+                            f"{unixtime2date(held.ready)}, ahead of its latest "
+                            f"start, so that {request.target.obsid} begins by "
+                            "its deadline",
+                            held.entry.obsid,
+                        )
+                        return block
+            # Back to the reservation, as it was.
+            held.ready, held.end = reserved.ready, reserved.end
+            held.latest_ready, held.slew = reserved.latest_ready, reserved.slew
+            for name in ("begin", "end", "activity_hold_begin", "activity_hold_end"):
+                setattr(held.entry, name, getattr(reserved.entry, name))
+            self._volumes, self._energy = volumes, energy
+        return None
+
+    def _holds_early(self, held: _Block) -> bool:
+        """Whether an activity settled ahead of its reservation is reached
+        in time and holds a safe attitude for its whole length there."""
+        if held.slew is not None and held.arrival > held.ready:
+            return False
+        return (
+            self.ctx.first_hold_violation(
+                held.attitude_out,
+                held.ready,
+                self.ctx.ceil_step(self._required_hold_end(held)),
+                held.entry.activity_mode,
+            )
+            is None
+        )
+
+    def _place_snapshot_as_reserved(
         self, request: _Request, not_before: float | None = None
     ) -> _Block | None:
         """Place one snapshot of a request in the earliest slot that fits.

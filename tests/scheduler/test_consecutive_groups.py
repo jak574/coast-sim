@@ -527,13 +527,12 @@ def test_a_group_under_way_does_not_wait_for_a_request_it_holds_back() -> None:
     assert max(_gaps_in_group(ditl.plan)) < 15 * MIN
 
 
-def test_dispatch_holds_the_group_for_its_calibration_time_too() -> None:
-    """A group whose visits are mostly calibration runs far longer than its
-    science. A window that closes after the science would be collected, but
-    before the group would end, still holds the group."""
+def _calibration_heavy_group(config: MissionConfig):  # type: ignore[no-untyped-def]
+    """A group of visits that are mostly calibration, and a timed request
+    whose window closes after the group's science would be collected but
+    before the group would end. Returns the targets and the window."""
     from conops.targets import ObservationSequence, SequenceStep
 
-    config = _config()
     visit = ObservationSequence(
         steps=[
             SequenceStep(name="calibration", duration_seconds=50 * MIN, science=False),
@@ -568,11 +567,33 @@ def test_dispatch_holds_the_group_for_its_calibration_time_too() -> None:
         ss_max=20 * MIN,
         visit_windows=[VisitWindow(start=window[0], deadline=window[1])],
     )
-    ditl = _dispatch(config, [*members, timed])
-    science = [e for e in _science(ditl.plan) if not e.calibration]
+    return [*members, timed], window
+
+
+def _assert_timed_visit_taken(plan: Plan, window: tuple[float, float]) -> None:
+    science = [e for e in _science(plan) if not e.calibration]
     timed_science = [e for e in science if int(e.obsid) == TIMED]
     assert sum(float(e.exposure or 0) for e in timed_science) == 20 * MIN
     assert window[0] <= float(timed_science[0].collection_begin) <= window[1]
+
+
+def test_dispatch_holds_the_group_for_its_calibration_time_too() -> None:
+    """A group whose visits are mostly calibration runs far longer than its
+    science. A window that closes after the science would be collected, but
+    before the group would end, still holds the group."""
+    config = _config()
+    targets, window = _calibration_heavy_group(config)
+    ditl = _dispatch(config, targets)
+    _assert_timed_visit_taken(ditl.plan, window)
     order = _order(ditl.plan)
     assert order.index(TIMED) < order.index(ORDER[0])
     _assert_consecutive(ditl.plan, ORDER)
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_a_plan_holds_the_group_for_its_calibration_time_too(kind: str) -> None:
+    config = _config()
+    targets, window = _calibration_heavy_group(config)
+    plan = _planner(kind, config, targets).schedule()
+    _assert_timed_visit_taken(plan, window)
+    _assert_consecutive(plan, ORDER)
