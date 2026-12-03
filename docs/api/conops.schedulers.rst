@@ -14,11 +14,13 @@ that defines them:
 
    conops.schedulers.allocator
    conops.schedulers.battery
+   conops.schedulers.constrained_first_scheduler
    conops.schedulers.consumable
    conops.schedulers.context
    conops.schedulers.cpsat_scheduler
    conops.schedulers.local_search_scheduler
    conops.schedulers.momentum
+   conops.schedulers.price_based_scheduler
    conops.schedulers.priority_scheduler
    conops.schedulers.protocols
    conops.schedulers.queue_scheduler

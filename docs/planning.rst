@@ -33,7 +33,11 @@ order. Because placements are never revisited, an early placement can block a
 better packing. :class:`~conops.schedulers.LocalSearchScheduler` starts from its plan
 and improves it (see `Improving plans by local search`_), and
 :class:`~conops.schedulers.CpSatScheduler` optimizes it with a constraint solver (see
-`Optimizing plans with CP-SAT`_).
+`Optimizing plans with CP-SAT`_). :class:`~conops.schedulers.ConstrainedFirstScheduler` places
+requests in a different order, the least free first (see
+`Placing time-bound requests first`_), and
+:class:`~conops.schedulers.PriceBasedScheduler` prices the horizon's time and places
+requests by what they pay for it (see `Placing requests by the price of time`_).
 
 Building and executing a plan
 -----------------------------
@@ -2019,6 +2023,135 @@ find nothing, and the plan is the one the scheduler started from.
 The notebook ``examples/CP_SAT_Scheduler_Example.ipynb`` compares CP-SAT with local
 search on a one-day plan, chunk by chunk, as the planning time grows, and in
 rolling-horizon runs.
+
+Placing time-bound requests first
+---------------------------------
+
+:class:`~conops.schedulers.ConstrainedFirstScheduler` is for programs that mix requests
+bound to a time with consecutive groups that run unbroken for days and with requests
+that can go anywhere. It builds the plan on one timeline in three steps:
+
+1. The time-bound requests: targets with visit windows or a deadline, which includes
+   Targets of Opportunity. Each goes in its window.
+2. The consecutive groups. Each goes in the earliest stretch that is long enough for
+   its whole run, calibration and setup included, and holds none of the science placed
+   in step 1.
+3. Everything else, in the time that is left.
+
+Within a step the request with the most merit goes first, and between requests of
+equal merit the one with the least room to move: the shortest visit window, or the
+least time to its deadline.
+
+``PriorityScheduler`` takes requests in order of value whatever their freedom, and
+places consecutive groups before all other science. A request that can go anywhere
+then takes the time a request with a window needed, where the two differ in value by
+any amount. This scheduler gives the time to the request that has no other.
+
+A request is valued at its merit alone. The urgency, completion-deficit, contiguity
+and cadence weights in ``targets`` take no part in the order, and the merit each plan
+entry carries is its request's. The plan is therefore built for merit-weighted
+science: merit times the seconds of science collected. After
+:meth:`~conops.schedulers.ConstrainedFirstScheduler.schedule`,
+``merit_weighted_seconds`` holds that sum over the plan.
+
+Windows, deadlines, time budgets, cadence spacing, the rules of observation groups
+and every constraint, recorder, battery and momentum check hold as they do for
+``PriorityScheduler``: the placement of each snapshot is that scheduler's.
+
+.. code-block:: python
+
+   from conops.schedulers import ConstrainedFirstScheduler
+
+   scheduler = ConstrainedFirstScheduler(config, targets, begin, end)
+   plan = scheduler.schedule()
+   scheduler.merit_weighted_seconds / 3.6e6   # thousands of merit-hours
+
+It takes the arguments of ``PriorityScheduler`` and has no settings of its own. In a
+configuration it is ``kind: constrained_first``, for planned and rolling modes.
+
+The order is by step before merit, with two consequences:
+
+* A time-bound request is placed before a request with more merit that is free to go
+  elsewhere. Where the plan is full, it can take time that request would have used.
+* A consecutive group is placed only where its whole run is clear of time-bound
+  science. In a rolling run with a horizon little longer than the group, the group
+  waits for a plan whose horizon holds such a stretch.
+
+The plan is built in one pass and nothing placed is moved, so, like
+``PriorityScheduler``, it does not search for a better packing.
+
+Placing requests by the price of time
+-------------------------------------
+
+:class:`~conops.schedulers.PriceBasedScheduler` does not decide by an order of
+requests. It first finds a price for every stretch of the horizon, then builds the
+plan from the prices.
+
+**Pricing.** The horizon is cut into bins of ``price_step`` seconds, each with a price
+per second, zero at first. Every request chooses for itself the placement worth most
+to it: its merit times the science it would collect, less the price of the time it
+would occupy.
+
+* A visit with a window of its own, or a single snapshot with a deadline, chooses
+  when to begin within the window.
+* A consecutive group chooses the stretch its whole run costs least in.
+* A request collected in one snapshot chooses the visible time that costs least.
+* A request collected in several snapshots takes the cheapest of its visible time,
+  in any amounts.
+
+Where the requests together ask for more time than a bin has, its price rises, and
+where they ask for less it falls. This is repeated ``price_iterations`` times with a
+shrinking step. A request with somewhere cheaper to go moves there as a price rises;
+one with nowhere else stays for as long as its merit covers the price. Time therefore
+goes to the request with no other use for another time, whichever was considered
+first, and a request with a window loses its time to one with more merit only where
+that one has nowhere cheaper to go.
+
+**Building the plan.** Requests are placed, with the placement checks of
+``PriorityScheduler``, in this order: those the prices chose before those they left
+out; among those chosen, by what each pays for its time above the cheapest time in
+the horizon, in ``price_levels`` steps; then by merit. A consecutive group and a
+single snapshot are placed from the start they chose, or wherever they fit where
+they do not fit there.
+
+**The bound.** ``upper_bound_seconds`` is a ceiling on the merit-weighted science any
+plan can collect in the horizon under the pricing model, which leaves out the slews
+between requests and the minimum length of a snapshot, and holds a request to one
+time budget: its category's, or else its group's. No plan collects more, so the
+difference from what a plan collects is the most that slews and a better plan
+together could account for. ``prices`` holds the bin edges and the price per second
+the plan was placed by, which show the stretches of the horizon requests compete for
+and what a second there is worth.
+
+.. code-block:: python
+
+   from conops.schedulers import PriceBasedScheduler
+
+   scheduler = PriceBasedScheduler(config, targets, begin, end)
+   plan = scheduler.schedule()
+   scheduler.merit_weighted_seconds / 3.6e6   # what the plan collects
+   scheduler.upper_bound_seconds / 3.6e6      # the ceiling
+   scheduler.prices.per_second                # merit per second, by bin
+
+It takes the arguments of ``PriorityScheduler``, plus ``price_step`` (1800 s),
+``price_iterations`` (200) and ``price_levels`` (20). In a configuration it is
+``kind: price_based``, for planned and rolling modes, with those defaults. A request
+is valued at its merit alone, as for ``ConstrainedFirstScheduler``.
+
+The method is Lagrangian relaxation of the rule that one thing is observed at a
+time, with a subgradient update of the prices. What it does not see:
+
+* **Slews and snapshot packing.** The pricing model has no slews and lets a request
+  of several snapshots take time in any amounts. Where it finds room for every
+  request, time lost to slews and to whole snapshots not fitting is not priced, and
+  the order among those requests is by merit.
+* **Coarse bins.** A price holds for a whole bin. A start chosen for its price is
+  taken a bin early when the plan is built, since what precedes it may end inside
+  the bin before.
+* **One horizon.** In a rolling run each plan is priced over its own horizon; time
+  after the horizon has no price.
+
+The plan is built in one pass after the pricing, and nothing placed is moved.
 
 The scheduling context
 ----------------------

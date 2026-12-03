@@ -2232,7 +2232,7 @@ class PriorityScheduler:
                 pool,
                 key=lambda r: (
                     not r.short_remainder or r is continuing,
-                    self._value(r, shares),
+                    *self._selection_key(r, shares),
                     -order[id(r)],
                 ),
             )
@@ -2985,8 +2985,7 @@ class PriorityScheduler:
                 ]
                 remaining = target.per_visit_seconds * len(candidates)
             grouped = merit_model.groups.position(int(target.obsid)) is not None
-            if grouped != self._placing_groups:
-                # Consecutive groups are placed in a pass of their own.
+            if not self._in_this_pass(grouped):
                 continue
             if (
                 target.done
@@ -3091,6 +3090,19 @@ class PriorityScheduler:
                 target
             )
         return list(windows)
+
+    def _in_this_pass(self, grouped: bool) -> bool:
+        """Whether a target is placed by the pass now being built, given
+        whether it is in a consecutive group: such groups are placed in a
+        pass of their own, before the rest."""
+        return grouped == self._placing_groups
+
+    def _selection_key(
+        self, request: _Request, shares: Mapping[str, float]
+    ) -> tuple[float, ...]:
+        """What the next request to place is chosen by, highest first, among
+        those that can still take a full snapshot: its value."""
+        return (self._value(request, shares),)
 
     def _rank(self, request: _Request) -> tuple[float, int]:
         """Planning order: value, then a stable tie-break.

@@ -2669,8 +2669,8 @@ without this section uses the default, which is queue dispatch.
   - ``rolling``: :class:`~conops.ditl.RollingHorizonDITL` rebuilds the plan as
     it runs.
 * ``kind`` (str): The scheduler that builds plans in ``planned`` and ``rolling``
-  modes. One of ``priority`` (the default), ``local_search`` or ``cp_sat``.
-  ``cp_sat`` needs ``coast-sim[cpsat]``.
+  modes. One of ``priority`` (the default), ``local_search``, ``cp_sat``,
+  ``constrained_first`` or ``price_based``. ``cp_sat`` needs ``coast-sim[cpsat]``.
 * ``include_passes`` (default true) and ``successor_retries`` (3 by default, or
   ``unlimited`` to try every start; see :doc:`planning`): These two apply to
   every scheduler.

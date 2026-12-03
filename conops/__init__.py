@@ -86,17 +86,20 @@ from .requirements import (
     check_requirements,
 )
 from .schedulers import (
+    ConstrainedFirstScheduler,
     CpSatScheduler,
     DispatchPolicy,
     DumbQueueScheduler,
     DumbScheduler,
     LocalSearchScheduler,
     LongRangeAllocator,
+    PriceBasedScheduler,
     PriorityScheduler,
     QueueScheduler,
     Scheduler,
     SchedulingContext,
     SequentialScheduler,
+    SkeletonSearchScheduler,
 )
 from .simulation import (
     ACS,
@@ -197,6 +200,8 @@ __all__ = [
     "PlanExecutionValidator",
     "Pointing",
     "PowerDraw",
+    "ConstrainedFirstScheduler",
+    "PriceBasedScheduler",
     "PriorityScheduler",
     "Queue",
     "QueueDITL",
@@ -209,6 +214,7 @@ __all__ = [
     "Scheduler",
     "SchedulingContext",
     "SequentialScheduler",
+    "SkeletonSearchScheduler",
     "SingleAxisSolarArrayDrive",
     "Slew",
     "SolarArrayDriveControl",

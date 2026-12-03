@@ -31,6 +31,15 @@ class SchedulerKind(str, Enum):
     """LocalSearchScheduler: priority-first, then improved by local search."""
     CP_SAT = "cp_sat"
     """CpSatScheduler: OR-Tools CP-SAT, chunk by chunk (needs coast-sim[cpsat])."""
+    CONSTRAINED_FIRST = "constrained_first"
+    """ConstrainedFirstScheduler: time-bound requests first, then unbroken
+    groups, then the rest, each by merit."""
+    PRICE_BASED = "price_based"
+    """PriceBasedScheduler: prices the horizon's time, then places requests
+    by what they pay for it."""
+    SKELETON_SEARCH = "skeleton_search"
+    """SkeletonSearchScheduler: chooses when each consecutive group runs by
+    building and scoring the plan for each alternative."""
 
 
 _SEARCH_FIELDS = (
@@ -230,7 +239,12 @@ class SchedulerConfig(ConfigModel):
     @model_validator(mode="after")
     def _settings_fit_the_scheduler(self) -> SchedulerConfig:
         unused: list[str] = []
-        if self.kind is SchedulerKind.PRIORITY:
+        if self.kind in (
+            SchedulerKind.PRIORITY,
+            SchedulerKind.CONSTRAINED_FIRST,
+            SchedulerKind.PRICE_BASED,
+            SchedulerKind.SKELETON_SEARCH,
+        ):
             unused += [f for f in _SEARCH_FIELDS if getattr(self, f) is not None]
         if self.kind is not SchedulerKind.CP_SAT:
             unused += [f for f in _SOLVER_FIELDS if getattr(self, f) is not None]
