@@ -170,6 +170,88 @@ def test_the_model_holds_the_plan_it_starts_from(  # type: ignore[no-untyped-def
     assert set(held) <= {"OPTIMAL", "FEASIBLE"}
 
 
+@pytest.mark.parametrize("solver", SOLVERS)
+def test_a_snapshot_can_arrive_long_after_a_battery_run_it_could_have_been_in(
+    solver: str,
+) -> None:
+    """A snapshot that could arrive in either of two battery runs, held to
+    arrive long after the first ends. Its energy in the first run, whose
+    literal is off, is evaluated all the same, and is as large as the time
+    from that run's end to the arrival; the big-M that cancels it must be
+    sized for that, or the model has no solution where the plan has one."""
+    from conops.schedulers.cpsat_scheduler import _ChunkBattery, _Task
+
+    origin = ((0.0, 0.0, 0.0), (0.0, 0.0, 0.0))
+    tasks = [
+        _Task(None, origin, (0, 0)),
+        _Task(
+            (1, 0.0),
+            origin,
+            (0, 15_000),
+            collection=(600, 600),
+            window=(0, 20_000),
+            rate=1.0,
+            power=(300, 300),
+        ),
+    ]
+    battery = _ChunkBattery(
+        edges=[1000],
+        sunlit=[False, True],
+        entering=0,
+        idle=[0, 0],
+        slew=[0, 0],
+        fixed=[0, 0],
+        limit=1000 * 3600,
+        floor=0,
+        horizon=20_000,
+    )
+    chunk = mip._MipChunkModel(
+        tasks,
+        np.zeros((2, 2), dtype=np.int64),
+        60,
+        20_000,
+        {1: 1e9},
+        None,
+        battery,
+        solver=solver,
+        window=None,
+    )
+    chunk.arrival[1].lower_bound = chunk.arrival[1].upper_bound = 12_000
+    chunk.present[1].lower_bound = 1
+    mathopt = mip._mathopt()
+    result = mathopt.solve(
+        chunk.model,
+        mathopt.SolverType.GSCIP if solver == "scip" else mathopt.SolverType.HIGHS,
+        params=mathopt.SolveParameters(
+            time_limit=timedelta(seconds=10),
+            threads=1 if solver == "scip" else None,
+        ),
+    )
+
+    assert result.has_primal_feasible_solution()
+
+
+def test_scip_runs_on_one_thread_whatever_the_workers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With more than one thread SCIP runs concurrent solvers, which can all
+    stop with status unknown; MathOpt then raises instead of returning the
+    solutions found, and the plan fails."""
+    mathopt = mip._mathopt()
+    solve = mathopt.solve
+    threads: list[int | None] = []
+
+    def record(model, solver_type, *args, params=None, **kwargs):  # type: ignore[no-untyped-def]
+        threads.append(params.threads)
+        return solve(model, solver_type, *args, params=params, **kwargs)
+
+    monkeypatch.setattr(mathopt, "solve", record)
+    config = _config(3)
+    _planner(config, _targets(config), 3, workers=8, solver="scip").schedule()
+    assert threads
+    assert set(threads) == {1}
+
+
 def test_the_targets_given_are_not_changed() -> None:
     config = _config(3)
     targets = _targets(config)

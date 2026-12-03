@@ -710,11 +710,25 @@ class _MipChunkModel:
                 inside = occupied - beyond[r] if r in beyond else occupied
                 changes[r] = scale * (rate(r) * inside + slew_change * p)
                 bound = scale * (max(abs(rate(r)), 1) * longest + abs(slew_change))
+                # How large each change can be for any arrival, not only one
+                # in this run: off this run, a change is still evaluated and
+                # must be cancelled by the big-M below. Arriving after the
+                # run ends, the seconds inside it are negative, down to
+                # ends[r] - hi; and what spills past the run before q can be
+                # as long as that spill's own bound.
+                reach = {
+                    r: scale
+                    * (
+                        abs(rate(r)) * (longest + max(0.0, hi - ends[r]))
+                        + abs(slew_change)
+                    )
+                }
                 q = r + 1
                 while q - 1 in beyond:
                     past_q: Any = beyond[q] if q in beyond else 0.0
                     changes[q] = scale * rate(q) * (beyond[q - 1] - past_q)
                     bound += scale * abs(rate(q)) * longest
+                    reach[q] = scale * abs(rate(q)) * beyond[q - 1].upper_bound
                     q += 1
                 if len(possible) == 1:
                     for q, change in changes.items():
@@ -738,12 +752,9 @@ class _MipChunkModel:
                     )
                     model.add_linear_constraint(part <= bound * literal)
                     model.add_linear_constraint(part >= -bound * literal)
-                    model.add_linear_constraint(
-                        part <= change + 2 * bound * (1 - literal)
-                    )
-                    model.add_linear_constraint(
-                        part >= change - 2 * bound * (1 - literal)
-                    )
+                    big = bound + reach[q]
+                    model.add_linear_constraint(part <= change + big * (1 - literal))
+                    model.add_linear_constraint(part >= change - big * (1 - literal))
                     energy[q].append(part)
             if len(possible) > 1:
                 model.add_linear_constraint(mathopt.fast_sum(literals) == p)
@@ -860,8 +871,11 @@ class _MipChunkModel:
             params=mathopt.SolveParameters(
                 time_limit=timedelta(seconds=max(time_limit, 0.05)),
                 random_seed=self._seed % 2**31,
-                # HiGHS takes its thread count from its own globals only.
-                threads=self._workers if self.solver == "scip" else None,
+                # One thread for SCIP: with more it runs concurrent solvers,
+                # which can all stop with status unknown, and MathOpt then
+                # raises instead of returning the solutions found. HiGHS
+                # takes its thread count from its own globals only.
+                threads=1 if self.solver == "scip" else None,
             ),
             model_params=mathopt.ModelSolveParameters(
                 solution_hints=[mathopt.SolutionHint(variable_values=start)]
@@ -1099,7 +1113,9 @@ class MipScheduler(CpSatScheduler):
     Takes the arguments of :class:`~conops.schedulers.CpSatScheduler`, with a
     longer ``chunk`` (3 hours) and more ``max_candidates`` (120) by default,
     as a window keeps each model small. ``solver_deterministic_time`` has no
-    effect: a MIP search is limited by wall-clock time. Also:
+    effect: a MIP search is limited by wall-clock time. ``workers`` has no
+    effect either: SCIP runs on one thread, as its concurrent solvers can
+    end a search without a result. Also:
 
     Args:
         solver: ``"scip"`` (the default) or ``"highs"``.

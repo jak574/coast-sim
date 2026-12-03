@@ -2171,7 +2171,9 @@ never worse than ``PriorityScheduler``'s.
    plan = scheduler.schedule()
 
 It takes the arguments of ``CpSatScheduler``, with a longer ``chunk`` (3 hours) and
-more ``max_candidates`` (120) by default, plus:
+more ``max_candidates`` (120) by default. ``workers`` has no effect: SCIP runs on one
+thread, because with more it runs concurrent solvers, which can all stop without a
+result. It also takes:
 
 * ``solver``: ``"scip"`` (the default) or ``"highs"``.
 * ``window``: the length of the time window re-optimized at a time, at first
@@ -2215,6 +2217,10 @@ quality of search and not validity:
 
 The search is limited by wall-clock time. Unlike CP-SAT with a deterministic budget,
 its result can differ with the load on the machine.
+
+The solver's bounds are for one window of one chunk, with the rest of the plan held,
+so they do not say how close the plan is to the best. For that, see `How close a plan
+is to the best`_.
 
 Settling the large choices by building the plan
 -----------------------------------------------
@@ -2292,6 +2298,77 @@ with the default settings. What it costs and does not do:
 * **The rule's placements.** Within a build every request still goes at the earliest
   time it fits. A visit with a window is not placed late in its window to leave room
   before it, except by the existing step that moves a snapshot later to fit another.
+
+How close a plan is to the best
+-------------------------------
+
+The schedulers search for a good plan, but none of them can show how much better the
+best plan would be. :func:`~conops.schedulers.merit_upper_bound` answers that for
+merit-weighted science, merit times the seconds of science collected: it returns a
+ceiling that no plan the schedulers build exceeds, and the gap from a plan to the
+ceiling is the most a better plan could add.
+
+.. code-block:: python
+
+   from conops.schedulers import CpSatScheduler, merit_upper_bound
+
+   bound = merit_upper_bound(config, targets, begin, end)
+   scheduler = CpSatScheduler(config, targets, begin, end, solver_time_limit=40.0)
+   plan = scheduler.schedule()
+   collected = sum(
+       e.merit * e.collection_seconds_between(e.begin, e.end)
+       for e in plan
+       if e.obstype.name == "AT"
+   )
+   bound.merit_weighted_seconds / 3600   # the ceiling, in merit-hours
+   bound.gap(collected)                  # at most this share could be added
+
+It takes ``step_size``, ``include_passes`` and ``locked`` as the schedulers do, which
+must match the plan it is compared with, and ``bin_seconds`` (300 s). It needs the
+``cpsat`` extra, for OR-Tools' linear programming solver, and takes a second or two
+for a day of a hundred targets.
+
+**The relaxation.** The ceiling is the optimum of a linear program over the whole
+horizon, cut into bins. Its variables are the seconds of science collected from each
+target in each of its visibility windows in each bin. Every constraint holds for
+every plan, so its optimum is at least what any plan collects:
+
+* No bin collects more science than its length less the fixed blocks in it.
+* No target collects more than its remaining exposure, and the targets of a category
+  or an observation group with a time budget together no more than the budget allows.
+* A snapshot lies in one visibility window and lasts at most ``ss_max``, so each window
+  a target is observed in is arrived at at least once, and each snapshot has its setup
+  and cleanup. Snapshots of one target back to back are one arrival: they need no slew
+  between them.
+* A slew between two targets takes at least the angle between them, less the angle
+  between their instruments' boresights, at the fastest slew rate, plus the shortest
+  settle. Each arrival is assigned to a target it comes from, each target is departed
+  as often as it is arrived at, and science, setup, cleanup and slews together fit in
+  the horizon's free time. Arrivals from the start of the horizon or a fixed block are
+  free; a hold, dump or charging attitude between two targets is not, since rotations
+  obey the triangle inequality and every slew settles.
+* Over runs of consecutive bins, science and its overheads fit in the run's free time,
+  with an allowance for the snapshots that cross the run's edges.
+
+Rules that only forbid plans are left out, which keeps the ceiling above every plan:
+the minimum snapshot, the step grid, earliest starts and deadlines, visit windows,
+cadence, consecutive groups, the recorder, the battery, momentum and its dumps, and
+a slew's acceleration and avoidance paths. Slews into a member of an observation
+group, and into or out of a moving target or a visit sequence, are taken as free.
+
+**How tight it is.** The relaxation knows the least each slew takes, but not the
+order in which the observations must be made. A plan whose slews are longer than the
+targets' geometry requires, as with many targets of similar merit spread over the
+sky, can be short of the ceiling because of the relaxation rather than because a
+better plan exists, and the ceiling cannot tell which. On the hundred random targets
+of ``examples/CP_SAT_Scheduler_Example.ipynb`` the best plans found are within about
+20% of the ceiling. Their slews take seven to
+eight hours of the day, while the relaxation's solution is charged under two hours of
+slews.
+
+The ceiling of ``PriceBasedScheduler`` (``upper_bound_seconds``) leaves out the slews
+altogether and is found by a subgradient search rather than solved exactly, so it is
+much higher: about twice what the best plans collect on the same targets.
 
 The scheduling context
 ----------------------
