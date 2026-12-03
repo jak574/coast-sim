@@ -1,5 +1,6 @@
 from .allocator import AllocatedTime, Allocation, LongRangeAllocator, RecorderBudget
 from .battery import BatteryLedger
+from .bound import UpperBound, merit_upper_bound
 from .constrained_first_scheduler import ConstrainedFirstScheduler
 from .consumable import ConsumableLedger
 from .context import SchedulingContext
@@ -41,5 +42,7 @@ __all__ = [
     "SequentialScheduler",
     "MipScheduler",
     "SkeletonSearchScheduler",
+    "UpperBound",
+    "merit_upper_bound",
     "scheduler_class",
 ]

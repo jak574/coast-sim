@@ -101,6 +101,8 @@ from .schedulers import (
     SchedulingContext,
     SequentialScheduler,
     SkeletonSearchScheduler,
+    UpperBound,
+    merit_upper_bound,
 )
 from .simulation import (
     ACS,
@@ -217,6 +219,8 @@ __all__ = [
     "SequentialScheduler",
     "MipScheduler",
     "SkeletonSearchScheduler",
+    "UpperBound",
+    "merit_upper_bound",
     "SingleAxisSolarArrayDrive",
     "Slew",
     "SolarArrayDriveControl",

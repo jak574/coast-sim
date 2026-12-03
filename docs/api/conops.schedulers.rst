@@ -14,6 +14,7 @@ that defines them:
 
    conops.schedulers.allocator
    conops.schedulers.battery
+   conops.schedulers.bound
    conops.schedulers.constrained_first_scheduler
    conops.schedulers.consumable
    conops.schedulers.context
