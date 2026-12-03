@@ -5,6 +5,7 @@ from .consumable import ConsumableLedger
 from .context import SchedulingContext
 from .cpsat_scheduler import CpSatScheduler
 from .local_search_scheduler import LocalSearchScheduler
+from .mip_scheduler import MipScheduler
 from .price_based_scheduler import PriceBasedScheduler, Prices
 from .priority_scheduler import ActivitySchedulingError, PriorityScheduler
 from .protocols import DispatchPolicy, Scheduler
@@ -38,6 +39,7 @@ __all__ = [
     "Scheduler",
     "SchedulingContext",
     "SequentialScheduler",
+    "MipScheduler",
     "SkeletonSearchScheduler",
     "scheduler_class",
 ]

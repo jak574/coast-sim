@@ -139,6 +139,11 @@ class Pointing(PlanEntry):
     _visit_seconds: dict[int, float] = PrivateAttr(default_factory=dict)
     _visit_attempt_seconds: dict[int, float] = PrivateAttr(default_factory=dict)
     _collecting_visit: int | None = PrivateAttr(default=None)
+    _later_visits_planned: bool = PrivateAttr(default=False)
+    """Whether a plan being built has given the later visits of a series
+    that has not begun their windows (see :meth:`plan_later_visits`)."""
+    _window_before_plan: VisitWindow | None = PrivateAttr(default=None)
+    """The first window of the series as it was before that."""
     _visit_parent: "Pointing | None" = PrivateAttr(default=None)
 
     @field_validator("deadline", "earliest_start", mode="before")
@@ -199,7 +204,11 @@ class Pointing(PlanEntry):
                 "visit_series bounds its first visit with its own earliest_start "
                 "and deadline; the target's cannot be set with it"
             )
-        if self.series_anchor is None and len(self.visit_windows) > 1:
+        if (
+            self.series_anchor is None
+            and len(self.visit_windows) > 1
+            and not getattr(self, "_later_visits_planned", False)
+        ):
             raise ValueError(
                 "visit_series gives the visit windows; they cannot be set with it"
             )
@@ -268,6 +277,43 @@ class Pointing(PlanEntry):
             self.visit_windows = [VisitWindow(start=utime - 1.0, deadline=utime - 1.0)]
             return
         self.visit_windows = [VisitWindow(start=span[0], deadline=span[1])]
+
+    def plan_later_visits(self, began: float, before: float) -> int:
+        """Give the later visits of a series that has not begun the windows
+        they would have were its first visit to begin collecting at
+        ``began``, for a plan that places that visit: those that open
+        before ``before``. The series is not anchored; the windows stand
+        until :meth:`forget_planned_visits`, or until the first visit is
+        flown and sets them. Returns how many windows it gave."""
+        series = self.visit_series
+        if series is None or self.series_anchor is not None or not self.visit_windows:
+            return 0
+        later = [
+            window for window in series.later_windows(began) if window.start < before
+        ]
+        first = self.visit_windows[0]
+        self._later_visits_planned = True
+        self._window_before_plan = first
+        self.visit_windows = [
+            # As when the series is anchored: the first visit begins within
+            # the slack of when the plan has it begin.
+            VisitWindow(
+                start=min(first.start, began), deadline=began + series.slack_seconds
+            ),
+            *later,
+        ]
+        return len(later)
+
+    def forget_planned_visits(self) -> None:
+        """Take back the windows :meth:`plan_later_visits` gave."""
+        if (
+            self._later_visits_planned
+            and self.series_anchor is None
+            and self._window_before_plan is not None
+        ):
+            self.visit_windows = [self._window_before_plan]
+        self._later_visits_planned = False
+        self._window_before_plan = None
 
     def _anchor_series(self, began: float) -> None:
         """Fix the later windows of the series from a first visit whose

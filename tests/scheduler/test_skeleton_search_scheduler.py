@@ -14,6 +14,7 @@ from conops.schedulers import (
     SkeletonSearchScheduler,
     scheduler_class,
 )
+from conops.schedulers.skeleton_search_scheduler import FILLS
 from conops.targets import Pointing, VisitWindow
 
 from .planning_scenario import BEGIN, HOUR, MIN, PATCH, T0, replay
@@ -115,20 +116,117 @@ def test_every_plan_built_is_recorded_and_none_scores_above_the_one_kept() -> No
         config, targets, BEGIN, END, step_size=60, max_starts=3
     )
     planner.schedule()
-    assert planner.trials[0].choices == {}
-    left_out = [trial for trial in planner.trials if None in trial.choices.values()]
-    assert len(left_out) == 1
-    # The rule's plan, the group left out, and at most three begin times.
-    assert 3 <= len(planner.trials) <= 5
+    # The rule's own plan first, then the plan filled each other way.
+    first = planner.trials[0]
+    assert (first.choices, first.left_out, first.held, first.fill) == (
+        {},
+        frozenset(),
+        (),
+        "merit",
+    )
+    assert {t.fill for t in planner.trials if not t.choices} == set(FILLS)
+    assert any(None in trial.choices.values() for trial in planner.trials)
+    # No plan is built twice.
+    keys = [
+        (tuple(sorted(t.choices.items(), key=str)), t.left_out, t.held, t.fill)
+        for t in planner.trials
+    ]
+    assert len(set(keys)) == len(keys)
     assert max(t.score for t in planner.trials) == pytest.approx(
         planner.merit_weighted_seconds
     )
 
 
-def test_a_group_the_horizon_ends_inside_is_credited_only_if_the_run_goes_on() -> None:
-    """The same plan of four hours: with the run ending where the plan ends
-    the score is the science collected; with four more hours of run after
-    it, the members the horizon cut off count for the time they would take."""
+def test_no_more_plans_are_built_than_the_most_allowed() -> None:
+    config = _config()
+    targets = _group_against_visits(config)
+    by_rule = PriorityScheduler(config, targets, BEGIN, END, step_size=60).schedule()
+    config = _config()
+    targets = _group_against_visits(config)
+    planner = SkeletonSearchScheduler(
+        config, targets, BEGIN, END, step_size=60, max_trials=4
+    )
+    plan = planner.schedule()
+    assert len(planner.trials) == 4
+    assert _merit_seconds(plan, targets) >= _merit_seconds(by_rule, targets)
+    replay(config, plan, end=END)
+
+
+def _short_against_long(config):  # type: ignore[no-untyped-def]
+    """A one-minute exposure of most merit, which occupies three times that
+    with its slew, and an observation of a little less merit that takes the
+    whole plan and is placed whole or not at all."""
+    short = Pointing(
+        config=config,
+        obsid=SHORT,
+        name="Short",
+        ra=PATCH[4][0],
+        dec=PATCH[4][1],
+        merit=100,
+        fom=100,
+        ss_min=MIN,
+        ss_max=MIN,
+    )
+    long = Pointing(
+        config=config,
+        obsid=LONG,
+        name="Long",
+        ra=PATCH[0][0],
+        dec=PATCH[0][1],
+        merit=90,
+        fom=90,
+        ss_min=WHOLE,
+        ss_max=WHOLE,
+    )
+    return [short, long]
+
+
+SHORT, LONG = 901, 902
+"""Obsids outside the consecutive group of the configuration."""
+WHOLE = 100 * MIN
+SHORT_END = BEGIN + timedelta(minutes=103)
+
+
+def test_a_target_that_collects_little_for_its_time_is_left_out() -> None:
+    config = _config()
+    targets = _short_against_long(config)
+    by_rule = PriorityScheduler(
+        config, targets, BEGIN, SHORT_END, step_size=60
+    ).schedule()
+    # By merit the exposure goes first, and the observation no longer fits.
+    assert _seconds(by_rule, SHORT) == MIN
+    assert _seconds(by_rule, LONG) == 0
+
+    config = _config()
+    targets = _short_against_long(config)
+    planner = SkeletonSearchScheduler(
+        config, targets, BEGIN, SHORT_END, step_size=60, max_holds=0
+    )
+    plan = planner.schedule()
+    assert _seconds(plan, LONG) == WHOLE
+    # Found by another order of filling, or by leaving the exposure out.
+    assert planner.fill != "merit" or planner.left_out == frozenset({SHORT})
+    by_floor = planner._settle_floor(planner.trials[0])
+    assert by_floor.fill == "merit"
+    assert by_floor.left_out == frozenset({SHORT})
+    assert by_floor.score == 90 * WHOLE
+    assert _merit_seconds(plan, targets) > _merit_seconds(by_rule, targets)
+    replay(config, plan, end=SHORT_END)
+
+    config = _config()
+    targets = _short_against_long(config)
+    by_merit_only = SkeletonSearchScheduler(
+        config, targets, BEGIN, SHORT_END, step_size=60, floor_levels=0, max_trials=1
+    )
+    by_merit_only.schedule()
+    assert by_merit_only.left_out == frozenset()
+
+
+def test_science_that_can_wait_counts_in_full_only_where_the_run_ends() -> None:
+    """The same plan of an hour and a half, holding a group with no window:
+    with the run ending where the plan ends the score is the science
+    collected; with more of the run after it the group could run later, and
+    counts only at the least merit of any target."""
     horizon_end = BEGIN + timedelta(hours=1, minutes=30)
     scores = {}
     for name, run_end in (("ends", horizon_end), ("goes on", END)):
@@ -143,11 +241,45 @@ def test_a_group_the_horizon_ends_inside_is_credited_only_if_the_run_goes_on() -
         )
         planner.schedule()
         collected = planner._merit_seconds(planner.timeline)
-        assert 0 < collected < planner._group_value(list(planner.targets))
-        planner._usual_rate = 0.0
-        scores[name] = planner._score(planner.timeline) - collected
-    assert scores["ends"] == 0
-    assert scores["goes on"] > 0
+        assert collected > 0
+        least = min(float(t.merit) for t in planner.targets)
+        seconds = collected and sum(
+            float(e.exposure or 0) for e in planner.plan if not e.calibration
+        )
+        scores[name] = (planner._score(planner.timeline), collected, least * seconds)
+    assert scores["ends"][0] == scores["ends"][1]
+    assert scores["goes on"][0] == pytest.approx(scores["goes on"][2])
+    assert scores["goes on"][0] <= scores["goes on"][1]
+
+
+def test_a_visit_in_its_window_counts_in_full_where_the_run_goes_on() -> None:
+    config = _config()
+    # A target of less merit than the visits is what time is worth otherwise.
+    filler = Pointing(
+        config=config,
+        obsid=LONG,
+        name="Filler",
+        ra=PATCH[0][0],
+        dec=PATCH[0][1],
+        merit=1,
+        fom=1,
+        ss_min=10 * MIN,
+        ss_max=10 * MIN,
+        exptime=600 * MIN,
+    )
+    targets = [*_group_against_visits(config), filler]
+    planner = SkeletonSearchScheduler(
+        config,
+        targets,
+        BEGIN,
+        END,
+        step_size=60,
+        simulation_end=END + timedelta(hours=8),
+    )
+    plan = planner.schedule()
+    # The group can run after the horizon and the visits cannot: no visit
+    # is given up for the group, as one is where the run ends with the plan.
+    assert _seconds(plan, TIMED) == VISITS * 20 * MIN
 
 
 def test_the_plan_is_the_same_every_time() -> None:
@@ -165,6 +297,14 @@ def test_its_setting_is_checked_and_the_configuration_names_it() -> None:
     config = _config()
     with pytest.raises(ValueError, match="max_starts"):
         SkeletonSearchScheduler(config, [], BEGIN, END, max_starts=0)
+    for setting, value in (
+        ("floor_levels", -1),
+        ("max_holds", -1),
+        ("max_rounds", 0),
+        ("max_trials", 0),
+    ):
+        with pytest.raises(ValueError, match=setting):
+            SkeletonSearchScheduler(config, [], BEGIN, END, **{setting: value})
     assert SchedulerKind("skeleton_search") is SchedulerKind.SKELETON_SEARCH
     assert scheduler_class(SchedulerKind.SKELETON_SEARCH) is SkeletonSearchScheduler
     with pytest.raises(ValueError, match="do not apply to the skeleton_search"):

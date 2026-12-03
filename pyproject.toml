@@ -75,7 +75,7 @@ test = [
     "pymsis>=0.13",
     "ppigrf>=2.0",
 ]
-# The CP-SAT scheduler (CpSatScheduler).
+# The CP-SAT and MIP schedulers (CpSatScheduler, MipScheduler).
 cpsat = ["ortools>=9.15"]
 # The NRLMSIS atmosphere and the IGRF field for stored-momentum tracking.
 momentum = ["pymsis>=0.13", "ppigrf>=2.0"]

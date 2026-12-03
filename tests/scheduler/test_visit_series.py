@@ -6,7 +6,9 @@ from datetime import timedelta
 import pytest
 
 from conops import QueueDITL, create_ditl
+from conops.config import SchedulerConfig, SchedulerKind, SchedulerMode
 from conops.ditl import RollingHorizonDITL
+from conops.schedulers import PriorityScheduler
 from conops.targets import Pointing, Program, VisitSeries
 
 from .planning_scenario import BEGIN, HOUR, MIN, PATCH, T0, planner, science_entries
@@ -114,6 +116,33 @@ def test_dispatch_waits_for_the_series_earliest_start() -> None:
     visits = _visits(ditl.plan)
     _assert_at_the_cadence(visits)
     assert visits[0] >= T0 + 2 * HOUR
+
+
+def test_one_plan_holds_every_visit_of_the_series() -> None:
+    config = _config(HOURS)
+    targets = _targets(config)
+    plan = PriorityScheduler(config, targets, BEGIN, END, step_size=60).schedule()
+    _assert_at_the_cadence(_visits(plan))
+    # The plan leaves the series as it found it: not begun, with the one
+    # window its first visit may begin in. The later windows are set when
+    # the first visit is flown.
+    series = targets[0]
+    assert series.series_anchor is None
+    assert len(series.visit_windows) == 1
+    assert series.visit_windows[0].deadline > T0 + HOURS * HOUR
+
+
+def test_a_plan_of_the_whole_series_is_flown_as_planned() -> None:
+    config = _config(HOURS)
+    config.scheduler = SchedulerConfig(
+        mode=SchedulerMode.PLANNED, kind=SchedulerKind.PRIORITY, include_passes=False
+    )
+    targets = _targets(config)
+    ditl = create_ditl(config, targets, BEGIN, END)
+    ditl.step_size = 60
+    assert ditl.calc()
+    _assert_at_the_cadence(_visits(ditl.plan))
+    assert ditl.validate_plan_matches_execution() == []
 
 
 @pytest.mark.parametrize("kind", KINDS)

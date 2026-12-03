@@ -2153,6 +2153,146 @@ time, with a subgradient update of the prices. What it does not see:
 
 The plan is built in one pass after the pricing, and nothing placed is moved.
 
+Solving the chunks as mixed-integer programs
+--------------------------------------------
+
+``MipScheduler`` is ``CpSatScheduler`` with each chunk's model solved by a
+mixed-integer programming solver, SCIP or HiGHS through OR-Tools MathOpt, instead of
+CP-SAT. The chunks, the candidates, the starting plan, the exact decoding of every
+chunk and the passes for thruster dumps are CP-SAT's. A chunk's snapshots replace the
+starting plan's only where the whole plan then scores at least as well, so the plan is
+never worse than ``PriorityScheduler``'s.
+
+.. code-block:: python
+
+   from conops.schedulers import MipScheduler
+
+   scheduler = MipScheduler(config, targets, begin, end, solver_time_limit=60.0)
+   plan = scheduler.schedule()
+
+It takes the arguments of ``CpSatScheduler``, with a longer ``chunk`` (3 hours) and
+more ``max_candidates`` (120) by default, plus:
+
+* ``solver``: ``"scip"`` (the default) or ``"highs"``.
+* ``window``: the length of the time window re-optimized at a time, at first
+  (20 minutes by default); None solves each chunk whole.
+
+In a configuration it is ``kind: mip``, with ``mip_solver`` and ``window_seconds``
+(0 for whole chunks). It needs the ``cpsat`` extra, as CP-SAT does.
+
+**The search.** A whole chunk is too large a program to improve much in the time a
+plan is given, while a short stretch of it solves in moments. Each chunk is therefore
+improved window by window: starting from the plan the chunk had, the solver
+re-optimizes the part in one short window with everything outside it held where it
+is, and keeps any improvement. Only the ten highest-ranked candidates not yet in the
+plan may join a window. The window slides across the chunk by half its length, and
+doubles after a pass that finds nothing; once it covers the chunk and finds nothing,
+the time left goes to the whole model.
+
+**The model** has the constraints of CP-SAT's: the circuit that orders the tasks and
+times each slew, visibility windows, visit windows, cadence spacing, exposure and
+category budgets, allocated time, the recorder and the battery. A constraint that
+holds only for a candidate or transition chosen is switched off otherwise by a
+constant sized from its variables' bounds. It adds capacity constraints, which state
+directly that the tasks that must lie inside a stretch of time fit in its length;
+they keep the linear relaxation from observing everything at once.
+
+**Where it is not CP-SAT's.** A mixed-integer program has no product of two variables
+and no table lookup, so the parts of the objective CP-SAT states with them are
+approximated. None is a constraint, and every chunk is decoded exactly and kept only
+if the plan scores at least as well by the scheduler's own objective, so each costs
+quality of search and not validity:
+
+* The discount for a late arrival, and for a cadence visit past its due time,
+  multiplies a collection by a time. The model uses the product's linear lower
+  bounds: exact for a snapshot of full length, less discount for a shorter one.
+* A cadence visit's due time is the request's first, not a cadence after the visit
+  the model places before it.
+* Urgency is taken at the candidate's first possible slew step, not the step chosen.
+* The value of a program's completion deficit is as at the chunk's origin.
+* A mandatory hold that keeps the attitude before it is followed by the shortest
+  slew from any task, not the slew from that attitude.
+
+The search is limited by wall-clock time. Unlike CP-SAT with a deterministic budget,
+its result can differ with the load on the machine.
+
+Settling the large choices by building the plan
+-----------------------------------------------
+
+A plan of a few days has a small number of choices that decide most of what it
+collects. ``PriorityScheduler`` makes each by a rule. ``SkeletonSearchScheduler``
+makes each by trial: it builds the whole plan for every alternative, with the
+placement checks of ``PriorityScheduler``, and keeps the plan with the most
+merit-weighted science (merit times the seconds of science collected). The first plan
+it builds is the rule's own, so its plan never scores lower than
+``PriorityScheduler``'s.
+
+.. code-block:: python
+
+   from conops.schedulers import SkeletonSearchScheduler
+
+   scheduler = SkeletonSearchScheduler(config, requests, begin, end)
+   plan = scheduler.schedule()
+   scheduler.merit_weighted_seconds   # what the plan collects
+   scheduler.choices                  # group: begin time, or None for left out
+   scheduler.fill                     # "merit", "rate", "time" or "slack"
+   scheduler.left_out                 # obsids left out by the rate floor
+   scheduler.held_until               # obsid: time held until
+   scheduler.trials                   # every plan built, with its score
+
+It settles four kinds of choice.
+
+* **When each consecutive group runs, or that it does not.** A group that runs
+  unbroken for days closes every visit window inside its run. By the rule the group
+  waits for any window it would close, whatever the group and the visit are worth.
+  The alternatives tried are: the group left out of this plan; begun at the start of
+  the horizon; begun once a window it would close has passed; and begun once a window
+  the plan as it stands does not meet has passed, which includes the later visits of
+  a visit series the plan begins.
+* **The order the plan is filled in.** ``merit``: the request of most merit, at the
+  earliest time it fits, as the rule does. ``rate``: the request that collects most
+  for the time it uses up from the first idle time, its wait included. ``time``: of
+  the requests that can begin at the first idle time, the one of most merit, which is
+  how a dispatch queue chooses. In this order a request that would leave no time for
+  a visit with a window waits for that visit where the plan can then hold both, and a
+  consecutive group is chosen with the other requests, so it begins where the
+  observation before it ends and not at a time reserved beforehand. ``slack``: as
+  ``time``, but a visit that could begin now gives way to a request with no window
+  where that visit, and every other visit whose window opens within six hours, can
+  still begin in its window afterwards.
+* **Which targets to leave out for collecting too little for the time they take.**
+  A target's rate is its merit times the fraction of the time it occupies that is
+  science. Targets below a floor are left out and the time goes to the next by merit.
+  ``floor_levels`` floors are tried, up to half the highest merit in the plan.
+* **Which science to hold until a visit window it covers has passed.** For each of
+  up to ``max_holds`` windows the plan does not meet, the science placed over the
+  window is held until a visit in it could have ended.
+
+The choices are settled in turn, each with the others as last settled, and the round
+is repeated while it improves the plan, up to ``max_rounds`` times. A plan already
+built is not built again. No more than ``max_trials`` plans are built (20 by
+default); with plans left to build once the search stops improving, it is made again
+from the plan filled each other way.
+
+Where the run goes on after the horizon, as in a rolling run, the plans are compared
+on a different score. Science that expires within the horizon, a visit in its own
+window or a target with a deadline, counts at its merit. Science that could as well
+be collected later counts only at the least merit of any target still wanting time,
+which is what the time would otherwise collect. A group or a long observation is then
+not put where a visit's only window was: over a run the visit is lost and the other
+is only moved. ``merit_weighted_seconds`` is still what the plan itself collects.
+
+In a configuration it is ``kind: skeleton_search``, for planned and rolling modes,
+with the default settings. What it costs and does not do:
+
+* **Time.** Each alternative is one construction of the plan. With the defaults a
+  plan takes about ten times what ``PriorityScheduler`` takes for it.
+* **One choice at a time.** An improvement that needs two choices changed together,
+  neither of which helps alone, is not found.
+* **The rule's placements.** Within a build every request still goes at the earliest
+  time it fits. A visit with a window is not placed late in its window to leave room
+  before it, except by the existing step that moves a snapshot later to fit another.
+
 The scheduling context
 ----------------------
 

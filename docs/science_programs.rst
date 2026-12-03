@@ -192,9 +192,13 @@ visit taken late in its slack does not move the ones after it.
 The first visit is offered only where every later visit has the target visible in
 its window. ``earliest_start`` and ``deadline`` on the series bound the first visit.
 Once it begins, the later visits are ordinary visit windows on the target
-(``series_anchor`` records when it began). Dispatch then takes them as they open; a
-rolling run replans at once to place them. A planner does not hold time for the
-later visits when it places the first one.
+(``series_anchor`` records when it began). Dispatch then takes them as they open.
+
+A planner plans the whole series in the plan that places its first visit: the later
+visits get the windows they would have from that visit, and each is placed in its
+window or left out where nothing fits. The first visit is not moved later once the
+others follow from it. The windows belong to the plan only; the series is anchored
+when its first visit is flown, and a rolling run replans then.
 
 **A sequence of steps.** A request with a ``sequence`` is observed as a fixed
 series of steps, such as a reference star followed by the target. A step can have
