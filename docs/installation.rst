@@ -28,11 +28,10 @@ To install COASTSim from source, clone the repository and install it with
 Optional: CP-SAT scheduler and long-range allocation
 ----------------------------------------------------
 
-Three features need Google's OR-Tools package.
-:class:`~conops.schedulers.CpSatScheduler` uses the OR-Tools CP-SAT solver,
-:class:`~conops.schedulers.MipScheduler` uses the SCIP or HiGHS solver that comes
-with OR-Tools, and the default ``milp`` solver of
-:class:`~conops.schedulers.LongRangeAllocator` uses HiGHS. OR-Tools is an optional dependency,
+Two features need Google's OR-Tools package.
+:class:`~conops.schedulers.CpSatScheduler` uses the OR-Tools CP-SAT solver, and
+the default ``milp`` solver of :class:`~conops.schedulers.LongRangeAllocator` uses
+the HiGHS solver that comes with OR-Tools. OR-Tools is an optional dependency,
 installed with the ``cpsat`` extra:
 
 .. code-block:: bash

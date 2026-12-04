@@ -2670,21 +2670,17 @@ without this section uses the default, which is queue dispatch.
     it runs.
 * ``kind`` (str): The scheduler that builds plans in ``planned`` and ``rolling``
   modes. One of ``priority`` (the default), ``local_search``, ``cp_sat``,
-  ``mip``, ``constrained_first``, ``price_based`` or ``skeleton_search``. ``cp_sat``
-  and ``mip`` need ``coast-sim[cpsat]``.
+  ``time_network``, ``constrained_first``, ``price_based`` or ``skeleton_search``.
+  ``cp_sat`` needs ``coast-sim[cpsat]``.
 * ``include_passes`` (default true) and ``successor_retries`` (3 by default, or
   ``unlimited`` to try every start; see :doc:`planning`): These two apply to
   every scheduler.
-* Local-search settings, which apply to ``local_search``, ``cp_sat`` and ``mip``:
+* Local-search settings, which apply to ``local_search``, ``cp_sat`` and
+  ``time_network``:
   ``seed``, ``time_limit``, ``max_iterations``, ``earliness_weight``,
   ``neighborhood`` and ``history_length``. ``seed`` defaults to ``random_seed``.
   The priority scheduler uses ``random_seed`` to break ties.
-* MIP settings, which apply to ``mip`` only: ``mip_solver`` (``scip``, the default,
-  or ``highs``) and ``window_seconds`` (1200 by default; 0 solves each chunk whole).
-  ``mip`` also takes the CP-SAT settings below, with ``chunk_seconds`` of 3 hours
-  and ``max_candidates`` of 120 by default; ``solver_deterministic_time`` has no
-  effect on it.
-* CP-SAT settings, which apply to ``cp_sat`` and ``mip``: ``solver_time_limit``,
+* CP-SAT settings, which apply to ``cp_sat``: ``solver_time_limit``,
   ``solver_deterministic_time``, ``chunk_seconds``, ``workers``,
   ``max_candidates`` and ``local_search_first``. For runs that repeat exactly, set
   ``solver_deterministic_time`` together with ``workers: 1`` and a ``seed``.

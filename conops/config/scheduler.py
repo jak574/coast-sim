@@ -37,9 +37,10 @@ class SchedulerKind(str, Enum):
     PRICE_BASED = "price_based"
     """PriceBasedScheduler: prices the horizon's time, then places requests
     by what they pay for it."""
-    MIP = "mip"
-    """MipScheduler: a mixed-integer programming solver, chunk by chunk and
-    window by window (needs coast-sim[cpsat])."""
+    TIME_NETWORK = "time_network"
+    """TimeNetworkScheduler: plans along the best path through a
+    time-expanded network of the horizon, then local search, and reports a
+    ceiling on what any plan could collect."""
     SKELETON_SEARCH = "skeleton_search"
     """SkeletonSearchScheduler: settles when each consecutive group runs,
     the order of filling, and what is left out or held, by building and
@@ -63,9 +64,7 @@ _SOLVER_FIELDS = (
     "max_candidates",
     "local_search_first",
 )
-"""Settings of the CP-SAT scheduler, which the MIP scheduler also takes."""
-_MIP_FIELDS = ("mip_solver", "window_seconds")
-"""Settings of the MIP scheduler only."""
+"""Settings of the CP-SAT scheduler only."""
 
 
 class ReplanSettings(ConfigModel):
@@ -231,17 +230,6 @@ class SchedulerConfig(ConfigModel):
             "chunks, which then start from the searched plan, not after them"
         ),
     )
-    mip_solver: Literal["scip", "highs"] | None = Field(
-        default=None, description="The MIP scheduler's solver"
-    )
-    window_seconds: float | None = Field(
-        default=None,
-        ge=0,
-        description=(
-            "Length of the time window the MIP scheduler re-optimizes at a "
-            "time, at first; 0 solves each chunk whole"
-        ),
-    )
     replanning: ReplanSettings = Field(
         default_factory=ReplanSettings,
         description="Replanning schedule for rolling mode",
@@ -263,10 +251,8 @@ class SchedulerConfig(ConfigModel):
             SchedulerKind.SKELETON_SEARCH,
         ):
             unused += [f for f in _SEARCH_FIELDS if getattr(self, f) is not None]
-        if self.kind not in (SchedulerKind.CP_SAT, SchedulerKind.MIP):
+        if self.kind is not SchedulerKind.CP_SAT:
             unused += [f for f in _SOLVER_FIELDS if getattr(self, f) is not None]
-        if self.kind is not SchedulerKind.MIP:
-            unused += [f for f in _MIP_FIELDS if getattr(self, f) is not None]
         if unused:
             raise ValueError(
                 f"{', '.join(unused)} do not apply to the {self.kind.value} scheduler"
@@ -295,11 +281,4 @@ class SchedulerConfig(ConfigModel):
         )
         if self.chunk_seconds is not None:
             options["chunk"] = timedelta(seconds=self.chunk_seconds)
-        if self.mip_solver is not None:
-            options["solver"] = self.mip_solver
-        if self.window_seconds is not None:
-            # Zero solves each chunk whole.
-            options["window"] = (
-                timedelta(seconds=self.window_seconds) if self.window_seconds else None
-            )
         return options

@@ -29,7 +29,7 @@ from collections import OrderedDict
 from collections.abc import Mapping, Sequence
 from datetime import datetime, timedelta
 from itertools import pairwise
-from typing import TYPE_CHECKING, Any, Generic, NamedTuple, TypeVar
+from typing import TYPE_CHECKING, Generic, NamedTuple, TypeVar
 
 import numpy as np
 import numpy.typing as npt
@@ -1804,7 +1804,7 @@ class CpSatScheduler(LocalSearchScheduler):
             if self._battery.active
             else None
         )
-        chunk = self._chunk_model(
+        chunk = _ChunkModel(
             tasks,
             slews,
             self.ctx.step_size,
@@ -1849,13 +1849,7 @@ class CpSatScheduler(LocalSearchScheduler):
         if ended != "reused":
             self.solver_search_statuses.append(status)
             self.solver_search_limits.append(ended)
-        chosen: list[_Snapshot] | None = snapshots
-        return chosen
-
-    def _chunk_model(self, *args: Any, **kwargs: Any) -> Any:
-        """The model of one chunk: CP-SAT's. A scheduler that solves the
-        chunks another way gives a model with the same interface."""
-        return _ChunkModel(*args, **kwargs)
+        return snapshots
 
     def _next_visits(self, continuation: _Decoded | None) -> dict[int, float]:
         """The release of the first snapshot of each request with a cadence

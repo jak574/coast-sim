@@ -2153,74 +2153,60 @@ time, with a subgradient update of the prices. What it does not see:
 
 The plan is built in one pass after the pricing, and nothing placed is moved.
 
-Solving the chunks as mixed-integer programs
---------------------------------------------
+Planning on a time-expanded network
+-----------------------------------
 
-``MipScheduler`` is ``CpSatScheduler`` with each chunk's model solved by a
-mixed-integer programming solver, SCIP or HiGHS through OR-Tools MathOpt, instead of
-CP-SAT. The chunks, the candidates, the starting plan, the exact decoding of every
-chunk and the passes for thruster dumps are CP-SAT's. A chunk's snapshots replace the
-starting plan's only where the whole plan then scores at least as well, so the plan is
-never worse than ``PriorityScheduler``'s.
+``TimeNetworkScheduler`` builds a plan and also reports how far that plan is from the
+most any plan could collect. Both come from one model of the horizon, a time-expanded
+network: a node is the spacecraft settled on a target at the start of a step, and from
+a node the spacecraft either stays for the step, collecting the seconds of it the
+target is visible, or slews to another target, arriving after the least time that slew
+can take. A plan is a path through the network, so each slew is charged for the pair of
+targets it is between, at the time it is made.
 
 .. code-block:: python
 
-   from conops.schedulers import MipScheduler
+   from conops.schedulers import TimeNetworkScheduler
 
-   scheduler = MipScheduler(config, targets, begin, end, solver_time_limit=60.0)
+   scheduler = TimeNetworkScheduler(config, targets, begin, end, time_limit=20.0)
    plan = scheduler.schedule()
+   scheduler.merit_weighted_seconds / 3600   # what the plan collects, in merit-hours
+   scheduler.upper_bound_seconds / 3600      # the ceiling on any plan
+   scheduler.gap                             # at most this share could be added
 
-It takes the arguments of ``CpSatScheduler``, with a longer ``chunk`` (3 hours) and
-more ``max_candidates`` (120) by default. ``workers`` has no effect: SCIP runs on one
-thread, because with more it runs concurrent solvers, which can all stop without a
-result. It also takes:
+It takes the arguments of ``LocalSearchScheduler``, and:
 
-* ``solver``: ``"scip"`` (the default) or ``"highs"``.
-* ``window``: the length of the time window re-optimized at a time, at first
-  (20 minutes by default); None solves each chunk whole.
+* ``price_iterations`` (150): the price updates of the ceiling's search, at most.
+* ``paths`` (3): how many paths through the network are decoded; 0 leaves the
+  priority-first plan and still gives the ceiling.
 
-In a configuration it is ``kind: mip``, with ``mip_solver`` and ``window_seconds``
-(0 for whole chunks). It needs the ``cpsat`` extra, as CP-SAT does.
+In a configuration it is ``kind: time_network``, with the local-search settings. It
+needs no optional package: the best path is found by dynamic programming and the
+prices by a subgradient search, with NumPy alone. No mixed-integer or constraint
+solver is called.
 
-**The search.** A whole chunk is too large a program to improve much in the time a
-plan is given, while a short stretch of it solves in moments. Each chunk is therefore
-improved window by window: starting from the plan the chunk had, the solver
-re-optimizes the part in one short window with everything outside it held where it
-is, and keeps any improvement. Only the ten highest-ranked candidates not yet in the
-plan may join a window. The window slides across the chunk by half its length, and
-doubles after a pass that finds nothing; once it covers the chunk and finds nothing,
-the time left goes to the whole model.
+**The plan.** The best path through the network chooses targets by what the slew to
+each costs from where the spacecraft is, as well as by merit. The scheduler follows
+that path from the start of the horizon, holding each target to its exposure, and
+decodes the stays with the exact placement rules of ``LocalSearchScheduler``: every
+snapshot is checked as that scheduler checks it, and one that does not fit is left
+out. A few paths are tried, with the prices of the ceiling's search counted in full,
+in part and not at all. The best decoded plan is kept if it scores higher than the
+priority-first plan, and local search then improves the plan kept for ``time_limit``
+seconds. The plan is therefore never worse than ``PriorityScheduler``'s, and executes
+as planned. ``network_plan_kept`` says which plan the search started from.
 
-**The model** has the constraints of CP-SAT's: the circuit that orders the tasks and
-times each slew, visibility windows, visit windows, cadence spacing, exposure and
-category budgets, allocated time, the recorder and the battery. A constraint that
-holds only for a candidate or transition chosen is switched off otherwise by a
-constant sized from its variables' bounds. It adds capacity constraints, which state
-directly that the tasks that must lie inside a stretch of time fit in its length;
-they keep the linear relaxation from observing everything at once.
+**What the network holds.** Visibility, the least time of each slew (the angle between
+the targets at the fastest slew rate, the shortest settle, and the cleanup and setup
+of the two targets), the rule that a slew starts only when its target is visible where
+``slew_before_visible`` is off, fixed blocks, and each target's exposure and time
+budgets. Visit windows, cadence, consecutive groups, deadlines, the recorder, the
+battery and momentum are enforced by the decoder but the path is chosen without them.
+Where those rules decide the plan, the network's plan can score below the
+priority-first plan, which is then the plan kept.
 
-**Where it is not CP-SAT's.** A mixed-integer program has no product of two variables
-and no table lookup, so the parts of the objective CP-SAT states with them are
-approximated. None is a constraint, and every chunk is decoded exactly and kept only
-if the plan scores at least as well by the scheduler's own objective, so each costs
-quality of search and not validity:
-
-* The discount for a late arrival, and for a cadence visit past its due time,
-  multiplies a collection by a time. The model uses the product's linear lower
-  bounds: exact for a snapshot of full length, less discount for a shorter one.
-* A cadence visit's due time is the request's first, not a cadence after the visit
-  the model places before it.
-* Urgency is taken at the candidate's first possible slew step, not the step chosen.
-* The value of a program's completion deficit is as at the chunk's origin.
-* A mandatory hold that keeps the attitude before it is followed by the shortest
-  slew from any task, not the slew from that attitude.
-
-The search is limited by wall-clock time. Unlike CP-SAT with a deterministic budget,
-its result can differ with the load on the machine.
-
-The solver's bounds are for one window of one chunk, with the rest of the plan held,
-so they do not say how close the plan is to the best. For that, see `How close a plan
-is to the best`_.
+The ceiling, and what its gap means, are described under `How close a plan is to the
+best`_.
 
 Settling the large choices by building the plan
 -----------------------------------------------
@@ -2302,11 +2288,12 @@ with the default settings. What it costs and does not do:
 How close a plan is to the best
 -------------------------------
 
-The schedulers search for a good plan, but none of them can show how much better the
-best plan would be. :func:`~conops.schedulers.merit_upper_bound` answers that for
+The schedulers search for a good plan, but a search alone cannot show how much better
+the best plan would be. :func:`~conops.schedulers.merit_upper_bound` answers that for
 merit-weighted science, merit times the seconds of science collected: it returns a
 ceiling that no plan the schedulers build exceeds, and the gap from a plan to the
-ceiling is the most a better plan could add.
+ceiling is the most a better plan could add. ``TimeNetworkScheduler`` reports the same
+ceiling for its own plan; the function gives it for any scheduler's plan.
 
 .. code-block:: python
 
@@ -2324,51 +2311,45 @@ ceiling is the most a better plan could add.
    bound.gap(collected)                  # at most this share could be added
 
 It takes ``step_size``, ``include_passes`` and ``locked`` as the schedulers do, which
-must match the plan it is compared with, and ``bin_seconds`` (300 s). It needs the
-``cpsat`` extra, for OR-Tools' linear programming solver, and takes a second or two
-for a day of a hundred targets.
+must match the plan it is compared with; ``iterations``, the most price updates; and
+``lower``, what a known plan collects, with which the search settles sooner. It needs
+no optional package, and takes about ten seconds for a day of a hundred targets at a
+60 s step.
 
-**The relaxation.** The ceiling is the optimum of a linear program over the whole
-horizon, cut into bins. Its variables are the seconds of science collected from each
-target in each of its visibility windows in each bin. Every constraint holds for
-every plan, so its optimum is at least what any plan collects:
-
-* No bin collects more science than its length less the fixed blocks in it.
-* No target collects more than its remaining exposure, and the targets of a category
-  or an observation group with a time budget together no more than the budget allows.
-* A snapshot lies in one visibility window and lasts at most ``ss_max``, so each window
-  a target is observed in is arrived at at least once, and each snapshot has its setup
-  and cleanup. Snapshots of one target back to back are one arrival: they need no slew
-  between them.
-* A slew between two targets takes at least the angle between them, less the angle
-  between their instruments' boresights, at the fastest slew rate, plus the shortest
-  settle. Each arrival is assigned to a target it comes from, each target is departed
-  as often as it is arrived at, and science, setup, cleanup and slews together fit in
-  the horizon's free time. Arrivals from the start of the horizon or a fixed block are
-  free; a hold, dump or charging attitude between two targets is not, since rotations
-  obey the triangle inequality and every slew settles.
-* Over runs of consecutive bins, science and its overheads fit in the run's free time,
-  with an allowance for the snapshots that cross the run's edges.
+**How it is found.** The ceiling is from the time-expanded network of `Planning on a
+time-expanded network`_. Without the targets' limits, the best path through the
+network is found exactly by dynamic programming. The limits (no target collects more
+than its remaining exposure, and the targets of a category or an observation group
+with a time budget together no more than the budget) are each given a price: a
+target's merit is reduced by the prices of its limits, the best path at those prices
+is found, and that path's value plus the prices times the limits is at least what any
+plan collects, whatever the prices. The prices are raised on limits the path exceeds
+and lowered on limits it does not reach, and the lowest ceiling found is kept
+(Lagrangian relaxation with a subgradient search).
 
 Rules that only forbid plans are left out, which keeps the ceiling above every plan:
-the minimum snapshot, the step grid, earliest starts and deadlines, visit windows,
-cadence, consecutive groups, the recorder, the battery, momentum and its dumps, and
-a slew's acceleration and avoidance paths. Slews into a member of an observation
-group, and into or out of a moving target or a visit sequence, are taken as free.
+the minimum and maximum snapshot, earliest starts and deadlines, visit windows,
+cadence, consecutive groups, the recorder, the battery, momentum and its dumps, and a
+slew's acceleration and avoidance paths. After a fixed block, and at the start of the
+horizon, the spacecraft is at any target without a slew. Slews into a member of an
+observation group, and into or out of a moving target or a visit sequence, take no
+time.
 
-**How tight it is.** The relaxation knows the least each slew takes, but not the
-order in which the observations must be made. A plan whose slews are longer than the
-targets' geometry requires, as with many targets of similar merit spread over the
-sky, can be short of the ceiling because of the relaxation rather than because a
-better plan exists, and the ceiling cannot tell which. On the hundred random targets
-of ``examples/CP_SAT_Scheduler_Example.ipynb`` the best plans found are within about
-20% of the ceiling. Their slews take seven to
-eight hours of the day, while the relaxation's solution is charged under two hours of
-slews.
+**How tight it is.** The ceiling is not the best plan's value, for two reasons. The
+rules above are left out. And the limits are priced, not enforced: the ceiling is the
+best that a weighted mix of paths can collect while meeting the limits on average. Two
+targets that each ask for half of the horizon show this. A plan must slew between
+them, but half of a path that stays at the first and half of a path that stays at the
+second meets both limits with no slew, so the ceiling is both exposures in full. Part
+of a plan's gap can therefore be the ceiling's and not a better plan that exists, and
+the ceiling cannot tell which.
+
+On the hundred random targets of ``examples/CP_SAT_Scheduler_Example.ipynb`` the best
+plans found are within about 10% of the ceiling.
 
 The ceiling of ``PriceBasedScheduler`` (``upper_bound_seconds``) leaves out the slews
-altogether and is found by a subgradient search rather than solved exactly, so it is
-much higher: about twice what the best plans collect on the same targets.
+altogether, so it is much higher: about twice what the best plans collect on the same
+targets.
 
 The scheduling context
 ----------------------

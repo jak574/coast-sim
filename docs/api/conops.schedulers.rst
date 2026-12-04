@@ -20,7 +20,6 @@ that defines them:
    conops.schedulers.context
    conops.schedulers.cpsat_scheduler
    conops.schedulers.local_search_scheduler
-   conops.schedulers.mip_scheduler
    conops.schedulers.momentum
    conops.schedulers.price_based_scheduler
    conops.schedulers.priority_scheduler
@@ -31,3 +30,4 @@ that defines them:
    conops.schedulers.scheduler
    conops.schedulers.sequential_scheduler
    conops.schedulers.skeleton_search_scheduler
+   conops.schedulers.time_network_scheduler
