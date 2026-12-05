@@ -2670,13 +2670,14 @@ without this section uses the default, which is queue dispatch.
     it runs.
 * ``kind`` (str): The scheduler that builds plans in ``planned`` and ``rolling``
   modes. One of ``priority`` (the default), ``local_search``, ``cp_sat``,
-  ``time_network``, ``constrained_first``, ``price_based`` or ``skeleton_search``.
-  ``cp_sat`` needs ``coast-sim[cpsat]``.
+  ``time_network``, ``constrained_first``, ``price_based``, ``skeleton_search`` or
+  ``mip``. ``cp_sat`` needs ``coast-sim[cpsat]``, and so does ``mip`` with any solver
+  but ``oxmip``.
 * ``include_passes`` (default true) and ``successor_retries`` (3 by default, or
   ``unlimited`` to try every start; see :doc:`planning`): These two apply to
   every scheduler.
-* Local-search settings, which apply to ``local_search``, ``cp_sat`` and
-  ``time_network``:
+* Local-search settings, which apply to ``local_search``, ``cp_sat``,
+  ``time_network`` and ``mip``:
   ``seed``, ``time_limit``, ``max_iterations``, ``earliness_weight``,
   ``neighborhood`` and ``history_length``. ``seed`` defaults to ``random_seed``.
   The priority scheduler uses ``random_seed`` to break ties.
@@ -2687,6 +2688,9 @@ without this section uses the default, which is queue dispatch.
   ``local_search_first: true`` runs the local search before the CP-SAT chunks, which
   then start from the searched plan; give the search a budget with ``time_limit`` or
   ``max_iterations``.
+* MIP settings, which apply to ``mip``: ``mip_solver`` (``scip``, the default,
+  ``highs``, ``cbc``, ``gurobi`` or ``oxmip``), ``mip_gap``, ``slot_seconds``, and
+  the ``solver_time_limit`` and ``workers`` it shares with ``cp_sat``.
 * ``replanning`` (:class:`~conops.config.ReplanSettings`): Settings for
   ``rolling`` mode. They are ``horizon_seconds`` (default one day),
   ``replan_interval_seconds`` (default 12 hours), ``commit_lead_time_seconds``
@@ -2713,7 +2717,8 @@ without this section uses the default, which is queue dispatch.
 A scheduler setting that is left unset takes the scheduler's default. Setting
 one that does not apply to the chosen scheduler is an error. ``dispatch`` mode
 uses only ``allocation``. It ignores ``kind``, ``include_passes``,
-``successor_retries``, the local-search and CP-SAT settings and ``replanning``.
+``successor_retries``, the local-search, CP-SAT and MIP settings and
+``replanning``.
 See :doc:`planning` for what each mode and scheduler does.
 
 .. code-block:: yaml

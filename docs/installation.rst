@@ -25,13 +25,14 @@ To install COASTSim from source, clone the repository and install it with
    cd coast-sim
    pip install -e .
 
-Optional: CP-SAT scheduler and long-range allocation
-----------------------------------------------------
+Optional: CP-SAT and MIP schedulers and long-range allocation
+-------------------------------------------------------------
 
-Two features need Google's OR-Tools package.
-:class:`~conops.schedulers.CpSatScheduler` uses the OR-Tools CP-SAT solver, and
-the default ``milp`` solver of :class:`~conops.schedulers.LongRangeAllocator` uses
-the HiGHS solver that comes with OR-Tools. OR-Tools is an optional dependency,
+Three features need Google's OR-Tools package.
+:class:`~conops.schedulers.CpSatScheduler` uses the OR-Tools CP-SAT solver,
+:class:`~conops.schedulers.MipScheduler` uses the SCIP, HiGHS and CBC solvers that
+come with OR-Tools, and the default ``milp`` solver of
+:class:`~conops.schedulers.LongRangeAllocator` uses HiGHS. OR-Tools is an optional dependency,
 installed with the ``cpsat`` extra:
 
 .. code-block:: bash
@@ -39,6 +40,14 @@ installed with the ``cpsat`` extra:
    pip install -e ".[cpsat]"
 
 The ``dev`` and ``test`` extras also include OR-Tools.
+
+``MipScheduler`` can also use the oxmip solver (``solver="oxmip"``), which needs no
+OR-Tools. Install its Python package from the ``pyoxmip`` directory of an oxmip
+checkout:
+
+.. code-block:: bash
+
+   uv pip install /path/to/oxmip/pyoxmip
 
 Optional: atmosphere and geomagnetic field models
 -------------------------------------------------

@@ -19,7 +19,9 @@ that defines them:
    conops.schedulers.consumable
    conops.schedulers.context
    conops.schedulers.cpsat_scheduler
+   conops.schedulers.group_choices
    conops.schedulers.local_search_scheduler
+   conops.schedulers.mip_scheduler
    conops.schedulers.momentum
    conops.schedulers.price_based_scheduler
    conops.schedulers.priority_scheduler

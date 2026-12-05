@@ -68,15 +68,13 @@ from typing import Any, NamedTuple
 from ..config.observation_groups import ObservationGroup
 from ..ditl.ditl_log import DITLLog
 from ..targets import Plan, Pointing
+from .group_choices import LEFT_OUT, GroupChoices, _left_to_collect
 from .priority_scheduler import (
     PriorityScheduler,
     _Block,
     _collection_seconds,
     _Request,
 )
-
-LEFT_OUT = None
-"""A group's choice: not placed in this plan."""
 
 MERIT, RATE, TIME, SLACK = "merit", "rate", "time", "slack"
 FILLS = (MERIT, RATE, TIME, SLACK)
@@ -86,6 +84,9 @@ _FORWARD = (TIME, SLACK)
 
 _NEVER = 1e18
 """A time later than any plan."""
+
+_FIRST = float("inf")
+"""Ranks a request ahead of every other, in any order of filling."""
 
 _SOON = 1800.0
 """Seconds beyond its slew and setup within which a request counts as able
@@ -106,13 +107,6 @@ _SAME_START = 1800.0
 _SHORTEST_GAP = 600.0
 """The shortest idle stretch, in seconds, the fill in order of time looks
 at."""
-
-
-def _left_to_collect(target: Pointing) -> float:
-    """Seconds of science the target still has to collect: of its exposure,
-    or of one snapshot where it gives no exposure."""
-    wanted = target.exptime if target.exptime is not None else target.ss_max
-    return max(0.0, float(wanted or 0.0) - float(target.collected_seconds))
 
 
 def _in_consecutive_group(request: _Request) -> bool:
@@ -139,7 +133,7 @@ class Trial(NamedTuple):
     """The order the plan was filled in: one of ``FILLS``."""
 
 
-class SkeletonSearchScheduler(PriorityScheduler):
+class SkeletonSearchScheduler(GroupChoices, PriorityScheduler):
     """Settle a plan's large choices by building and scoring the plan for
     each alternative (see the module's description).
 
@@ -153,6 +147,11 @@ class SkeletonSearchScheduler(PriorityScheduler):
             science that covers them is tried; 0 holds nothing.
         max_rounds: The most times the choices are settled in turn.
         max_trials: The most plans built.
+        fills: The orders of filling tried, the first of them first.
+            Without ``merit`` among them the rule's plan is still built,
+            for the overheads the other orders need, but is not kept: one
+            fill with ``max_trials`` of 2 gives the plan filled in that
+            order, at twice the cost of ``PriorityScheduler``.
     """
 
     def __init__(
@@ -163,6 +162,7 @@ class SkeletonSearchScheduler(PriorityScheduler):
         max_holds: int = 6,
         max_rounds: int = 3,
         max_trials: int = 20,
+        fills: Sequence[str] = FILLS,
         **kwargs: Any,
     ) -> None:
         super().__init__(*args, **kwargs)
@@ -181,6 +181,9 @@ class SkeletonSearchScheduler(PriorityScheduler):
             raise ValueError("max_trials must be at least 1")
         self.max_rounds = int(max_rounds)
         self.max_trials = int(max_trials)
+        if not fills or any(fill not in FILLS for fill in fills):
+            raise ValueError(f"fills must be one or more of {', '.join(FILLS)}")
+        self.fills = tuple(fills)
         self.trials: list[Trial] = []
         """Every plan built for the plan last returned, in the order built."""
         self.choices: dict[str, float | None] = {}
@@ -225,6 +228,8 @@ class SkeletonSearchScheduler(PriorityScheduler):
     def schedule(self) -> Plan:
         self.trials = []
         self._tried = {}
+        # The rule's plan first, whatever the fills: the other orders
+        # estimate each request's overhead from it.
         best = self._try({})
         self._overheads = {
             int(block.entry.obsid): float(block.end)
@@ -235,7 +240,9 @@ class SkeletonSearchScheduler(PriorityScheduler):
         }
         overheads = sorted(self._overheads.values())
         self._overhead = overheads[len(overheads) // 2] if overheads else 0.0
-        for fill in FILLS[1:]:
+        if self.fills[0] != MERIT:
+            best = self._try({}, fill=self.fills[0])
+        for fill in self.fills[1:]:
             trial = self._try({}, fill=fill)
             if trial.score > best.score:
                 best = trial
@@ -243,7 +250,7 @@ class SkeletonSearchScheduler(PriorityScheduler):
             before = best
             best = self._search(best)
             # The choices made for one fill, with each of the others.
-            for fill in FILLS:
+            for fill in self.fills:
                 trial = self._try(best.choices, best.left_out, best.held, fill)
                 if trial.score > best.score:
                     best = trial
@@ -252,7 +259,7 @@ class SkeletonSearchScheduler(PriorityScheduler):
         # With plans still to build, the search is made again from the plan
         # filled each other way: the best choices for one fill are seldom
         # those for another.
-        for fill in FILLS:
+        for fill in self.fills:
             if fill != best.fill and len(self.trials) < self.max_trials:
                 other = self._search(self._try({}, fill=fill))
                 if other.score > best.score:
@@ -537,24 +544,6 @@ class SkeletonSearchScheduler(PriorityScheduler):
         self._unmet = self._unmet_windows(self.timeline, self._left_out)
         return plan
 
-    def _groups_to_settle(self) -> list[ObservationGroup]:
-        """The consecutive groups this plan may still begin or leave out,
-        the most valuable first. A group with a window of its own, or one
-        already begun, runs when it must."""
-        present = {int(target.obsid): target for target in self.targets}
-        groups = []
-        for group in self.config.observation_groups.consecutive:
-            members = [present[m] for m in group.members if m in present]
-            if (
-                group.has_window
-                or not members
-                or all(target.done for target in members)
-                or self._begun_before_horizon(group)
-            ):
-                continue
-            groups.append((self._group_value(members), group.name, group))
-        return [group for _, _, group in sorted(groups, reverse=True)]
-
     def _alternatives(
         self,
         group: ObservationGroup,
@@ -608,13 +597,10 @@ class SkeletonSearchScheduler(PriorityScheduler):
     # ── Placing by the choices ────────────────────────────────────────────
 
     def _requests(self) -> list[_Request]:
-        requests = super()._requests()
-        left_out = {name for name, start in self._choices.items() if start is LEFT_OUT}
         return [
             request
-            for request in requests
+            for request in super()._requests()
             if int(request.target.obsid) not in self._left_out
-            and (request.group is None or request.group.name not in left_out)
         ]
 
     def _place_snapshot(
@@ -689,16 +675,25 @@ class SkeletonSearchScheduler(PriorityScheduler):
         if self._fill == MERIT:
             return key
         grouped = _in_consecutive_group(request)
-        gaps = [] if grouped and self._fill == RATE else self._idle()
+        bound = request.timed or request.target.deadline is not None
+        if bound and float(request.merit.base) > self._most_free_merit():
+            # A request bound to a time, by a window of its own or a
+            # deadline, that outranks all the science bound to none, as a
+            # Target of Opportunity does: first, as by merit, so that
+            # nothing chosen for its rate takes its time.
+            return (_FIRST, key[0], 0.0)
+        by_rate = self._fill == RATE
+        gaps = [] if grouped and by_rate else self._idle()
         if not gaps:
             return (1.0, key[0], 0.0)
         begins = self._earliest(request, gaps)
-        if self._fill == RATE:
-            if begins >= _NEVER:
-                return (0.0, key[0], 0.0)
-            science = self._snapshot_seconds(request)
-            uses = begins + science + self._overhead_of(request) - gaps[0][0]
-            return (key[0] * science / max(1.0, uses), key[0], 0.0)
+        if by_rate:
+            rate = 0.0
+            if begins < _NEVER:
+                science = self._snapshot_seconds(request)
+                uses = begins + science + self._overhead_of(request) - gaps[0][0]
+                rate = key[0] * science / max(1.0, uses)
+            return (rate, key[0], 0.0)
         if begins - gaps[0][0] > self._overhead_of(request) + _SOON:
             return (0.0, -begins, key[0])
         if self._fill == SLACK:
@@ -773,6 +768,20 @@ class SkeletonSearchScheduler(PriorityScheduler):
                 if begins - cursor <= self._overhead_of(other) + _SOON:
                     self._safe.add(id(other))
         return self._safe
+
+    def _most_free_merit(self) -> float:
+        """The most merit of any target, not done, with neither visit
+        windows of its own nor a deadline."""
+        return max(
+            (
+                float(target.merit)
+                for target in self.targets
+                if not target.done
+                and not target.visit_windows
+                and target.deadline is None
+            ),
+            default=0.0,
+        )
 
     def _overhead_of(self, request: _Request) -> float:
         """Seconds a snapshot of the request occupies besides its science:
@@ -918,26 +927,6 @@ class SkeletonSearchScheduler(PriorityScheduler):
                     return shuts + visit
         return None
 
-    def _group_start_wait(self, request: _Request, block: _Block) -> float | None:
-        """A group with a chosen start waits for that time and for no
-        window; any other waits by the rule."""
-        group = request.group
-        if group is None or group.name not in self._choices:
-            return super()._group_start_wait(request, block)
-        start = self._choices[group.name]
-        members = set(group.members)
-        if (
-            start is LEFT_OUT
-            or self._begun_before_horizon(group)
-            or any(
-                not placed.is_fixed and int(placed.entry.obsid) in members
-                for placed in self.timeline
-            )
-        ):
-            return None
-        begins = float(block.entry.collection_begin or block.ready)
-        return start if begins < start else None
-
     # ── The score ─────────────────────────────────────────────────────────
 
     def _merit_seconds(self, timeline: list[_Block]) -> float:
@@ -947,34 +936,6 @@ class SkeletonSearchScheduler(PriorityScheduler):
             for block in timeline
             if not block.is_fixed
         )
-
-    def _group_value(self, members: list[Pointing]) -> float:
-        """Merit-weighted science the members still have to collect."""
-        return sum(
-            float(target.merit) * _left_to_collect(target)
-            for target in members
-            if not target.done
-        )
-
-    def _run_seconds(self, members: list[Pointing]) -> float:
-        """Seconds the members' whole run takes, as the plan counts it."""
-        total = 0.0
-        for target in members:
-            if target.done:
-                continue
-            timing = self.ctx.timing_for(int(target.obsid))
-            overhead = 0.0
-            if target.sequence is not None:
-                overhead = target.sequence_overhead_seconds(
-                    self.config.spacecraft_bus.attitude_control, timing
-                )
-            total += (
-                _left_to_collect(target)
-                + float(overhead)
-                + float(timing.setup_seconds)
-                + float(timing.cleanup_seconds)
-            )
-        return total
 
     def _score(self, timeline: list[_Block]) -> float:
         """What the plan is chosen by.

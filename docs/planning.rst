@@ -2177,33 +2177,87 @@ targets it is between, at the time it is made.
 It takes the arguments of ``LocalSearchScheduler``, and:
 
 * ``price_iterations`` (150): the price updates of the ceiling's search, at most.
-* ``paths`` (3): how many paths through the network are decoded; 0 leaves the
-  priority-first plan and still gives the ceiling.
+* ``paths`` (3): how many price shares paths are followed for, each at two sets of
+  prices; 0 leaves the priority-first plan and still gives the ceiling.
 
 In a configuration it is ``kind: time_network``, with the local-search settings. It
 needs no optional package: the best path is found by dynamic programming and the
 prices by a subgradient search, with NumPy alone. No mixed-integer or constraint
 solver is called.
 
+**What the network holds of a program.** What is planned is a list of tasks: a
+request, or one visit of a request whose visits have windows of their own.
+
+* Visibility, and everything on the timeline before science is placed: ground passes,
+  scheduled activities, locked entries and the observations of consecutive groups.
+  Nothing is collected during them, the first slew after one is from the attitude it
+  leaves the spacecraft at, and a stay before one ends in time for the slew to it.
+* Earliest starts and deadlines, narrowed by an observation group's window.
+* Visit windows: each visit still to come is a task, at the visit's own pointing where
+  it has one, begun only inside its window and collecting one visit's science. A
+  visit series that has not begun has a task for each of its visits.
+* Whole snapshots: a stay lasts at least the shortest snapshot with the target visible
+  throughout, so a request whose shortest and longest snapshots are equal is collected
+  whole or not at all. A visit of a sequence is one stay as long as its steps.
+* Cadence: a target with a cadence is not entered until its wait from its last visit
+  before the plan is over. The path a plan is decoded from also waits between its own
+  visits; the ceiling does not.
+* Each target's remaining exposure, and the time budgets of categories and observation
+  groups.
+* ``slew_before_visible``: where it is off, a slew starts only when its target is
+  visible.
+
+* The recorder: science fills each recorder at the rate of the task observed, and a
+  contact takes off what its link allows. The level at the end of each stretch between
+  contacts is a priced limit in the ceiling. A path a plan is decoded from is held to
+  it as well: a stay is not begun, and is cut short, where the recorder has no room,
+  so where the recorder is the limit the path takes science that generates less.
+* The battery: time not spent observing is counted as charging where a sunlit run has
+  a charging attitude, and observing a task adds what its instruments draw and what
+  its attitude generates less than that. The deficit at the end of each sunlit and
+  eclipsed run is a priced limit, in the ceiling and for the path, so the path prefers
+  attitudes that light the panels where the battery is short. The path is not held to
+  the limit and the network places no charges: the planner reserves a charge wherever
+  its forecast needs one. Where no choice of science could take the battery to its
+  limit, it is left out.
+
+Momentum is not in the network. A thruster dump is reserved between observations
+where the forecast of the stored momentum along the plan reaches its level; the plan
+before the dump is kept, and the pass that follows plans on from the dump, which is a
+placed block of that pass's network.
+
+Three more rules are held by the path a plan is decoded from, and are not part of the
+ceiling:
+
+* Roll: a target is usable only at the times it can be observed at the roll the
+  planner would use, where the roll it asks for is within ``max_roll_from_optimum_deg``
+  of the power-optimal roll and the attitude at that roll breaks no science
+  constraint.
+* Groups: where a group has ``prefer_contiguous``, a path that has just observed one
+  of its targets counts the others for ``group_contiguity_weight`` more when it
+  chooses what is next.
+* A visit series that has not begun: the later visits wait for the first, and are
+  then due at the series' interval from it.
+
 **The plan.** The best path through the network chooses targets by what the slew to
-each costs from where the spacecraft is, as well as by merit. The scheduler follows
-that path from the start of the horizon, holding each target to its exposure, and
-decodes the stays with the exact placement rules of ``LocalSearchScheduler``: every
-snapshot is checked as that scheduler checks it, and one that does not fit is left
-out. A few paths are tried, with the prices of the ceiling's search counted in full,
-in part and not at all. The best decoded plan is kept if it scores higher than the
+each costs from where the spacecraft is, as well as by merit. For the plan the
+scheduler builds the network of the requests as the decoder has them, with each slew
+timed by the planner's slew model, settle, cleanup and setup included, and each stay a
+whole number of steps. It follows the best path from the start of the horizon, holding
+each target to its limits, and decodes the stays with the exact placement rules of
+``LocalSearchScheduler``: every snapshot is checked as that scheduler checks it, and
+one that does not fit is left out. A path is followed with the prices counted in full,
+in part and not at all, at the prices of the ceiling and at prices searched again on
+this network. The best decoded plan is kept if it scores higher than the
 priority-first plan, and local search then improves the plan kept for ``time_limit``
 seconds. The plan is therefore never worse than ``PriorityScheduler``'s, and executes
 as planned. ``network_plan_kept`` says which plan the search started from.
 
-**What the network holds.** Visibility, the least time of each slew (the angle between
-the targets at the fastest slew rate, the shortest settle, and the cleanup and setup
-of the two targets), the rule that a slew starts only when its target is visible where
-``slew_before_visible`` is off, fixed blocks, and each target's exposure and time
-budgets. Visit windows, cadence, consecutive groups, deadlines, the recorder, the
-battery and momentum are enforced by the decoder but the path is chosen without them.
-Where those rules decide the plan, the network's plan can score below the
-priority-first plan, which is then the plan kept.
+The later visits of a visit series have windows only once its first visit is placed,
+so a pass that begins a series is planned around a first visit that is held. Two first
+visits are tried: the one the priority-first plan places, and the one the network
+chooses on a network that has every visit of the series. The pass is planned around
+each and the better plan is kept, which takes about twice as long for that pass.
 
 The ceiling, and what its gap means, are described under `How close a plan is to the
 best`_.
@@ -2252,6 +2306,11 @@ It settles four kinds of choice.
   ``time``, but a visit that could begin now gives way to a request with no window
   where that visit, and every other visit whose window opens within six hours, can
   still begin in its window afterwards.
+
+  In every order but ``merit``, a request bound to a time, by a visit window or a
+  deadline, that has more merit than any request bound to none is placed first, as
+  by merit. A Target of Opportunity is such a request, and nothing chosen for its
+  rate then takes its time.
 * **Which targets to leave out for collecting too little for the time they take.**
   A target's rate is its merit times the fraction of the time it occupies that is
   science. Targets below a floor are left out and the time goes to the next by merit.
@@ -2265,6 +2324,12 @@ is repeated while it improves the plan, up to ``max_rounds`` times. A plan alrea
 built is not built again. No more than ``max_trials`` plans are built (20 by
 default); with plans left to build once the search stops improving, it is made again
 from the plan filled each other way.
+
+``fills`` gives the orders tried, the first of them first; by default all four. With
+one order and ``max_trials`` of 2 the plan is filled in that order and nothing else
+is searched, at twice the cost of ``PriorityScheduler``: the rule's plan is built
+first for the overheads the other orders need, and is not kept unless ``merit`` is
+among the orders. Such a plan can score lower than ``PriorityScheduler``'s.
 
 Where the run goes on after the horizon, as in a rolling run, the plans are compared
 on a different score. Science that expires within the horizon, a visit in its own
@@ -2284,6 +2349,89 @@ with the default settings. What it costs and does not do:
 * **The rule's placements.** Within a build every request still goes at the earliest
   time it fits. A visit with a window is not placed late in its window to leave room
   before it, except by the existing step that moves a snapshot later to fit another.
+
+Selecting the plan with a mixed-integer program
+-----------------------------------------------
+
+``MipScheduler`` chooses what to observe, and roughly when, with a time-indexed
+mixed-integer program, and then builds the plan with the planner's own placement
+rules. It plans in four steps.
+
+**Selection.** The horizon is cut into slots (15 minutes by default). For each
+request, or each visit of a request whose visits have windows, and each time a stay
+at it could begin, the program has one binary variable for each length the stay may
+have. A stay may begin at the start of any slot, at the first step it can be reached
+in each stretch the target is visible for, and at the last step from which it still
+fits that stretch. The program maximizes the planner's value of the science selected.
+Its constraints are:
+
+* one stay in a slot, where a stay takes the slots of its science and of the slew
+  before it;
+* visibility for the whole stay, clear of ground passes, scheduled activities, locked
+  entries and consecutive groups already placed;
+* earliest starts, deadlines and visit windows, and one stay for each visit;
+* the exposure each request has left;
+* the time budget of each category and observation group;
+* the cadence of a target;
+* the room in each recorder between contacts, from the planner's recorder ledger.
+
+A slew depends on what is observed before it, which the program does not know when
+it is written. Each stay is first given the slew that a quarter of the other targets
+could reach it within (``slew_share``). The program is then solved again, up to
+``refinements`` times, with the slew timed exactly for each pair of targets its last
+selection put one after the other with too little time between them.
+
+**Consecutive groups.** A consecutive group with no window of its own, not yet
+begun, is a single block in a first program: it is placed whole from some slot, or
+left out, together with everything else the horizon could hold. The plan is then
+built with each group not begun before the time chosen for it, and a second program
+selects the science around the groups. ``PriorityScheduler``'s rule, which holds a
+group until every visit window it would close has passed, is used only where the
+program's choice gives a plan that collects less than the rule's.
+``settle_groups=False`` keeps the rule. ``group_starts`` gives the times chosen.
+
+**Order and decoding.** The stays selected are also put in an order with shorter
+slews, by a 2-opt search that keeps every stay where it can be observed. Each order
+is decoded with the exact rules of ``LocalSearchScheduler``, once with every stay
+held to the program's time and once packed from the start of the horizon. Slews, the
+battery, the recorders, momentum and every constraint are checked there, and a
+snapshot that does not fit is left out. The best decoded plan is kept where it scores
+above the plan found without the program.
+
+**Filling.** Local search then improves the plan for ``time_limit`` seconds, and the
+final pass fills idle time with science the program did not select.
+
+.. code-block:: python
+
+   from conops.schedulers import MipScheduler
+
+   scheduler = MipScheduler(
+       config, targets, begin, end, solver="scip", solver_time_limit=60.0
+   )
+   plan = scheduler.schedule()
+   for solution in scheduler.solutions:
+       print(solution.status, solution.objective, solution.bound)
+
+The solver is ``scip`` (the default), ``highs`` or ``cbc``, which come with OR-Tools
+(``coast-sim[cpsat]``), ``gurobi`` where OR-Tools finds a licensed installation, or
+``oxmip``, through the ``oxmip`` Python package. ``mip_gap`` (0.05 by default) is the
+share of its bound the solver may stop within; OR-Tools gives HiGHS no gap, so it
+stops at its own or at ``solver_time_limit``. ``solutions`` holds, for each program
+solved, the solver's status, objective, bound, size and time, and the stays selected.
+
+In a configuration it is ``kind: mip``, with the local-search settings and
+``mip_solver``, ``mip_gap``, ``slot_seconds``, ``solver_time_limit`` and ``workers``.
+What it does not do:
+
+* **The program's bound is on its own model.** The model cuts time into slots and
+  times most slews approximately, so its bound is not a ceiling on what a plan can
+  collect. ``upper_bound_seconds`` is.
+* **The battery and momentum are not in the program.** They are checked when the plan
+  is decoded, so a selection that needs a recharge or a dump the program did not allow
+  for loses the snapshots that no longer fit.
+* **A group is one block.** The program does not check that a group's members are
+  visible from the slot it chooses. The planner begins the group at the first time
+  from then that they are.
 
 How close a plan is to the best
 -------------------------------
@@ -2327,16 +2475,22 @@ plan collects, whatever the prices. The prices are raised on limits the path exc
 and lowered on limits it does not reach, and the lowest ceiling found is kept
 (Lagrangian relaxation with a subgradient search).
 
-Rules that only forbid plans are left out, which keeps the ceiling above every plan:
-the minimum and maximum snapshot, earliest starts and deadlines, visit windows,
-cadence, consecutive groups, the recorder, the battery, momentum and its dumps, and a
-slew's acceleration and avoidance paths. After a fixed block, and at the start of the
-horizon, the spacecraft is at any target without a slew. Slews into a member of an
-observation group, and into or out of a moving target or a visit sequence, take no
-time.
+The network holds the program's rules listed under `Planning on a time-expanded
+network`_, each in a form no plan can break: a slew takes the least time it can (the
+angle between the targets less the angle between the instruments' boresights, at the
+fastest slew rate, with the shortest settle and the cleanup and setup of the two
+targets), and a stay is counted from the step its slew ends in. Rules that only forbid
+plans are left out, which keeps the ceiling above every plan: the order of a request's
+visits, the longest snapshot, momentum and its dumps, a
+slew's acceleration and avoidance paths, the slews between a sequence's steps, and
+constraints that depend on the roll. A slew into or out of a sequence takes no time,
+and an activity that may begin earlier than it is reserved takes none of the horizon.
+The recorder and the battery are loosened for the ceiling so that no plan is over
+them: where contacts downlink while science is collected, the contact that ends a
+stretch is counted as well, and all time not spent observing is counted as charging.
 
 **How tight it is.** The ceiling is not the best plan's value, for two reasons. The
-rules above are left out. And the limits are priced, not enforced: the ceiling is the
+rules above are left out or loosened. And the limits are priced, not enforced: the ceiling is the
 best that a weighted mix of paths can collect while meeting the limits on average. Two
 targets that each ask for half of the horizon show this. A plan must slew between
 them, but half of a path that stays at the first and half of a path that stays at the

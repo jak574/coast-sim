@@ -45,6 +45,10 @@ class SchedulerKind(str, Enum):
     """SkeletonSearchScheduler: settles when each consecutive group runs,
     the order of filling, and what is left out or held, by building and
     scoring the plan for each alternative."""
+    MIP = "mip"
+    """MipScheduler: selects what to observe, and when each consecutive
+    group begins, with a time-indexed mixed-integer program, decodes it
+    with the planner's rules, then local search (needs coast-sim[cpsat])."""
 
 
 _SEARCH_FIELDS = (
@@ -65,6 +69,10 @@ _SOLVER_FIELDS = (
     "local_search_first",
 )
 """Settings of the CP-SAT scheduler only."""
+_SHARED_SOLVER_FIELDS = ("solver_time_limit", "workers")
+"""Settings of the CP-SAT scheduler the MIP scheduler also takes."""
+_MIP_FIELDS = ("mip_solver", "mip_gap", "slot_seconds")
+"""Settings of the MIP scheduler only."""
 
 
 class ReplanSettings(ConfigModel):
@@ -204,7 +212,11 @@ class SchedulerConfig(ConfigModel):
         default=None, ge=1, description="Late-acceptance history length"
     )
     solver_time_limit: float | None = Field(
-        default=None, gt=0, description="Seconds CP-SAT may search per chunk"
+        default=None,
+        gt=0,
+        description=(
+            "Seconds CP-SAT may search per chunk, or the MIP solver per program"
+        ),
     )
     solver_deterministic_time: float | None = Field(
         default=None,
@@ -219,7 +231,9 @@ class SchedulerConfig(ConfigModel):
     chunk_seconds: float | None = Field(
         default=None, gt=0, description="Length of each chunk CP-SAT solves"
     )
-    workers: int | None = Field(default=None, ge=1, description="CP-SAT search workers")
+    workers: int | None = Field(
+        default=None, ge=1, description="CP-SAT search workers, or MIP solver threads"
+    )
     max_candidates: int | None = Field(
         default=None, ge=1, description="Candidate snapshots per CP-SAT chunk"
     )
@@ -229,6 +243,28 @@ class SchedulerConfig(ConfigModel):
             "Whether the CP-SAT scheduler runs its local search before its "
             "chunks, which then start from the searched plan, not after them"
         ),
+    )
+    mip_solver: Literal["scip", "highs", "cbc", "gurobi", "oxmip"] | None = Field(
+        default=None,
+        description=(
+            "Solver of the MIP scheduler: scip, highs or cbc, which come with "
+            "OR-Tools, gurobi where OR-Tools finds a licensed installation, or "
+            "oxmip, through its own Python package; defaults to scip"
+        ),
+    )
+    mip_gap: float | None = Field(
+        default=None,
+        ge=0,
+        lt=1,
+        description=(
+            "Share of its bound the MIP solver may stop within; HiGHS stops "
+            "at its own gap"
+        ),
+    )
+    slot_seconds: float | None = Field(
+        default=None,
+        gt=0,
+        description="Length of a slot of the MIP scheduler's program",
     )
     replanning: ReplanSettings = Field(
         default_factory=ReplanSettings,
@@ -252,7 +288,14 @@ class SchedulerConfig(ConfigModel):
         ):
             unused += [f for f in _SEARCH_FIELDS if getattr(self, f) is not None]
         if self.kind is not SchedulerKind.CP_SAT:
-            unused += [f for f in _SOLVER_FIELDS if getattr(self, f) is not None]
+            unused += [
+                f
+                for f in _SOLVER_FIELDS
+                if getattr(self, f) is not None
+                and not (self.kind is SchedulerKind.MIP and f in _SHARED_SOLVER_FIELDS)
+            ]
+        if self.kind is not SchedulerKind.MIP:
+            unused += [f for f in _MIP_FIELDS if getattr(self, f) is not None]
         if unused:
             raise ValueError(
                 f"{', '.join(unused)} do not apply to the {self.kind.value} scheduler"
@@ -281,4 +324,10 @@ class SchedulerConfig(ConfigModel):
         )
         if self.chunk_seconds is not None:
             options["chunk"] = timedelta(seconds=self.chunk_seconds)
+        if self.mip_solver is not None:
+            options["solver"] = self.mip_solver
+        if self.mip_gap is not None:
+            options["mip_gap"] = self.mip_gap
+        if self.slot_seconds is not None:
+            options["slot"] = timedelta(seconds=self.slot_seconds)
         return options

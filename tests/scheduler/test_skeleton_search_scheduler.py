@@ -332,3 +332,64 @@ def test_a_rolling_run_plans_with_it_and_flies_the_plan() -> None:
     assert ditl.validate_plan_matches_execution() == []
     _assert_consecutive(ditl.plan, ORDER)
     assert all(_seconds(ditl.plan, member) == 40 * MIN for member in ORDER)
+
+
+def test_one_fill_gives_the_plan_filled_in_that_order() -> None:
+    config = _config()
+    planner = SkeletonSearchScheduler(
+        config,
+        _group_against_visits(config),
+        BEGIN,
+        END,
+        step_size=60,
+        fills=("rate",),
+        max_trials=2,
+    )
+    plan = planner.schedule()
+    # The rule's plan is built for its overheads and not kept.
+    assert [trial.fill for trial in planner.trials] == ["merit", "rate"]
+    assert planner.fill == "rate"
+    replay(config, plan, end=END)
+
+
+@pytest.mark.parametrize("fills", [(), ("merit", "soonest")])
+def test_fills_must_be_orders_the_planner_has(fills: tuple[str, ...]) -> None:
+    config = _config()
+    with pytest.raises(ValueError, match="fills"):
+        SkeletonSearchScheduler(
+            config, _timed_against_group(config), BEGIN, END, fills=fills
+        )
+
+
+@pytest.mark.parametrize(("merit", "first"), [(2000, True), (30, False)])
+def test_a_timed_visit_that_outranks_all_untimed_science_is_placed_first(
+    monkeypatch: pytest.MonkeyPatch, merit: float, first: bool
+) -> None:
+    config = _config()
+    targets = _timed_against_group(config)
+    timed = next(t for t in targets if int(t.obsid) == TIMED)
+    timed.merit = merit
+    keys: list[tuple[float, ...]] = []
+    inner = SkeletonSearchScheduler._selection_key
+
+    def recorded(self, request, shares):  # type: ignore[no-untyped-def]
+        key = inner(self, request, shares)
+        if int(request.target.obsid) == TIMED and self._fill == "rate":
+            keys.append(key)
+        return key
+
+    monkeypatch.setattr(SkeletonSearchScheduler, "_selection_key", recorded)
+    planner = SkeletonSearchScheduler(
+        config, targets, BEGIN, END, step_size=60, fills=("rate",), max_trials=2
+    )
+    plan = planner.schedule()
+    assert planner.fill == "rate"
+    # Ahead of every rate, or chosen by its rate with the rest.
+    assert keys
+    assert all((key[0] == float("inf")) is first for key in keys)
+    if first:
+        made = [e for e in plan if int(e.obsid) == TIMED and float(e.exposure or 0)]
+        assert sum(float(e.exposure or 0) for e in made) == 20 * MIN
+        window = timed.visit_windows[0]
+        assert window.start <= float(made[0].collection_begin) <= window.deadline
+    replay(config, plan, end=END)
