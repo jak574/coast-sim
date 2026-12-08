@@ -546,8 +546,10 @@ The :class:`~conops.config.AttitudeControlSystem` defines slew performance and p
   target (``roll_deg`` or ``roll_offset_deg`` on the :class:`~conops.targets.Pointing`)
   may differ from the power-optimal roll, in degrees in either direction. A requested
   offset beyond this limit is rejected. A target with an absolute roll is not observed
-  at any time when that roll is beyond the limit. None allows any roll the constraints
-  allow.
+  at any time when that roll is beyond the limit. The limit also bounds the roll chosen
+  to clear a constraint that excludes the power-optimal roll: a target with no roll
+  within the limit that clears the constraint is not observed at that time. None allows
+  any roll the constraints allow.
 * ``slew_before_visible`` (bool, default False): Whether a slew to a science target that is not visible yet may start before the target becomes visible, timed so that the spacecraft arrives as it does. If False, the ACS waits until the target is visible before starting the slew, so the time spent slewing after the target rises is lost. When True, a slew to a target that is not visible yet is not flown if it would arrive no earlier than the end of the target's plan entry.
 * ``idle_min_hold_s`` (float, default 300): The shortest time, in seconds, an idle attitude must remain safe after the spacecraft arrives at it. It is required in addition to the reserve kept for the slew away from that attitude
 * ``stored_momentum`` (:class:`~conops.config.momentum.StoredMomentumConfig`): Optional planning-level momentum tracking
@@ -2766,9 +2768,10 @@ without this section uses the default, which is queue dispatch.
   - ``reserve`` (default 0.1), the fraction of each bin's capacity held back
     for unplanned work such as ToOs. A bin's capacity is its length times
     ``efficiency``.
-  - ``solver``, which is ``milp`` or ``greedy``. ``milp`` is the default and
-    needs ``coast-sim[cpsat]``.
-  - ``time_limit_seconds`` (default 10), for the MILP solver, HiGHS.
+  - ``solver``, which is ``milp``, ``oxmip`` or ``greedy``. ``milp`` is the default,
+    solves with HiGHS and needs ``coast-sim[cpsat]``. ``oxmip`` solves the same
+    program with the oxmip solver and needs the ``oxmip`` Python package.
+  - ``time_limit_seconds`` (default 10), for the MILP solver.
   - ``bonus`` (default 0.5), the fraction of a request's value that its
     allocated time gains, in the bin it is allocated to. It is shown as the
     ``allocation`` merit term. The bonus sets how strongly scheduling follows

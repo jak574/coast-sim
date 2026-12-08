@@ -280,6 +280,9 @@ class SchedulingContext:
             self.config.solar_panel,
             constraint,
             telescope=telescope,
+            max_roll_from_optimum=(
+                self.config.spacecraft_bus.attitude_control.max_roll_from_optimum_deg
+            ),
         )
         self._roll_memo[key] = (constraint, telescope, roll)
         return roll

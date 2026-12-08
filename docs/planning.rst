@@ -310,6 +310,12 @@ constraints allow it, and the plan entry's ``roll`` records it. The ACS's
 configuration error. A target whose absolute roll is beyond it at some time is not
 selected or placed at that time, but it may be later, as the optimal roll moves.
 
+The same limit bounds the roll chosen for a target that asks for none. Where a
+constraint excludes the power-optimal roll, the nearest-in-power roll that clears it
+is taken only from rolls within ``max_roll_from_optimum_deg`` of the power-optimal
+roll. Where no roll that close clears the constraint, the target is not observed at
+that time. A requested offset is added to the roll chosen this way.
+
 How a plan is built
 -------------------
 
@@ -2786,6 +2792,10 @@ Two further preferences shape the result:
 * Re-allocating keeps the previous allocation unless changing it gains something:
   keeping a request's seconds where they were is worth an extra 1%. A ToO that fits
   in the reserve leaves every planned request where it was.
+
+``solver="oxmip"`` solves the same mixed-integer program with the oxmip solver in
+place of HiGHS, on one thread so that an allocation repeats; it needs the ``oxmip``
+Python package and not OR-Tools.
 
 ``solver="greedy"`` skips the mixed-integer program. It takes requests in order of
 merit, each into the bins with the least competing demand, under the same bounds:
