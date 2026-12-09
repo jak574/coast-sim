@@ -395,6 +395,11 @@ class Constraint(ConfigModel):
     _target_variants: _TargetVariants = PrivateAttr(default_factory=_TargetVariants)
     _visibility_memo: _VisibilityMemo = PrivateAttr(default_factory=_VisibilityMemo)
     _held_over: list[float] | None = PrivateAttr(default=None)
+    # The ephemeris sample of each held time, with the ephemeris they were
+    # taken from: a held pointing is checked at the same times for each
+    # constraint and roll.
+    _held_samples: dict[float, datetime] = PrivateAttr(default_factory=dict)
+    _held_samples_ephem: object | None = PrivateAttr(default=None)
     """The times a pointing is being checked over, while it is (see
     :meth:`held_over`): a miss then evaluates them all in one call."""
     _eclipse_constraint: rust_ephem.EclipseConstraint = PrivateAttr(
@@ -451,30 +456,41 @@ class Constraint(ConfigModel):
         if held is not None and len(held) > 1:
             # Reuse only exact batch inputs. Rounded buckets may contain
             # another pose's answers, which a full batch used to replace.
+            held_cache = self._held_cache
             missing = {
                 (constraint_type, ra, dec, t, target_roll): t
                 for t in held
-                if (constraint_type, ra, dec, t, target_roll) not in self._held_cache
+                if (constraint_type, ra, dec, t, target_roll) not in held_cache
             }
             if missing:
                 self._cache_misses += 1
+                if self._held_samples_ephem is not self.ephem:
+                    self._held_samples = {}
+                    self._held_samples_ephem = self.ephem
+                samples = self._held_samples
+                for t in missing.values():
+                    if t not in samples:
+                        samples[t] = self._sample_time(t)
                 flags = check_fn.in_constraint_batch(
                     ephemeris=cast(rust_ephem.Ephemeris, self.ephem),
                     target_ras=[ra],
                     target_decs=[dec],
-                    times=[self._sample_time(t) for t in missing.values()],
+                    times=[samples[t] for t in missing.values()],
                     target_rolls=None if target_roll is None else [target_roll],
                 )
                 for sample_key, flag in zip(
                     missing, np.asarray(flags).reshape(-1), strict=True
                 ):
-                    self._held_cache[sample_key] = bool(flag)
+                    held_cache[sample_key] = bool(flag)
             # Preserve full-batch refresh order, including rounded-key
             # collisions and duplicate times, even when no native call ran.
+            # Only the time differs between the keys of one batch.
+            cache = self._cache
+            kind, rounded_ra, rounded_dec, _, rounded_roll = key
             for t in held:
-                self._cache[
-                    self._cache_key(constraint_type, ra, dec, t, target_roll)
-                ] = self._held_cache[(constraint_type, ra, dec, t, target_roll)]
+                cache[(kind, rounded_ra, rounded_dec, t, rounded_roll)] = held_cache[
+                    (constraint_type, ra, dec, t, target_roll)
+                ]
             if key in self._cache:
                 return self._cache[key]
 
@@ -561,11 +577,14 @@ class Constraint(ConfigModel):
         evaluation per constraint rather than one per step. The answers are
         those the checks would give one by one."""
         previous = self._held_over
+        kept = self._held_samples
         self._held_over = [float(t) for t in utimes]
+        self._held_samples = {}
         try:
             yield
         finally:
             self._held_over = previous
+            self._held_samples = kept
 
     def _sample_time(self, utime: float) -> datetime:
         """The ephemeris sample at or before ``utime``, as the time a check

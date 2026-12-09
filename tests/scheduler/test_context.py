@@ -173,6 +173,19 @@ class TestSlews:
         assert retimed.attitude(T0 + 650) == pytest.approx(fresh.attitude(T0 + 650))
         assert first.slewstart == T0
 
+    def test_slew_seconds_are_those_of_the_slew(self, ctx: SchedulingContext) -> None:
+        start, end = (10.0, 20.0, 30.0), (80.0, -10.0, 120.0)
+        seconds = ctx.slew_seconds(start, end, T0, obsid=7)
+        # Timed without its path, and not kept.
+        assert not ctx._slew_cache
+
+        slew = ctx.slew(start, end, T0, obsid=7)
+        assert seconds == slew.slewtime > 0
+        assert len(slew.slewpath[0]) > 0
+        # A kept slew is retimed, as slew() does.
+        assert ctx.slew_seconds(start, end, T0 + 600, obsid=7) == slew.slewtime
+        assert ctx.slew_seconds(start, start, T0) == 0
+
     def test_a_constraint_avoiding_path_is_reused_within_an_ephemeris_step(
         self, config: MissionConfig
     ) -> None:

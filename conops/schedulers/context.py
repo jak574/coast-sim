@@ -363,11 +363,55 @@ class SchedulingContext:
             retimed = cached.model_copy()
             retimed.retime(slewstart)
             return retimed
+        slew = self._new_slew(start, end, slewstart, obstype, obsid, fraction)
+        slew.calc_slewtime()
+        if key is not None:
+            self._slew_cache[key] = slew
+            return slew.model_copy()
+        return slew
+
+    def slew_seconds(
+        self,
+        start: Attitude,
+        end: Attitude,
+        slewstart: float,
+        *,
+        obstype: ObsType = ObsType.PPT,
+        obsid: int = 0,
+    ) -> float:
+        """Seconds of the slew :meth:`slew` would return, settle included.
+
+        For a caller that times many pairs of attitudes it will not fly, as
+        a table of slew times between every two targets is: a slew whose
+        path does not depend on its start is timed from its distance and
+        axis without sampling the path, and is not kept."""
+        if not self._time_independent_paths:
+            return float(
+                self.slew(start, end, slewstart, obstype=obstype, obsid=obsid).slewtime
+            )
+        fraction = self.slew_rate_fractions.get(int(obsid), 1.0)
+        cached = self._slew_cache.get((start, end, obstype, obsid, fraction, None))
+        if cached is not None:
+            retimed = cached.model_copy()
+            return float(retimed.retime(slewstart))
+        slew = self._new_slew(start, end, slewstart, obstype, obsid, fraction)
+        return float(slew.calc_slewtime(sample_path=False))
+
+    def _new_slew(
+        self,
+        start: Attitude,
+        end: Attitude,
+        slewstart: float,
+        obstype: ObsType,
+        obsid: int,
+        fraction: float,
+    ) -> Slew:
+        """A slew between two attitudes from ``slewstart``, not yet timed."""
         # Built without validation: validating a slew validates the mission
         # configuration it holds again, which costs more than the slew, and
         # a scheduler builds tens of thousands. The fields a validated slew
         # derives from its configuration are given directly.
-        slew = Slew.model_construct(
+        return Slew.model_construct(
             config=self.config,
             ephem=self.ephem,
             constraint=self.config.constraint,
@@ -384,11 +428,6 @@ class SchedulingContext:
             obsid=obsid,
             rate_fraction=fraction,
         )
-        slew.calc_slewtime()
-        if key is not None:
-            self._slew_cache[key] = slew
-            return slew.model_copy()
-        return slew
 
     # ── Constraints ───────────────────────────────────────────────────────
 

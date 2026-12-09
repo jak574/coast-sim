@@ -1535,20 +1535,18 @@ def _planned_slews(
             if row == k:
                 slews[row, k] = 0.0
                 continue
-            slew = ctx.slew(
+            slews[row, k] = ctx.slew_seconds(
                 start, arrive[k], times[k], obsid=int(task.request.target.obsid)
             )
-            slews[row, k] = float(slew.slewtime)
     reach = least_reach.copy()
     for row, block in enumerate(reached):
         for k in range(len(tasks)):
-            slew = ctx.slew(
+            reach[row, k] = ctx.slew_seconds(
                 depart[k],
                 block.attitude_in,
                 float(block.ready),
                 obsid=int(block.entry.obsid),
             )
-            reach[row, k] = float(slew.slewtime)
     return slews, reach
 
 

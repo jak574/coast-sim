@@ -44,6 +44,8 @@ def _score_tolerances(reference_roll: float | None) -> tuple[float, float]:
 
 
 _ROLL_DEGREES = np.arange(360.0, dtype=np.float64)
+_ROLL_COSINES = np.cos(_ROLL_DEGREES * DTOR)
+_ROLL_SINES = np.sin(_ROLL_DEGREES * DTOR)
 
 _SUN_ON_AXIS = 1e-6
 """The length of the Sun's unit vector across the pointing axis below which
@@ -57,16 +59,11 @@ def _candidate_sun_vectors(
     """Return normalized pointing-frame Sun vectors for integer roll candidates."""
     sun = np.asarray(sun_at_zero_roll, dtype=np.float64)
     sun /= np.linalg.norm(sun)
-    angles = _ROLL_DEGREES * DTOR
-    cosine = np.cos(angles)
-    sine = np.sin(angles)
-    return np.column_stack(
-        (
-            np.full_like(_ROLL_DEGREES, sun[0]),
-            cosine * sun[1] + sine * sun[2],
-            -sine * sun[1] + cosine * sun[2],
-        )
-    )
+    candidates = np.empty((_ROLL_DEGREES.size, 3), dtype=np.float64)
+    candidates[:, 0] = sun[0]
+    candidates[:, 1] = _ROLL_COSINES * sun[1] + _ROLL_SINES * sun[2]
+    candidates[:, 2] = -_ROLL_SINES * sun[1] + _ROLL_COSINES * sun[2]
+    return candidates
 
 
 def _power_scores(
@@ -129,9 +126,10 @@ def _best_power_roll(
     finite_scores = scores[finite]
     rtol, atol = _score_tolerances(reference_roll)
     # Compare with the maximum, not adjacent scores: tolerance ties are not transitive.
-    tied = finite[
-        np.isclose(finite_scores, np.max(finite_scores), rtol=rtol, atol=atol)
-    ]
+    # np.isclose's criterion for finite values, without its checks for
+    # values that are not.
+    best = float(np.max(finite_scores))
+    tied = finite[np.abs(finite_scores - best) <= atol + rtol * abs(best)]
     if reference_roll is not None:
         distance = np.abs(
             (_ROLL_DEGREES[tied] - reference_roll + 180.0) % 360.0 - 180.0

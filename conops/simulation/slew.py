@@ -485,14 +485,21 @@ class Slew(BaseModel):
             + 1
         )
 
-    def calc_slewtime(self) -> float:
+    def calc_slewtime(self, sample_path: bool = True) -> float:
         """Calculate time to slew between 2 coordinates, given in degrees.
 
         Uses the AttitudeControlSystem configuration for accurate slew time
         calculation with bang-bang control profile.
+
+        Without ``sample_path`` a quaternion slew's RA/Dec/roll samples are
+        not worked out, for a caller that wants the slew's time alone: the
+        time comes from the slew's distance and axis, not from its samples.
         """
         # Calculate slew distance along great circle path
-        self.predict_slew()
+        if sample_path:
+            self.predict_slew()
+        else:
+            self.predict_slew(sample_path=False)
         if (
             self.acs_config is not None
             and self.acs_config.slew_algorithm == SlewAlgorithm.CONSTRAINT_AVOIDING
@@ -567,7 +574,7 @@ class Slew(BaseModel):
         self.slewend = self.slewstart + self.slewtime
         return self.slewtime
 
-    def predict_slew(self) -> None:
+    def predict_slew(self, sample_path: bool = True) -> None:
         """Compute slew distance and path according to the configured algorithm.
 
         QUATERNION (default):
@@ -592,22 +599,23 @@ class Slew(BaseModel):
         if self.acs_config.slew_algorithm == SlewAlgorithm.CONSTRAINT_AVOIDING:
             self._predict_slew_constraint_avoiding(steps)
         else:
-            self._predict_slew_quaternion(steps)
+            self._predict_slew_quaternion(steps, sample_path)
 
-    def _predict_slew_quaternion(self, steps: int) -> None:
+    def _predict_slew_quaternion(self, steps: int, sample_path: bool = True) -> None:
         """Compute slew path via full quaternion SLERP."""
 
-        ras, decs, rolls = quaternion_slew_path(
-            self.startra,
-            self.startdec,
-            self.startroll,
-            self.endra,
-            self.enddec,
-            self.endroll,
-            steps=steps,
-        )
-        self.slewpath = (ras, decs)
-        self._quat_roll_path = rolls
+        if sample_path:
+            ras, decs, rolls = quaternion_slew_path(
+                self.startra,
+                self.startdec,
+                self.startroll,
+                self.endra,
+                self.enddec,
+                self.endroll,
+                steps=steps,
+            )
+            self.slewpath = (ras, decs)
+            self._quat_roll_path = rolls
 
         self.slewdist, rotation_axis_body = quaternion_attitude_delta(
             self.startra,
