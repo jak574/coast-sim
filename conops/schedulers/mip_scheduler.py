@@ -75,7 +75,7 @@ from ..config import MissionConfig
 from ..ditl.ditl_log import DITLLog
 from ..targets import Plan, Pointing
 from .bound import TimeNetwork, Visit
-from .group_choices import LEFT_OUT, GroupChoices
+from .group_choices import LEFT_OUT, GroupChoices, _left_to_collect
 from .local_search_scheduler import _Decoded, _Snapshot
 from .priority_scheduler import ActivitySchedulingError
 from .time_network_scheduler import TimeNetworkScheduler
@@ -109,6 +109,10 @@ _REVERSAL_REACH = 30
 
 _SHORTEST_TOUR = 4
 """The fewest stays an order has for a reversal to change its slews."""
+
+_ORDER = 0.05
+"""The share of its value above the least merit wanting time that science
+which can wait keeps in the program of a run that goes on."""
 
 _CHOSEN = 0.5
 """The value above which the solver's binary variable counts as chosen."""
@@ -398,6 +402,8 @@ class SelectionProgram:
         reservations: Runs the program places whole, at most once each,
             from any slot. One that runs past the end of the horizon is
             worth the share of it inside.
+        worth: What a second of each task is worth in the objective, in
+            place of the planner's value of it.
     """
 
     def __init__(
@@ -408,8 +414,10 @@ class SelectionProgram:
         idle_weight: float = 0.0,
         slew_share: float = 0.25,
         reservations: Sequence[Reservation] = (),
+        worth: _Array | None = None,
     ) -> None:
         self.network = network
+        self.worth: _Array = network.value if worth is None else worth
         self.reservations = tuple(reservations)
         self.slew_share = slew_share
         self.per_slot = max(1, int(round(slot_seconds / network.step)))
@@ -636,7 +644,7 @@ class SelectionProgram:
         chosen = [model.binary() for _ in stays]
         horizon = max(1, network.steps)
         for stay, var in zip(stays, chosen):
-            worth = float(network.value[stay.task]) + self.idle_weight
+            worth = float(self.worth[stay.task]) + self.idle_weight
             early = 1.0 - _EARLY * stay.begins / horizon
             model.cost[var] = worth * stay.seconds * early
 
@@ -1056,11 +1064,12 @@ class MipScheduler(GroupChoices, TimeNetworkScheduler):
             # The plan with the groups where the program put them, kept
             # unless the rule's priority-first plan collects more.
             rule = self._priority_incumbent()
-            least = 0.0 if rule is None else self._merit_seconds(rule.timeline)
             before = copy(self)
             self._choices = dict(proposed)
             plan = self._schedule_once()
-            if self.merit_weighted_seconds >= least:
+            # Scored as plans of the run: science that can wait counts for
+            # little where the run goes on after the horizon.
+            if rule is None or self._score(self.timeline) >= self._score(rule.timeline):
                 self.group_starts = dict(proposed)
                 return plan
             solution = self.group_solution
@@ -1114,18 +1123,25 @@ class MipScheduler(GroupChoices, TimeNetworkScheduler):
         if network is None:
             return {}
         reservations = []
+        goes_on, least = trial._run_goes_on(), trial._least_merit()
         for group in groups:
             members = [m for m in self._group_members(group) if not m.done]
+            worth = trial._group_value(members)
+            if goes_on:
+                # A group with no window can as well run after this plan.
+                seconds = sum(_left_to_collect(member) for member in members)
+                if seconds > 0:
+                    worth = self._deferred(worth / seconds, least) * seconds
             reservations.append(
                 Reservation(
                     group.name,
                     trial._run_seconds(members),
                     len(members),
-                    trial._group_value(members),
+                    worth,
                     trial._longest_slew_steps(),
                 )
             )
-        solution = self.group_solution = self._selections(
+        solution = self.group_solution = trial._selections(
             network, reservations=reservations
         )[-1][1]
         if solution.status not in ("optimal", "feasible"):
@@ -1197,6 +1213,32 @@ class MipScheduler(GroupChoices, TimeNetworkScheduler):
         )
         return placed_plan if self.kept[-1] else chosen
 
+    def _worths(self, network: TimeNetwork) -> _Array | None:
+        """What a second of each task is worth to the program where the run
+        goes on after the horizon: science that could as well be collected
+        later, with no window or deadline that closes in the horizon, is
+        worth little more than the least merit of any target still wanting
+        time, which is what the time would collect otherwise (see
+        :meth:`~conops.schedulers.group_choices.GroupChoices._score`). None
+        where the plan ends with the run: the planner's values."""
+        if not self._run_goes_on():
+            return None
+        least = self._least_merit()
+        worth = network.value.copy()
+        for k in range(network.count):
+            target = self._targets_by_obsid.get(int(network.obsids[k]))
+            if target is None or self._visit_expires(target, network.visits[k]):
+                continue
+            worth[k] = self._deferred(float(worth[k]), least)
+        return worth
+
+    @staticmethod
+    def _deferred(value: float, least: float) -> float:
+        """The worth of a second of science that can wait: the least merit
+        wanting time, and a small share of what it has above that, so that
+        of two that can wait the program still prefers the better."""
+        return min(value, least) + _ORDER * max(0.0, value - least)
+
     def _selections(
         self,
         network: TimeNetwork,
@@ -1213,6 +1255,7 @@ class MipScheduler(GroupChoices, TimeNetworkScheduler):
             idle_weight=self.idle_weight,
             slew_share=self.slew_share,
             reservations=reservations,
+            worth=self._worths(network),
         )
         solved: list[tuple[SelectionProgram, Solution]] = []
         pairs: set[tuple[int, int]] = set()

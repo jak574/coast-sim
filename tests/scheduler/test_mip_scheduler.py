@@ -210,6 +210,7 @@ def test_the_configuration_names_it_and_its_settings() -> None:
         (SchedulerKind.PRIORITY, {"mip_solver": "scip"}),
         (SchedulerKind.LOCAL_SEARCH, {"mip_gap": 0.1}),
         (SchedulerKind.CP_SAT, {"slot_seconds": 900.0}),
+        (SchedulerKind.CP_SAT, {"slew_share": 0.5}),
         (SchedulerKind.MIP, {"chunk_seconds": 3600.0}),
         (SchedulerKind.MIP, {"max_candidates": 10}),
     ],

@@ -67,7 +67,7 @@ from typing import Any, NamedTuple
 
 from ..config.observation_groups import ObservationGroup
 from ..ditl.ditl_log import DITLLog
-from ..targets import Plan, Pointing
+from ..targets import Plan
 from .group_choices import LEFT_OUT, GroupChoices, _left_to_collect
 from .priority_scheduler import (
     PriorityScheduler,
@@ -929,56 +929,10 @@ class SkeletonSearchScheduler(GroupChoices, PriorityScheduler):
 
     # ── The score ─────────────────────────────────────────────────────────
 
-    def _merit_seconds(self, timeline: list[_Block]) -> float:
+    def _merit_seconds(self, timeline: Sequence[_Block]) -> float:
         merits = {int(target.obsid): float(target.merit) for target in self.targets}
         return sum(
             merits.get(int(block.entry.obsid), 0.0) * _collection_seconds(block)
             for block in timeline
             if not block.is_fixed
         )
-
-    def _score(self, timeline: list[_Block]) -> float:
-        """What the plan is chosen by.
-
-        Where the plan ends with the run, its merit-weighted science: what
-        is not in the plan is not collected. Where the run goes on after
-        the horizon, science that could as well be collected later counts
-        only at the least merit of any target still wanting time, which is
-        what the time would collect otherwise. Science that expires counts
-        in full: a visit in its own window, or a target with a deadline,
-        that closes within the horizon. A plan is then not preferred for
-        putting a group or a long observation where a visit's only window
-        was, since the visit is lost and the other is only moved.
-        """
-        after = self.ctx.simulation_end.timestamp() - self.ctx.uend
-        if after <= 0:
-            return self._merit_seconds(timeline)
-        present = {int(target.obsid): target for target in self.targets}
-        least = min(
-            (float(target.merit) for target in self.targets if not target.done),
-            default=0.0,
-        )
-        score = 0.0
-        for block in timeline:
-            target = present.get(int(block.entry.obsid))
-            if block.is_fixed or target is None:
-                continue
-            merit = float(target.merit)
-            if not self._expires(target, block):
-                merit = min(merit, least)
-            score += merit * _collection_seconds(block)
-        return score
-
-    def _expires(self, target: Pointing, block: _Block) -> bool:
-        """Whether the science of ``block`` could not be collected after
-        this plan's horizon instead."""
-        visit = block.entry.visit
-        if target.visit_windows and visit is not None:
-            if not 0 <= visit < len(target.visit_windows):
-                # A later visit of a series this plan begins: its window
-                # follows from the first visit and is short.
-                return True
-            return float(target.visit_windows[visit].deadline) <= self.ctx.uend
-        if target.deadline is not None:
-            return float(target.deadline) <= self.ctx.uend
-        return False

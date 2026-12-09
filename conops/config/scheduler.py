@@ -49,6 +49,10 @@ class SchedulerKind(str, Enum):
     """MipScheduler: selects what to observe, and when each consecutive
     group begins, with a time-indexed mixed-integer program, decodes it
     with the planner's rules, then local search (needs coast-sim[cpsat])."""
+    MIP_ONLY = "mip_only"
+    """MipOnlyScheduler: the same time-indexed mixed-integer program, solved
+    and decoded with the planner's rules, with no priority-first plan,
+    ceiling or local search around it."""
 
 
 _SEARCH_FIELDS = (
@@ -71,8 +75,10 @@ _SOLVER_FIELDS = (
 """Settings of the CP-SAT scheduler only."""
 _SHARED_SOLVER_FIELDS = ("solver_time_limit", "workers")
 """Settings of the CP-SAT scheduler the MIP scheduler also takes."""
-_MIP_FIELDS = ("mip_solver", "mip_gap", "slot_seconds")
-"""Settings of the MIP scheduler only."""
+_MIP_FIELDS = ("mip_solver", "mip_gap", "slot_seconds", "slew_share")
+"""Settings of the MIP schedulers only."""
+_MIP_KINDS = (SchedulerKind.MIP, SchedulerKind.MIP_ONLY)
+"""The schedulers that solve the time-indexed program."""
 
 
 class ReplanSettings(ConfigModel):
@@ -120,11 +126,12 @@ class AllocationSettings(ConfigModel):
         lt=1,
         description="Fraction of that capacity held back for unplanned work, such as ToOs",
     )
-    solver: Literal["milp", "greedy"] = Field(
+    solver: Literal["milp", "oxmip", "greedy"] = Field(
         default="milp",
         description=(
-            "milp solves the allocation optimally and needs OR-Tools "
-            "(coast-sim[cpsat]); greedy is a quick heuristic"
+            "milp solves the allocation optimally with HiGHS and needs OR-Tools "
+            "(coast-sim[cpsat]); oxmip solves the same program with the oxmip "
+            "solver and needs the oxmip Python package; greedy is a quick heuristic"
         ),
     )
     time_limit_seconds: float = Field(
@@ -266,6 +273,16 @@ class SchedulerConfig(ConfigModel):
         gt=0,
         description="Length of a slot of the MIP scheduler's program",
     )
+    slew_share: float | None = Field(
+        default=None,
+        ge=0,
+        le=1,
+        description=(
+            "Which of the slews into a task, from each other task, the MIP "
+            "scheduler's program allows for before it, as a quantile: 0 is "
+            "the shortest and 1 the longest; defaults to the scheduler's own"
+        ),
+    )
     replanning: ReplanSettings = Field(
         default_factory=ReplanSettings,
         description="Replanning schedule for rolling mode",
@@ -292,9 +309,9 @@ class SchedulerConfig(ConfigModel):
                 f
                 for f in _SOLVER_FIELDS
                 if getattr(self, f) is not None
-                and not (self.kind is SchedulerKind.MIP and f in _SHARED_SOLVER_FIELDS)
+                and not (self.kind in _MIP_KINDS and f in _SHARED_SOLVER_FIELDS)
             ]
-        if self.kind is not SchedulerKind.MIP:
+        if self.kind not in _MIP_KINDS:
             unused += [f for f in _MIP_FIELDS if getattr(self, f) is not None]
         if unused:
             raise ValueError(
@@ -330,4 +347,6 @@ class SchedulerConfig(ConfigModel):
             options["mip_gap"] = self.mip_gap
         if self.slot_seconds is not None:
             options["slot"] = timedelta(seconds=self.slot_seconds)
+        if self.slew_share is not None:
+            options["slew_share"] = self.slew_share
         return options

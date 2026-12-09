@@ -52,6 +52,9 @@ from .planning_scenario import make_target as _target
 
 HAS_ORTOOLS = importlib.util.find_spec("ortools") is not None
 needs_ortools = pytest.mark.skipif(not HAS_ORTOOLS, reason="needs OR-Tools")
+HAS_OXMIP = importlib.util.find_spec("oxmip") is not None
+needs_oxmip = pytest.mark.skipif(not HAS_OXMIP, reason="needs the oxmip package")
+OXMIP = pytest.param("oxmip", marks=needs_oxmip)
 
 
 class TestAllocation:
@@ -505,7 +508,7 @@ class TestDataBudget:
         store = _StoreBudget(10.0, start, downlink, [0.0] * len(science), {})
         assert store.room(science, k) == pytest.approx(expected)
 
-    @pytest.mark.parametrize("solver", ["milp", "greedy"])
+    @pytest.mark.parametrize("solver", ["milp", OXMIP, "greedy"])
     def test_the_run_carries_no_more_data_than_its_contacts_and_recorder_allow(
         self, solver: str, data_passes: list[Pass]
     ) -> None:
@@ -777,7 +780,7 @@ class TestLongRangeAllocator:
         assert demand.value == pytest.approx(30.0)
 
     @pytest.mark.parametrize(
-        "solver", ["greedy", pytest.param("milp", marks=needs_ortools)]
+        "solver", ["greedy", pytest.param("milp", marks=needs_ortools), OXMIP]
     )
     def test_requests_are_valued_by_the_shares_delivered(self, solver: str) -> None:
         """With program A holding all the science collected, its deficit takes
@@ -814,8 +817,10 @@ class TestLongRangeAllocator:
         assert sum(allocation.seconds[3].values()) == pytest.approx(10 * MIN)
         assert sum(allocation.seconds.get(2, {}).values()) == 0.0
 
-    @needs_ortools
-    def test_a_negative_merit_leaves_the_milp_bounded(self) -> None:
+    @pytest.mark.parametrize(
+        "solver", [pytest.param("milp", marks=needs_ortools), OXMIP]
+    )
+    def test_a_negative_merit_leaves_the_milp_bounded(self, solver: str) -> None:
         """A deficit that takes program A's merit 50 to -50 must not make the
         load balancing a reward: the MILP still solves, and gives B the 600 s."""
         config = _config(
@@ -842,7 +847,7 @@ class TestLongRangeAllocator:
             bin_length=timedelta(minutes=10),
             efficiency=1.0,
             reserve=0.0,
-            solver="milp",
+            solver=solver,  # type: ignore[arg-type]
         )
 
         allocation = allocator.allocate([collected, a, b], T0)
@@ -884,6 +889,53 @@ def _without_ortools() -> Callable[..., ModuleType]:
         return real_import(name, *args, **kwargs)  # type: ignore[arg-type]
 
     return fake_import
+
+
+def _without_oxmip() -> Callable[..., ModuleType]:
+    """An import of oxmip that fails, as if it were not installed."""
+    real_import = importlib.import_module
+
+    def fake_import(name: str, *args: object, **kwargs: object) -> ModuleType:
+        if name == "oxmip":
+            raise ImportError(f"No module named {name!r}")
+        return real_import(name, *args, **kwargs)  # type: ignore[arg-type]
+
+    return fake_import
+
+
+class TestOxmipSolver:
+    def test_the_oxmip_solver_needs_the_oxmip_package(self) -> None:
+        config = _config(2)
+
+        with patch.object(importlib, "import_module", _without_oxmip()):
+            with pytest.raises(ImportError, match=r"oxmip Python package.*greedy"):
+                LongRangeAllocator(
+                    config, BEGIN, BEGIN + timedelta(hours=2), solver="oxmip"
+                )
+
+    def test_allocation_settings_take_the_oxmip_solver(self) -> None:
+        assert AllocationSettings(solver="oxmip").solver == "oxmip"
+
+    @needs_oxmip
+    @needs_ortools
+    def test_oxmip_allocates_as_much_value_as_highs(
+        self, data_passes: list[Pass]
+    ) -> None:
+        """The two solvers solve one program: on the week with a data budget
+        both end optimal and allocate the same merit-weighted seconds."""
+        totals = {}
+        for solver in ("milp", "oxmip"):
+            config, targets = _data_week()
+            allocator = _data_allocator(config, data_passes, solver=solver)
+            allocation = allocator.allocate(targets, T0)
+            assert allocator.solver_status == "OPTIMAL"
+            merit = {target.obsid: target.merit for target in targets}
+            totals[solver] = sum(
+                merit[obsid] * sum(per_bin.values())
+                for obsid, per_bin in allocation.seconds.items()
+            )
+
+        assert totals["oxmip"] == pytest.approx(totals["milp"], rel=1e-6)
 
 
 class TestOptionalOrTools:

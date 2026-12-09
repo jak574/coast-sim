@@ -41,8 +41,8 @@ installed with the ``cpsat`` extra:
 
 The ``dev`` and ``test`` extras also include OR-Tools.
 
-``MipScheduler`` can also use the oxmip solver (``solver="oxmip"``), which needs no
-OR-Tools. Install its Python package from the ``pyoxmip`` directory of an oxmip
+``MipScheduler`` and ``LongRangeAllocator`` can also use the oxmip solver
+(``solver="oxmip"``), which needs no OR-Tools. Install its Python package from the ``pyoxmip`` directory of an oxmip
 checkout:
 
 .. code-block:: bash

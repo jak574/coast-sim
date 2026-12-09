@@ -2439,6 +2439,68 @@ What it does not do:
   visible from the slot it chooses. The planner begins the group at the first time
   from then that they are.
 
+Planning from the program alone
+-------------------------------
+
+``MipOnlyScheduler`` solves the same selection program and decodes what the solver
+selected with the same exact rules, and does nothing else. It builds no
+priority-first plan, searches for no ceiling and runs no local search, so most of
+its planning time is the solver's. Use it where planning time matters or the horizon
+is long: ``MipScheduler`` spends most of its time on a long horizon in the search
+for its ceiling.
+
+.. code-block:: python
+
+   from datetime import timedelta
+
+   from conops.schedulers import MipOnlyScheduler
+
+   scheduler = MipOnlyScheduler(
+       config,
+       targets,
+       begin,
+       end,
+       solver="scip",
+       slot=timedelta(minutes=5),
+       solver_time_limit=60.0,
+   )
+   plan = scheduler.schedule()
+   print(scheduler.solver_statuses, scheduler.decoded_scores)
+
+Two figures say how close the result is to the optimum of the program.
+``solver_gap`` is the gap the solver reports: how far its own selection is below
+its bound. ``optimality_gap`` is how far the plan placed is below the same bound,
+and is the figure for the plan itself, since the plan is what the exact rules
+place of the selection. The program holds each start to a slot and allows one slew
+time before each stay, so its optimum is that of the slotted problem; the shorter
+the slot, the closer that is to the real one.
+
+In a configuration it is ``kind: mip_only``, with ``mip_solver``, ``mip_gap``,
+``slot_seconds``, ``slew_share``, ``solver_time_limit`` and ``workers``.
+
+No search follows the program, so two settings decide how good the plan is:
+
+* **The slot.** A stay begins at the start of a slot, at the first step its target
+  can be reached, or at the last step it still fits. A slot much longer than the
+  observations wastes time between them. Choose a slot near the length of a short
+  observation, and a longer one only where the program is otherwise too large to
+  solve in ``solver_time_limit``: the number of variables grows with the number of
+  slots.
+* **The slew allowed for.** ``slew_share`` is 0.5 here, the median slew into each
+  target, where ``MipScheduler`` uses 0.25. With less time than the slews of the
+  plan need, the program selects more than can be placed, and the decoder leaves
+  out what does not fit.
+
+What it gives up against ``MipScheduler``:
+
+* **No plan to fall back on.** The result is as good as the program's selection
+  decodes. A program the solver does not solve gives a plan of the fixed activities
+  alone.
+* **No ceiling.** Its two gaps are against the optimum of the slotted program.
+  :func:`~conops.schedulers.merit_upper_bound` gives a ceiling on the real problem
+  for any scheduler's plan.
+* **Consecutive groups begin by the planner's rule,** not where a program puts them.
+
 How close a plan is to the best
 -------------------------------
 

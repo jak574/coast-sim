@@ -6,6 +6,7 @@ from .consumable import ConsumableLedger
 from .context import SchedulingContext
 from .cpsat_scheduler import CpSatScheduler
 from .local_search_scheduler import LocalSearchScheduler
+from .mip_only_scheduler import MipOnlyScheduler
 from .mip_scheduler import MipScheduler
 from .price_based_scheduler import PriceBasedScheduler, Prices
 from .priority_scheduler import ActivitySchedulingError, PriorityScheduler
@@ -32,6 +33,7 @@ __all__ = [
     "DumbScheduler",
     "LocalSearchScheduler",
     "LongRangeAllocator",
+    "MipOnlyScheduler",
     "MipScheduler",
     "RecorderBudget",
     "PriceBasedScheduler",
