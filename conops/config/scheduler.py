@@ -75,7 +75,13 @@ _SOLVER_FIELDS = (
 """Settings of the CP-SAT scheduler only."""
 _SHARED_SOLVER_FIELDS = ("solver_time_limit", "workers")
 """Settings of the CP-SAT scheduler the MIP scheduler also takes."""
-_MIP_FIELDS = ("mip_solver", "mip_gap", "slot_seconds", "slew_share")
+_MIP_FIELDS = (
+    "mip_solver",
+    "mip_gap",
+    "slot_seconds",
+    "slew_share",
+    "downlink_weight",
+)
 """Settings of the MIP schedulers only."""
 _MIP_KINDS = (SchedulerKind.MIP, SchedulerKind.MIP_ONLY)
 """The schedulers that solve the time-indexed program."""
@@ -283,6 +289,17 @@ class SchedulerConfig(ConfigModel):
             "the shortest and 1 the longest; defaults to the scheduler's own"
         ),
     )
+    downlink_weight: float | None = Field(
+        default=None,
+        ge=0,
+        description=(
+            "What the MIP scheduler's program is given for data downlinked "
+            "inside its horizon, as a share of the median merit a unit of "
+            "data carries among the tasks that fill the recorder, so that "
+            "no contact is left with an empty recorder while such science "
+            "waits; 0 or unset holds the recorder to its limit only"
+        ),
+    )
     replanning: ReplanSettings = Field(
         default_factory=ReplanSettings,
         description="Replanning schedule for rolling mode",
@@ -349,4 +366,6 @@ class SchedulerConfig(ConfigModel):
             options["slot"] = timedelta(seconds=self.slot_seconds)
         if self.slew_share is not None:
             options["slew_share"] = self.slew_share
+        if self.downlink_weight is not None:
+            options["downlink_weight"] = self.downlink_weight
         return options

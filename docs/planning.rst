@@ -643,7 +643,7 @@ gives nothing. Such an activity names the instrument and an interval::
         name="Lamp calibration",
         begin=start,
         duration_seconds=3900,
-        for_instrument="IFS",
+        for_instrument="Spectrograph",
         skip_if_unused_seconds=36 * 3600,
     )
 
@@ -677,6 +677,46 @@ once its start window has closed.
 A thruster dump or a safe hold cannot be skipped. ``skipped_activities`` on the run
 and on the scheduler lists the activities skipped, and the log says when the
 instrument was unused.
+
+Activities taken beside an observation
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+An activity that needs nothing of the sky, such as a lamp calibration behind a
+closed shutter, need not hold the spacecraft. It can be taken while another
+instrument observes::
+
+    ScheduledActivity(
+        name="Lamp calibration",
+        begin=start,
+        duration_seconds=3900,
+        instrument_modes={"Spectrograph": "lamp"},
+        for_instrument="Spectrograph",
+        parallel_lead_seconds=12 * 3600,
+        settled_seconds=40 * 60,
+        settled_sun_vector_change_deg=3.0,
+    )
+
+The mode it puts ``for_instrument`` in must be one of that instrument's internal
+modes (``InstrumentMode.internal``). From ``parallel_lead_seconds`` before its
+start the activity is taken, a step at a time, beside an observation that is
+collecting science, where ``for_instrument`` is in a non-observing mode in that
+observation and the spacecraft has been at rest for ``settled_seconds`` since the
+last slew that changed the Sun vector in the body frame by at least
+``settled_sun_vector_change_deg``. The observation keeps its science. Each stretch
+is recorded on the observation's plan entry (``PlanEntry.parallel_activities``),
+the instrument's mode and power follow it, and its share of the activity's data
+goes on the recorder. ``parallel_activities`` on the run lists the stretches.
+
+What is not taken this way is held as a block, shortened by what was taken, and
+no block is held for an activity taken whole.
+
+Dispatch decides at every step. A rolling planned run plans the block as any
+other, takes the activity beside the observations of its plan while the block is
+still ahead, and, once the whole activity is taken, plans again at once (where
+rapid replans are on) so that the block's time goes to science; a block a plan
+had already committed is then not commanded. A block planned before part of the
+activity was taken runs at its planned length. A run that follows one plan built
+ahead holds the block.
 
 Sliding and fixed activities
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -2476,7 +2516,25 @@ time before each stay, so its optimum is that of the slotted problem; the shorte
 the slot, the closer that is to the real one.
 
 In a configuration it is ``kind: mip_only``, with ``mip_solver``, ``mip_gap``,
-``slot_seconds``, ``slew_share``, ``solver_time_limit`` and ``workers``.
+``slot_seconds``, ``slew_share``, ``downlink_weight``, ``solver_time_limit`` and
+``workers``.
+
+A consecutive group with no window of its own is given its start by a program of
+the horizon that holds the group as one run it may place from any slot
+(``settle_groups``, on unless turned off). Without it the group begins by the
+planner's rule, which holds a group back from any visit window it would close,
+however little those visits are worth.
+
+``downlink_weight`` makes the program value the data the contacts of its horizon
+take off each recorder. By default a recorder is a limit and nothing more, so a
+program is as content to select science that adds little data while a recorder is
+empty and then find the recorder full, with only science that fills it left to
+select. With a weight above zero the program selects the science that fills a
+recorder while there is room and a contact to empty it, and keeps the science that
+adds little for when the recorder is at its limit. The weight is a share of the
+median merit a unit of data carries among the tasks that fill the recorder: a
+small share is enough to order the science, and a large one makes the program
+prefer data to merit.
 
 No search follows the program, so two settings decide how good the plan is:
 
@@ -2499,7 +2557,6 @@ What it gives up against ``MipScheduler``:
 * **No ceiling.** Its two gaps are against the optimum of the slotted program.
   :func:`~conops.schedulers.merit_upper_bound` gives a ceiling on the real problem
   for any scheduler's plan.
-* **Consecutive groups begin by the planner's rule,** not where a program puts them.
 
 How close a plan is to the best
 -------------------------------

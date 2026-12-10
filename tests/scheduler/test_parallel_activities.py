@@ -177,3 +177,51 @@ class TestDispatch:
         host = next(e for e in settled.plan if int(e.obsid) == first["host_obsid"])
         stopped = float(host.begin) + float(host.slewtime) - host.settle_seconds
         assert float(first["begin"]) >= stopped + 30 * MIN  # type: ignore[arg-type]
+
+
+def _rolling(activity: ScheduledActivity, instrument: str = IMAGER):  # type: ignore[no-untyped-def]
+    from conops.config import ReplanSettings, SchedulerConfig, SchedulerKind
+    from conops.config import SchedulerMode as Mode
+
+    config = _config()
+    config.scheduler = SchedulerConfig(
+        mode=Mode.ROLLING,
+        kind=SchedulerKind.PRIORITY,
+        replanning=ReplanSettings(
+            horizon_seconds=HOURS * HOUR,
+            replan_interval_seconds=HOURS * HOUR,
+            commit_lead_time_seconds=10 * MIN,
+        ),
+    )
+    ditl = create_ditl(
+        config, _targets(config, instrument), BEGIN, END, activities=[activity]
+    )
+    ditl.step_size = 60
+    assert ditl.calc()
+    return ditl
+
+
+class TestAPlannedRun:
+    def test_taken_beside_the_observation_and_its_block_left_out(self) -> None:
+        ditl = _rolling(_calibration())
+        assert _blocks(ditl.plan) == []
+        assert _taken(ditl) == pytest.approx(20 * MIN)
+        assert ditl.parallel_activities[-1]["completed"] is True
+        hosts = [e for e in ditl.plan if e.parallel_activities]
+        assert hosts
+        assert sum(
+            s.data_gb for e in hosts for s in e.parallel_activities
+        ) == pytest.approx(2.0)
+        # The time of the block is planned again.
+        assert any(r.reason.value == "rapid" for r in ditl.replans)
+
+    def test_held_as_a_block_while_its_own_instrument_observes(self) -> None:
+        ditl = _rolling(_calibration(), instrument=SPECTROGRAPH)
+        assert ditl.parallel_activities == []
+        # One block: the hold, and the slew to it.
+        (block,) = _blocks(ditl.plan)
+        assert block >= 20 * MIN
+
+    def test_the_mode_must_be_internal(self) -> None:
+        with pytest.raises(ValueError, match="internal"):
+            _rolling(_calibration(instrument_modes={SPECTROGRAPH: "sky_flat"}))

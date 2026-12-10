@@ -18,8 +18,18 @@ from conops.schedulers import (  # noqa: E402
 from conops.schedulers.mip_scheduler import SOLVERS  # noqa: E402
 
 from .planning_scenario import BEGIN, make_config, patch_targets, replay  # noqa: E402
-from .test_consecutive_groups import END, HOURS  # noqa: E402
-from .test_skeleton_search_scheduler import _merit_seconds, _seconds  # noqa: E402
+from .test_consecutive_groups import (  # noqa: E402
+    END,
+    HOURS,
+    ORDER,
+    _assert_consecutive,
+    _config,
+)
+from .test_skeleton_search_scheduler import (  # noqa: E402
+    _group_against_visits,
+    _merit_seconds,
+    _seconds,
+)
 
 BUNDLED = [solver for solver in SOLVERS if solver not in ("gurobi", "oxmip")]
 
@@ -128,6 +138,7 @@ def test_the_plan_is_the_same_every_time() -> None:
         {"mip_gap": 1.0},
         {"slew_share": 1.5},
         {"refinements": -1},
+        {"downlink_weight": -1.0},
     ],
 )
 def test_its_settings_are_checked(options: dict[str, object]) -> None:
@@ -146,11 +157,13 @@ def test_the_configuration_names_it_and_its_settings() -> None:
         mip_gap=0.01,
         slot_seconds=600.0,
         slew_share=0.4,
+        downlink_weight=1.5,
         solver_time_limit=5.0,
         workers=2,
     )
     options = settings.scheduler_options()
     assert options["slew_share"] == 0.4
+    assert options["downlink_weight"] == 1.5
     assert options["solver"] == "scip"
     assert options["mip_gap"] == 0.01
     assert options["slot"] == timedelta(minutes=10)
@@ -172,3 +185,36 @@ def test_a_planned_run_flies_its_plan() -> None:
     ditl.step_size = 60
     assert ditl.calc()
     assert ditl.validate_plan_matches_execution() == []
+
+
+def test_the_program_begins_a_consecutive_group() -> None:
+    from conops.schedulers import PriorityScheduler
+
+    config = _config()
+    targets = _group_against_visits(config)
+    by_rule = PriorityScheduler(config, targets, BEGIN, END, step_size=60).schedule()
+    # By the rule the group waits for every window.
+    assert sum(_seconds(by_rule, member) for member in ORDER) < 60 * 60
+
+    config = _config()
+    targets = _group_against_visits(config)
+    planner = _mip_only(config, targets)
+    plan = planner.schedule()
+    _assert_consecutive(plan, ORDER)
+    assert all(_seconds(plan, member) == 40 * 60 for member in ORDER)
+    assert planner.group_starts["campaign"] is not None
+    assert planner.group_solution is not None
+    assert planner.group_solution.reserved.keys() == {"campaign"}
+    assert _merit_seconds(plan, targets) > _merit_seconds(by_rule, targets)
+    replay(config, plan, end=END)
+
+
+def test_the_groups_begin_by_the_rule_where_the_program_does_not_settle_them() -> None:
+    config = _config()
+    targets = _group_against_visits(config)
+    planner = _mip_only(config, targets, settle_groups=False)
+    plan = planner.schedule()
+    assert planner.group_starts == {}
+    assert planner.group_solution is None
+    assert sum(_seconds(plan, member) for member in ORDER) < 60 * 60
+    replay(config, plan, end=END)

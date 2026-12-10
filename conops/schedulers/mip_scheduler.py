@@ -100,6 +100,10 @@ fails on one."""
 
 _EPSILON = 1e-6
 
+_FILLS = 0.5
+"""The share of the fastest task's rate at which a task counts as one that
+fills a recorder, where a unit of downlink is priced."""
+
 _EARLY = 1e-3
 """The share of a stay's value it loses by beginning at the end of the
 horizon and not its start: between equal plans, the earlier science."""
@@ -378,6 +382,9 @@ class Solution(NamedTuple):
     stays: list[Stay]
     reserved: dict[str, int] = {}
     """The step each reservation selected begins in, by its name."""
+    downlink: float = 0.0
+    """The share of ``objective`` given for data downlinked inside the
+    horizon (``downlink_weight``); 0 where the program gives none."""
 
     @property
     def gap(self) -> float:
@@ -396,6 +403,14 @@ class SelectionProgram:
         slot_seconds: The length of a slot; rounded to whole steps.
         idle_weight: Value added for each second of science selected,
             whatever its task, so that time is filled.
+        downlink_weight: What the program is given for the data the
+            contacts of the horizon take off each recorder, so that a
+            contact is not left with an empty recorder while science that
+            fills it waits: the value of a unit of data downlinked, as a
+            share of the median merit a unit of data carries among the
+            tasks that fill the recorder at least half as fast as the
+            fastest. 0 holds each recorder to its limit and values nothing
+            else of it.
         slew_share: Which of the slews into a task, from each other task,
             a stay at it is given time for whatever comes before it: 0 the
             shortest, 0.5 the median, 1 the longest.
@@ -415,8 +430,10 @@ class SelectionProgram:
         slew_share: float = 0.25,
         reservations: Sequence[Reservation] = (),
         worth: _Array | None = None,
+        downlink_weight: float = 0.0,
     ) -> None:
         self.network = network
+        self.downlink_weight = downlink_weight
         self.worth: _Array = network.value if worth is None else worth
         self.reservations = tuple(reservations)
         self.slew_share = slew_share
@@ -588,6 +605,20 @@ class SelectionProgram:
                 short.add((before.task, after.task))
         return short
 
+    def _downlink_price(self, store: Any, tasks: Sequence[int]) -> float:
+        """What a unit of ``store`` downlinked inside the horizon is worth
+        to the program: ``downlink_weight`` of the median merit a unit of
+        data carries, among ``tasks`` that fill the store at least half as
+        fast as the fastest of them."""
+        if self.downlink_weight <= 0:
+            return 0.0
+        rate = np.clip(store.rate[0, list(tasks)], 0.0, None)
+        fills = rate >= _FILLS * max(float(rate.max()), _EPSILON)
+        if not fills.any() or float(rate.max()) <= _EPSILON:
+            return 0.0
+        carried = np.asarray(self.worth)[list(tasks)][fills] / rate[fills]
+        return self.downlink_weight * float(np.median(carried))
+
     def _store_terms(self, stay: Stay) -> list[tuple[int, int, float]]:
         """What a stay adds to each hard store, as ``(store, segment,
         amount)``."""
@@ -696,6 +727,8 @@ class SelectionProgram:
                     row[chosen[n]] = 1.0
 
         # Recorders: every run of segments holds what it has room for.
+        paid: dict[int, float] = {}
+        final: list[tuple[int, float]] = []
         adds: dict[tuple[int, int], dict[int, float]] = {}
         for n, stay in enumerate(stays):
             for which, segment, amount in self._store_terms(stay):
@@ -720,7 +753,9 @@ class SelectionProgram:
             before = np.concatenate([[0.0], running])
             could = running[None, :] - before[:-1, None]
             upper = np.triu(np.ones((segments, segments), dtype=bool))
-            if not (upper & np.isfinite(room) & (could > room + _EPSILON)).any():
+            binds = bool((upper & np.isfinite(room) & (could > room + _EPSILON)).any())
+            price = self._downlink_price(store, tasks)
+            if not binds and price <= 0:
                 # Nothing the horizon can hold fills it.
                 continue
             # What each segment's contact and fixed data change the room by.
@@ -752,6 +787,20 @@ class SelectionProgram:
                     carried[over[g - 1]] = 1.0
                     for n, amount in adds.get((s, g), {}).items():
                         carried[chosen[n]] = amount
+                if price > 0:
+                    # What the contacts take off inside the horizon: all
+                    # the science adds, less what is left on at the end,
+                    # which is the room left then (-over) but for a
+                    # constant. Maximizing it holds each over[g] to the
+                    # level itself.
+                    model.cost[over[-1]] = -price
+                    for g in range(segments):
+                        for n, amount in adds.get((s, g), {}).items():
+                            model.cost[chosen[n]] += price * amount
+                            paid[n] = paid.get(n, 0.0) + price * amount
+                    final.append((over[-1], price))
+                continue
+            if not binds:
                 continue
             for i in range(segments):
                 total: dict[int, float] = {}
@@ -819,6 +868,13 @@ class SelectionProgram:
         selected = [
             stay for stay, var in zip(stays, chosen) if solved and values[var] > _CHOSEN
         ]
+        downlink = 0.0
+        if solved and final:
+            downlink = sum(
+                paid.get(n, 0.0)
+                for n, var in enumerate(chosen)
+                if values[var] > _CHOSEN
+            ) - sum(price * values[var] for var, price in final)
         return Solution(
             status=status,
             objective=value,
@@ -832,6 +888,7 @@ class SelectionProgram:
                 for name, begins, var in runs
                 if solved and values[var] > _CHOSEN
             },
+            downlink=downlink,
         )
 
     def _hinted(
@@ -954,6 +1011,8 @@ class MipScheduler(GroupChoices, TimeNetworkScheduler):
         workers: Threads the solver may use; 0 leaves it to the solver.
         idle_weight: Value added for each second of science selected,
             whatever its task.
+        downlink_weight: What the program is given for data downlinked
+            inside the horizon (see :class:`SelectionProgram`); 0 for none.
         slew_share: Which of the slews into a task, from each other task,
             a stay at it is given time for in the program, whatever comes
             before it: 0 the shortest, 0.5 the median, 1 the longest.
@@ -985,6 +1044,7 @@ class MipScheduler(GroupChoices, TimeNetworkScheduler):
         mip_gap: float = 0.05,
         workers: int = 0,
         idle_weight: float = 0.0,
+        downlink_weight: float = 0.0,
         slew_share: float = 0.25,
         refinements: int = 2,
         reorder_iterations: int = 100,
@@ -1009,6 +1069,8 @@ class MipScheduler(GroupChoices, TimeNetworkScheduler):
                 "workers, idle_weight, refinements and reorder_iterations must "
                 "not be negative"
             )
+        if downlink_weight < 0:
+            raise ValueError("downlink_weight must not be negative")
         if solver == "oxmip":
             _oxmip()
         else:
@@ -1019,6 +1081,7 @@ class MipScheduler(GroupChoices, TimeNetworkScheduler):
         self.mip_gap = mip_gap
         self.workers = workers
         self.idle_weight = idle_weight
+        self.downlink_weight = downlink_weight
         self.slew_share = slew_share
         self.refinements = refinements
         self.reorder_iterations = reorder_iterations
@@ -1256,6 +1319,7 @@ class MipScheduler(GroupChoices, TimeNetworkScheduler):
             slew_share=self.slew_share,
             reservations=reservations,
             worth=self._worths(network),
+            downlink_weight=self.downlink_weight,
         )
         solved: list[tuple[SelectionProgram, Solution]] = []
         pairs: set[tuple[int, int]] = set()

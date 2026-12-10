@@ -7,6 +7,11 @@ selection program over it
 the solver selected with the planner's exact placement rules. The decoded
 plan is the plan.
 
+A consecutive group with no window of its own is first given a start by a
+program of the horizon that holds the group as one run it may place from any
+slot, among everything else the plan could hold (``settle_groups``). The
+group is then not begun before that time, or is left out of this plan.
+
 It does not build a priority-first plan, does not search for prices or a
 ceiling, follows no paths through the network and runs no local search, all
 of which :class:`~conops.schedulers.MipScheduler` does around the same
@@ -22,27 +27,35 @@ What it gives up against :class:`~conops.schedulers.MipScheduler`:
 * no ceiling is reported: :attr:`~MipOnlyScheduler.solver_gap` and
   :attr:`~MipOnlyScheduler.optimality_gap` are against the optimum of the
   program;
-* consecutive groups begin by the planner's rule, not where a program puts
-  them;
 * science that could wait for a later plan is valued as any other.
 """
 
 from collections.abc import Sequence
 from datetime import datetime, timedelta
+from typing import cast
 
 from ..config import MissionConfig
 from ..targets import Plan, Pointing
 from .bound import TimeNetwork, Visit
+from .group_choices import LEFT_OUT, GroupChoices
 from .local_search_scheduler import LocalSearchScheduler, _Decoded, _Snapshot
-from .mip_scheduler import SOLVERS, SelectionProgram, Solution, Stay, _oxmip, _pywraplp
-from .priority_scheduler import _Block, _collection_seconds
+from .mip_scheduler import (
+    SOLVERS,
+    Reservation,
+    SelectionProgram,
+    Solution,
+    Stay,
+    _oxmip,
+    _pywraplp,
+)
+from .priority_scheduler import ActivitySchedulingError, _Block, _collection_seconds
 
 __all__ = ["MipOnlyScheduler"]
 
 _Placed = Sequence[tuple[Stay, int, int]]
 
 
-class MipOnlyScheduler(LocalSearchScheduler):
+class MipOnlyScheduler(GroupChoices, LocalSearchScheduler):
     """Plan with a time-indexed mixed-integer program and nothing else (see
     the module's description).
 
@@ -54,6 +67,15 @@ class MipOnlyScheduler(LocalSearchScheduler):
         workers: Threads the solver may use; 0 leaves it to the solver.
         idle_weight: Value added for each second of science selected,
             whatever its task.
+        downlink_weight: What the program is given for the data the
+            contacts of the horizon take off each recorder, as a share of
+            the median merit a unit of data carries among the tasks that
+            fill it (see
+            :class:`~conops.schedulers.mip_scheduler.SelectionProgram`).
+            With it the program keeps science that adds little data for
+            when a recorder is full, and does not leave a contact with an
+            empty one. 0 holds each recorder to its limit and values
+            nothing else of it.
         slew_share: Which of the slews into a task, from each other task,
             a stay at it is given time for in the program, whatever comes
             before it: 0 the shortest, 0.5 the median, 1 the longest. The
@@ -69,6 +91,11 @@ class MipOnlyScheduler(LocalSearchScheduler):
         reorder_iterations: The most rounds of the 2-opt search for an
             order of the selection with shorter slews; 0 keeps the
             program's order.
+        settle_groups: Whether a program chooses when each consecutive
+            group with no window of its own begins, or that it is left out
+            of this plan. Otherwise the groups begin by
+            :class:`~conops.schedulers.PriorityScheduler`'s rule, which
+            holds a group back from any visit window it would close.
         verbose: Whether the solver prints its log.
 
     The settings of the local search (``time_limit``, ``max_iterations``
@@ -90,9 +117,11 @@ class MipOnlyScheduler(LocalSearchScheduler):
         mip_gap: float = 0.05,
         workers: int = 0,
         idle_weight: float = 0.0,
+        downlink_weight: float = 0.0,
         slew_share: float = 0.5,
         refinements: int = 0,
         reorder_iterations: int = 100,
+        settle_groups: bool = True,
         verbose: bool = False,
         **options: object,
     ) -> None:
@@ -112,6 +141,8 @@ class MipOnlyScheduler(LocalSearchScheduler):
                 "workers, idle_weight, refinements and reorder_iterations must "
                 "not be negative"
             )
+        if downlink_weight < 0:
+            raise ValueError("downlink_weight must not be negative")
         if solver == "oxmip":
             _oxmip()
         else:
@@ -122,10 +153,19 @@ class MipOnlyScheduler(LocalSearchScheduler):
         self.mip_gap = mip_gap
         self.workers = workers
         self.idle_weight = idle_weight
+        self.downlink_weight = downlink_weight
         self.slew_share = slew_share
         self.refinements = refinements
         self.reorder_iterations = reorder_iterations
+        self.settle_groups = settle_groups
         self.verbose = verbose
+        self._choices = {}
+        self.group_starts: dict[str, float | None] = {}
+        """When the program began each consecutive group it was given to
+        place in the plan last built, by the group's name; None for one it
+        left out."""
+        self.group_solution: Solution | None = None
+        """What the solver returned for the program that placed them."""
         self.merit_weighted_seconds = 0.0
         """Merit times the seconds of science of the plan last built."""
         self.solutions: list[Solution] = []
@@ -168,7 +208,8 @@ class MipOnlyScheduler(LocalSearchScheduler):
             for block in self.timeline
             if not block.is_fixed and int(block.entry.obsid) in self._targets_by_obsid
         )
-        value = self.score + self.idle_weight * science
+        # The program's own figure for the downlink it was given value for.
+        value = self.score + self.idle_weight * science + self.solutions[-1].downlink
         return max(0.0, 1.0 - value / bound)
 
     def _merit_seconds(self, timeline: Sequence[_Block]) -> float:
@@ -186,6 +227,10 @@ class MipOnlyScheduler(LocalSearchScheduler):
         self.search_limits.clear()
         self.solutions = []
         self.decoded_scores = []
+        self._choices = {}
+        self.group_solution = None
+        self.group_starts = self._proposed_group_starts() if self.settle_groups else {}
+        self._choices = dict(self.group_starts)
         try:
             plan = self._plan_within_momentum(self._plan_once)
             self.merit_weighted_seconds = self._merit_seconds(self.timeline)
@@ -193,6 +238,75 @@ class MipOnlyScheduler(LocalSearchScheduler):
         finally:
             for target in self.targets:
                 self._close_planned_series(target)
+
+    def _proposed_group_starts(self) -> dict[str, float | None]:
+        """When the selection program begins each consecutive group this
+        plan may begin, among everything else the plan could hold; empty
+        where there is no such group or the program is not solved.
+
+        The program is of the horizon with those groups left out, and each
+        group as a run it may place whole from any slot, worth the merit of
+        the science its members have left."""
+        groups = self._groups_to_settle()
+        if not groups:
+            return {}
+        trial = cast("MipOnlyScheduler", self._independent_trial())
+        trial.dumps = []
+        trial._choices = dict.fromkeys((group.name for group in groups), LEFT_OUT)
+        try:
+            trial._reserve_fixed()
+            trial._fixed = [trial._copy_block(block) for block in trial.timeline]
+            trial._initialize_decoder()
+        except ActivitySchedulingError:
+            return {}
+        network = TimeNetwork.of(
+            trial,
+            requests=list(trial._by_obsid.values()),
+            remaining=trial._initial_remaining,
+            blocks=trial._fixed,
+            planned=True,
+        )
+        if network is None:
+            return {}
+        slew = trial._longest_slew_steps()
+        reservations = []
+        for group in groups:
+            members = [m for m in self._group_members(group) if not m.done]
+            reservations.append(
+                Reservation(
+                    group.name,
+                    trial._run_seconds(members),
+                    len(members),
+                    trial._group_value(members),
+                    slew,
+                )
+            )
+        solution = self.group_solution = SelectionProgram(
+            network,
+            slot_seconds=self.slot.total_seconds(),
+            idle_weight=self.idle_weight,
+            slew_share=self.slew_share,
+            reservations=reservations,
+            downlink_weight=self.downlink_weight,
+        ).solve(
+            solver=self.solver,
+            time_limit=self.solver_time_limit,
+            gap=self.mip_gap,
+            workers=self.workers,
+            verbose=self.verbose,
+        )
+        if solution.status not in ("optimal", "feasible"):
+            return {}
+        # Not begun before the slew the run leaves time for, so that what
+        # the program put before the group can end where its time begins.
+        return {
+            group.name: (
+                network.start + solution.reserved[group.name] * network.step + slew
+                if group.name in solution.reserved
+                else LEFT_OUT
+            )
+            for group in groups
+        }
 
     def _plan_once(self) -> Plan:
         self._reserve_fixed()
@@ -230,6 +344,7 @@ class MipOnlyScheduler(LocalSearchScheduler):
             slot_seconds=self.slot.total_seconds(),
             idle_weight=self.idle_weight,
             slew_share=self.slew_share,
+            downlink_weight=self.downlink_weight,
         )
         candidates: list[tuple[Sequence[Stay], _Placed | None]] = []
         pairs: set[tuple[int, int]] = set()
