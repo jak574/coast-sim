@@ -142,8 +142,8 @@ def test_recharge_uses_the_current_sequence_steps_budgets(
         own_timing=timing,
         sequence=ObservationSequence(
             steps=[
-                SequenceStep(name="IFS", duration_seconds=600),
-                SequenceStep(name="WCC", duration_seconds=600),
+                SequenceStep(name="first", duration_seconds=600),
+                SequenceStep(name="second", duration_seconds=600),
             ]
         ),
     )
