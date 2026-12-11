@@ -2558,6 +2558,109 @@ What it gives up against ``MipScheduler``:
   :func:`~conops.schedulers.merit_upper_bound` gives a ceiling on the real problem
   for any scheduler's plan.
 
+Planning with CP-SAT interval models of the horizon
+---------------------------------------------------
+
+``CpSatOnlyScheduler`` builds one order of stays over the whole horizon, improves it
+with OR-Tools CP-SAT a neighborhood at a time, and decodes the result with the exact
+rules. It builds no priority-first plan, cuts the horizon into no chunks and runs no
+local search of the plan. It needs ``coast-sim[cpsat]``.
+
+.. code-block:: python
+
+   from conops.schedulers import CpSatOnlyScheduler
+
+   scheduler = CpSatOnlyScheduler(
+       config, targets, begin, end, solver_time_limit=60.0, seed=1
+   )
+   plan = scheduler.schedule()
+   print(scheduler.neighborhoods, scheduler.decoded_scores)
+
+The models are interval models, not the time-indexed program of ``MipScheduler``:
+time is in seconds and nothing is held to a slot.
+
+* **Candidates.** For each task and each stretch of the horizon it is visible for,
+  there is one candidate: a stay at the task in that stretch. Its science may begin
+  at any second the task may be entered in, and it collects any amount between one
+  shortest snapshot and all the task has left that whole snapshots add up to. A
+  sequence has its set length.
+* **Order and slews.** The stays kept are in one order. The slew to a stay starts on
+  a simulation step, no sooner than the step after the stay before it ends, and the
+  science begins no sooner than the slew between those two tasks later.
+* **Limits.** Exposure, one stay for each visit, time budgets and cadence.
+* **Recorders.** A stay's data is added to each recorder in the segment, between
+  contacts, that its science begins in, and every run of segments holds no more
+  than it has room for.
+
+The search has three parts.
+
+#. **Starting order.** A greedy rule takes, at each time, the stay with the highest
+   score among those that fit every limit. Three scores are tried (value for the
+   time until the stay ends, value for the square root of that time, and value
+   alone) and the order worth the most is kept.
+#. **Neighborhoods.** A run of ``window`` consecutive stays is taken out of the
+   order. A CP-SAT model holds those stays and the stays not in the order that gain
+   the most value there, up to ``max_candidates``, each as an optional interval. A
+   circuit orders the stays it keeps, starting from the stay before the run and
+   ending in time for the slew to the stay after it. The exposure, budgets and
+   recorder room the model has are what the rest of the order leaves. The model
+   starts from the stays taken out, and its answer replaces them where it is worth
+   more. The run then moves half its length along the order, and after the end of
+   the order starts again at a random offset.
+#. **Stopping.** The search ends at ``solver_time_limit``, after two passes over
+   the order with no improvement, or within ``mip_gap`` of the bound.
+
+Every stay of the horizon is a candidate for every neighborhood its visibility
+reaches, so a stay can move from one end of the horizon to the other over several
+neighborhoods. A single model of every stay of a horizon was tried first: with a few
+hundred stays its circuit has a few hundred thousand arcs, and CP-SAT did not improve
+on the starting order in minutes.
+
+The battery and momentum are not in the models. The decoder checks them, and the
+recorders exactly, and leaves out a snapshot that does not fit. The final order is
+decoded once at the models' times and once packed from the start of the horizon,
+and the better plan is kept.
+
+Its settings:
+
+* ``solver_time_limit``: seconds the search has in all (default 60).
+* ``mip_gap``: the share of the bound the search may stop within (default 0.05).
+* ``workers``: CP-SAT's search workers. Left unset, CP-SAT uses every core.
+* ``seed``: the seed of CP-SAT's search and of the offsets the passes start at.
+  With one worker, and time for each neighborhood's model to finish, the same seed
+  gives the same plan. With more workers, or models stopped on their time limit,
+  two runs can differ.
+* ``window`` (default 10): how many consecutive stays one model replaces.
+* ``max_candidates`` (default 60): the most stays one model holds. The circuit has
+  an arc for each pair of stays one of which may follow the other, so a model grows
+  with the square of this number.
+
+In a configuration it is ``kind: cp_sat_only``, with ``solver_time_limit``,
+``mip_gap``, ``workers``, ``seed`` and ``max_candidates``.
+
+What it gives up:
+
+* **No plan to fall back on.** The result is as good as the final order decodes.
+* **A loose bound.** ``solver_gap`` and ``optimality_gap`` are against the most
+  value the horizon's time, each task's exposure and visibility and the time
+  budgets allow, with no slews and no recorder. It holds for the whole horizon and
+  is well above what any plan collects, so the gaps overstate how far the plan is
+  from the best. :func:`~conops.schedulers.merit_upper_bound` gives a tighter
+  ceiling for any scheduler's plan.
+* **Consecutive groups begin by the planner's rule.** The models do not choose
+  when a group begins.
+
+Measured results. On the one-day plan of the CP-SAT Scheduler example (100
+targets), where the priority-first plan collects 1265 merit-hours, ``CpSatScheduler``
+1368 and ``MipOnlyScheduler`` about 1374, ``CpSatOnlyScheduler`` with 20 seconds
+collected 1392 to 1395 on three seeds of four and 1357 on the fourth. On an 18-day
+plan of 500 requests that are hours long, with a recorder that fills, it was run
+with 120 seconds and three seeds on each of three versions of the problem. The
+value of the flown plan, against ``MipOnlyScheduler`` on the same problem as 100,
+was 101.9 to 102.7, 100.0 to 102.3 and 103.3 to 106.3. The starting order gave most
+of that, and the neighborhoods added 3 to 16 percent to its value in the models'
+terms. Between seeds the plan's value differed by up to three percent.
+
 How close a plan is to the best
 -------------------------------
 

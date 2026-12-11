@@ -18,8 +18,10 @@ that defines them:
    conops.schedulers.constrained_first_scheduler
    conops.schedulers.consumable
    conops.schedulers.context
+   conops.schedulers.cpsat_only_scheduler
    conops.schedulers.cpsat_scheduler
    conops.schedulers.group_choices
+   conops.schedulers.interval_program
    conops.schedulers.local_search_scheduler
    conops.schedulers.mip_only_scheduler
    conops.schedulers.mip_scheduler

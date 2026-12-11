@@ -4,6 +4,7 @@ from .bound import TimeNetwork, UpperBound, merit_upper_bound
 from .constrained_first_scheduler import ConstrainedFirstScheduler
 from .consumable import ConsumableLedger
 from .context import SchedulingContext
+from .cpsat_only_scheduler import CpSatOnlyScheduler
 from .cpsat_scheduler import CpSatScheduler
 from .local_search_scheduler import LocalSearchScheduler
 from .mip_only_scheduler import MipOnlyScheduler
@@ -27,6 +28,7 @@ __all__ = [
     "BatteryLedger",
     "ConstrainedFirstScheduler",
     "ConsumableLedger",
+    "CpSatOnlyScheduler",
     "CpSatScheduler",
     "DispatchPolicy",
     "DumbQueueScheduler",

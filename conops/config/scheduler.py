@@ -53,6 +53,10 @@ class SchedulerKind(str, Enum):
     """MipOnlyScheduler: the same time-indexed mixed-integer program, solved
     and decoded with the planner's rules, with no priority-first plan,
     ceiling or local search around it."""
+    CP_SAT_ONLY = "cp_sat_only"
+    """CpSatOnlyScheduler: one OR-Tools CP-SAT interval model of the whole
+    horizon, decoded with the planner's rules, with no chunks, priority-first
+    plan or local search (needs coast-sim[cpsat])."""
 
 
 _SEARCH_FIELDS = (
@@ -85,6 +89,9 @@ _MIP_FIELDS = (
 """Settings of the MIP schedulers only."""
 _MIP_KINDS = (SchedulerKind.MIP, SchedulerKind.MIP_ONLY)
 """The schedulers that solve the time-indexed program."""
+_ONE_MODEL_KINDS = (*_MIP_KINDS, SchedulerKind.CP_SAT_ONLY)
+"""The schedulers that solve one model of the horizon within
+``solver_time_limit``, with ``workers`` and to ``mip_gap``."""
 
 
 class ReplanSettings(ConfigModel):
@@ -248,7 +255,11 @@ class SchedulerConfig(ConfigModel):
         default=None, ge=1, description="CP-SAT search workers, or MIP solver threads"
     )
     max_candidates: int | None = Field(
-        default=None, ge=1, description="Candidate snapshots per CP-SAT chunk"
+        default=None,
+        ge=1,
+        description=(
+            "Candidate snapshots per CP-SAT chunk, or stays in the CP-SAT-only model"
+        ),
     )
     local_search_first: bool | None = Field(
         default=None,
@@ -326,10 +337,18 @@ class SchedulerConfig(ConfigModel):
                 f
                 for f in _SOLVER_FIELDS
                 if getattr(self, f) is not None
-                and not (self.kind in _MIP_KINDS and f in _SHARED_SOLVER_FIELDS)
+                and not (self.kind in _ONE_MODEL_KINDS and f in _SHARED_SOLVER_FIELDS)
+                and not (
+                    self.kind is SchedulerKind.CP_SAT_ONLY and f == "max_candidates"
+                )
             ]
         if self.kind not in _MIP_KINDS:
-            unused += [f for f in _MIP_FIELDS if getattr(self, f) is not None]
+            unused += [
+                f
+                for f in _MIP_FIELDS
+                if getattr(self, f) is not None
+                and not (self.kind is SchedulerKind.CP_SAT_ONLY and f == "mip_gap")
+            ]
         if unused:
             raise ValueError(
                 f"{', '.join(unused)} do not apply to the {self.kind.value} scheduler"

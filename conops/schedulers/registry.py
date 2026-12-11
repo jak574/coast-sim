@@ -5,6 +5,7 @@ from types import MappingProxyType
 
 from ..config.scheduler import SchedulerKind
 from .constrained_first_scheduler import ConstrainedFirstScheduler
+from .cpsat_only_scheduler import CpSatOnlyScheduler
 from .cpsat_scheduler import CpSatScheduler
 from .local_search_scheduler import LocalSearchScheduler
 from .mip_only_scheduler import MipOnlyScheduler
@@ -25,6 +26,7 @@ SCHEDULERS: Mapping[SchedulerKind, type[PriorityScheduler]] = MappingProxyType(
         SchedulerKind.SKELETON_SEARCH: SkeletonSearchScheduler,
         SchedulerKind.MIP: MipScheduler,
         SchedulerKind.MIP_ONLY: MipOnlyScheduler,
+        SchedulerKind.CP_SAT_ONLY: CpSatOnlyScheduler,
     }
 )
 """Scheduler class for each :class:`~conops.config.SchedulerKind`."""

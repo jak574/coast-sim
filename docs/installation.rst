@@ -29,7 +29,7 @@ Optional: CP-SAT and MIP schedulers and long-range allocation
 -------------------------------------------------------------
 
 Three features need Google's OR-Tools package.
-:class:`~conops.schedulers.CpSatScheduler` uses the OR-Tools CP-SAT solver,
+:class:`~conops.schedulers.CpSatScheduler` and :class:`~conops.schedulers.CpSatOnlyScheduler` use the OR-Tools CP-SAT solver,
 :class:`~conops.schedulers.MipScheduler` uses the SCIP, HiGHS and CBC solvers that
 come with OR-Tools, and the default ``milp`` solver of
 :class:`~conops.schedulers.LongRangeAllocator` uses HiGHS. OR-Tools is an optional dependency,
