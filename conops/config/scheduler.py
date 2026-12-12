@@ -92,6 +92,8 @@ _MIP_KINDS = (SchedulerKind.MIP, SchedulerKind.MIP_ONLY)
 _ONE_MODEL_KINDS = (*_MIP_KINDS, SchedulerKind.CP_SAT_ONLY)
 """The schedulers that solve one model of the horizon within
 ``solver_time_limit``, with ``workers`` and to ``mip_gap``."""
+_INTERVAL_FIELDS = ("window", "ceiling", "cp_sat_backend")
+"""Settings of the CP-SAT-only scheduler only."""
 
 
 class ReplanSettings(ConfigModel):
@@ -261,6 +263,27 @@ class SchedulerConfig(ConfigModel):
             "Candidate snapshots per CP-SAT chunk, or stays in the CP-SAT-only model"
         ),
     )
+    window: int | None = Field(
+        default=None,
+        ge=1,
+        description=(
+            "Consecutive stays one CP-SAT model of the CP-SAT-only scheduler replaces"
+        ),
+    )
+    cp_sat_backend: Literal["auto", "gpu", "ortools", "oxmip"] | None = Field(
+        default=None,
+        description=(
+            "CP-SAT-only backend. Auto uses the oxmip GPU interval search when "
+            "available and OR-Tools otherwise. Select oxmip for CPU constraint search."
+        ),
+    )
+    ceiling: bool | None = Field(
+        default=None,
+        description=(
+            "Whether the CP-SAT-only scheduler finds the ceiling on any plan "
+            "before it plans"
+        ),
+    )
     local_search_first: bool | None = Field(
         default=None,
         description=(
@@ -349,6 +372,8 @@ class SchedulerConfig(ConfigModel):
                 if getattr(self, f) is not None
                 and not (self.kind is SchedulerKind.CP_SAT_ONLY and f == "mip_gap")
             ]
+        if self.kind is not SchedulerKind.CP_SAT_ONLY:
+            unused += [f for f in _INTERVAL_FIELDS if getattr(self, f) is not None]
         if unused:
             raise ValueError(
                 f"{', '.join(unused)} do not apply to the {self.kind.value} scheduler"
@@ -368,7 +393,7 @@ class SchedulerConfig(ConfigModel):
         """
         options: dict[str, object] = {
             name: getattr(self, name)
-            for name in (*_SEARCH_FIELDS, *_SOLVER_FIELDS)
+            for name in (*_SEARCH_FIELDS, *_SOLVER_FIELDS, *_INTERVAL_FIELDS)
             if getattr(self, name) is not None and name != "chunk_seconds"
         }
         # The schedulers take None for trying every start.

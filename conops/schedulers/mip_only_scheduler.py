@@ -281,7 +281,26 @@ class MipOnlyScheduler(GroupChoices, LocalSearchScheduler):
                     slew,
                 )
             )
-        solution = self.group_solution = SelectionProgram(
+        solution = self.group_solution = self._settled(network, reservations)
+        if solution.status not in ("optimal", "feasible"):
+            return {}
+        # Not begun before the slew the run leaves time for, so that what
+        # the program put before the group can end where its time begins.
+        return {
+            group.name: (
+                network.start + solution.reserved[group.name] * network.step + slew
+                if group.name in solution.reserved
+                else LEFT_OUT
+            )
+            for group in groups
+        }
+
+    def _settled(
+        self, network: TimeNetwork, reservations: Sequence[Reservation]
+    ) -> Solution:
+        """What the solver returns for the horizon with each consecutive
+        group as a run it may place whole."""
+        return SelectionProgram(
             network,
             slot_seconds=self.slot.total_seconds(),
             idle_weight=self.idle_weight,
@@ -295,18 +314,6 @@ class MipOnlyScheduler(GroupChoices, LocalSearchScheduler):
             workers=self.workers,
             verbose=self.verbose,
         )
-        if solution.status not in ("optimal", "feasible"):
-            return {}
-        # Not begun before the slew the run leaves time for, so that what
-        # the program put before the group can end where its time begins.
-        return {
-            group.name: (
-                network.start + solution.reserved[group.name] * network.step + slew
-                if group.name in solution.reserved
-                else LEFT_OUT
-            )
-            for group in groups
-        }
 
     def _plan_once(self) -> Plan:
         self._reserve_fixed()

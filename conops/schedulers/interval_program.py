@@ -1,5 +1,5 @@
-"""The CP-SAT model of a whole horizon that
-:class:`~conops.schedulers.CpSatOnlyScheduler` plans from.
+"""The CP-SAT interval models that
+:class:`~conops.schedulers.CpSatOnlyScheduler` plans a horizon with.
 
 :class:`IntervalProgram` is built over a
 :class:`~conops.schedulers.bound.TimeNetwork` and is not a time-indexed
@@ -32,7 +32,9 @@ contacts, that its science begins in, and every run of segments holds no
 more than the network gives it room for.
 
 The battery and momentum are not in the model; the decoder checks them, as
-it checks the recorders exactly. **Search.** A circuit over every stay a horizon could hold has an arc for
+it checks the recorders exactly.
+
+**Search.** A circuit over every stay a horizon could hold has an arc for
 each pair of them, and CP-SAT does not improve an order of a few hundred
 stays in minutes. The model is therefore solved a neighborhood at a time.
 An order of the whole horizon is built first: at each time, the stay that
@@ -44,28 +46,41 @@ stays not in the order that gain most there, between the stay before the
 stretch and the stay after it, with everything outside the stretch as it is
 (its exposure, its budgets and its data on the recorders). Whatever CP-SAT
 returns is worth at least what was taken out. The neighborhoods move
-through the order and overlap, and the search ends at the time limit, when
-no neighborhood of a whole pass improves the order, or within ``gap`` of
-the bound.
+through the order and overlap. A neighborhood's model is first given a
+short time, and twice as long each time its run comes round with the model
+unfinished, up to a limit; a run whose model finished, or had the limit, is
+left until the order changes. The search ends at the time limit, when a
+whole pass has nothing left to try, or within ``gap`` of the bound.
+
+**Reservations.** A consecutive group can be given as one run the order
+holds whole or not at all: a task of its own with a stay of the run's
+length, from any step nothing fixed is in, worth the run's value. Its
+length holds the slew to it and the usual slew before each of its
+observations.
 
 **Bound.** The most the horizon's time, each task's exposure and visibility
 and the time budgets allow, with no slews and no recorder. No plan collects
 more, and it is loose.
 
-Needs OR-Tools: ``coast-sim[cpsat]``.
+The GPU backend evaluates batches of stay orders in oxmip, with the same
+visibility, slew and capacity data as the CP-SAT model.
 """
 
 from __future__ import annotations
 
 import math
 import time
+from bisect import bisect_left, bisect_right
+from collections.abc import Callable, Sequence
+from importlib import import_module
+from operator import itemgetter
 from typing import Any, NamedTuple
 
 import numpy as np
 import numpy.typing as npt
 
 from .bound import TimeNetwork
-from .mip_scheduler import Solution, Stay
+from .mip_scheduler import Reservation, Solution, Stay
 
 __all__ = ["IntervalProgram"]
 
@@ -88,20 +103,56 @@ until it ends raised to each of these."""
 _SEEDS = 2**31
 """Seeds CP-SAT accepts are 0 up to this, exclusive."""
 
+_MODEL_SECONDS = 4.0
+"""The most seconds one neighborhood's model is given, unless told."""
+
+_FIRST_SHARE = 8.0
+"""A neighborhood's model is first given this share of the most it may
+have, and twice what it had each time it comes round unfinished."""
+
+_GPU_BATCH = 4096
+_GPU_RETRY_SECONDS = 0.25
+_GPU_MIN_RETRY_CANDIDATES = 8
+_GPU_MAX_CANDIDATES = 128
+_GPU_INT_LIMIT = 2**31 - 1
+
+_LEAST_SECONDS = 0.2
+"""With less of the time limit left than this the search ends."""
+
 _Order = list[tuple[int, int, int, int]]
 """Stays in the order they are observed, each as ``(candidate, the step its
 slew starts in, the second its science begins in, seconds of science)``."""
 
 
-def _cp_model() -> Any:
-    """OR-Tools' CP-SAT model builder, imported when a plan is built."""
+def _cp_model(backend: str = "ortools") -> Any:
+    """Load the modeling API for this backend."""
+    if backend in ("gpu", "oxmip"):
+        return import_module("oxmip.sat.python.cp_model")
     try:
-        from ortools.sat.python import cp_model
+        return import_module("ortools.sat.python.cp_model")
     except ImportError as error:  # pragma: no cover - optional dependency
         raise ImportError(
             "CpSatOnlyScheduler needs OR-Tools: install coast-sim[cpsat]"
         ) from error
-    return cp_model
+
+
+def _backend(backend: str) -> str:
+    if backend not in ("auto", "gpu", "oxmip", "ortools"):
+        raise ValueError(f"unknown CP-SAT backend: {backend!r}")
+    if backend in ("auto", "gpu"):
+        try:
+            packing = import_module("oxmip.sat.packing")
+        except ImportError:
+            packing = None
+        if packing is not None and packing.gpu_available():
+            return "gpu"
+        if backend == "gpu":
+            raise RuntimeError(
+                "the GPU backend needs a GPU-enabled oxmip build and adapter"
+            )
+        backend = "ortools"
+    _cp_model(backend)
+    return backend
 
 
 class _Candidate(NamedTuple):
@@ -140,6 +191,9 @@ class IntervalProgram:
         max_candidates: The most stays the model of a neighborhood holds:
             those taken out, then those not in the order that gain the most
             value there.
+        backend: Selected interval search backend.
+        reservations: Runs the order holds whole, at most once each, from
+            any step nothing fixed is in: consecutive groups.
     """
 
     def __init__(
@@ -149,21 +203,43 @@ class IntervalProgram:
         idle_weight: float = 0.0,
         window: int = 10,
         max_candidates: int = 60,
+        reservations: Sequence[Reservation] = (),
+        backend: str = "ortools",
     ) -> None:
         self.network = network
         self.idle_weight = idle_weight
         self.window = max(1, window)
         self.max_candidates = max(1, max_candidates)
+        self.backend = backend
         self.step = int(round(network.step))
         count = network.count
         self.slews: npt.NDArray[np.int64] = np.ceil(
             network.slews[:count, :count] - _EPSILON
         ).astype(np.int64)
         """Whole seconds of the slew between each pair of tasks."""
+        self.limits: npt.NDArray[np.float64] = network.limits.astype(float)
+        self.pools: npt.NDArray[np.float64] = np.asarray(network.pools, dtype=float)
+        self.cadence: npt.NDArray[np.float64] = network.cadence.astype(float)
+        self.visits: list[int | None] = list(network.visits)
         self.candidates: list[_Candidate] = self._candidates()
+        self.reservations = tuple(reservations)
+        self.reserved: dict[str, int] = {}
+        """The step the run of each reservation the last solution kept
+        begins in, the time left for the slew to it included."""
+        if self.reservations:
+            self._reserve()
+        self._duration_domains: dict[
+            tuple[int, int, int, int | None], list[tuple[int, int]]
+        ] = {}
+        self._usual_slews = (
+            np.median(self.slews, axis=0) if len(self.slews) else np.empty(0)
+        )
         self.placed: list[tuple[Stay, int, int]] = []
         """Each stay of the last solution with the step its slew starts in
         and the step its science begins in."""
+        self.earlier: list[list[tuple[Stay, int, int]]] = []
+        """The stays of the two orders the last solve held before its last
+        improvement, the later first."""
         self._largest = (0, 0)
         self.rounds = 0
         """Neighborhoods CP-SAT was given in the last solve."""
@@ -263,11 +339,70 @@ class IntervalProgram:
         found.sort(key=lambda c: (c.opens, c.closes, c.task))
         return found
 
+    def _reserve(self) -> None:
+        """Add each reservation as a task of its own with one candidate for
+        each stretch of the horizon nothing fixed is in: a stay of the
+        run's whole length, worth the run's value."""
+        network, step = self.network, self.step
+        count, extra = network.count, len(self.reservations)
+        usual = (
+            np.median(self.slews, axis=0).astype(np.int64)
+            if count
+            else np.zeros(0, dtype=np.int64)
+        )
+        slews = np.zeros((count + extra, count + extra), dtype=np.int64)
+        slews[:count, :count] = self.slews
+        # The run's length holds the slew to it; the slew from it is the
+        # usual one to the task that follows.
+        slews[count:, :count] = usual[None, :]
+        self.slews = slews
+        self.limits = np.concatenate([self.limits, np.zeros(extra)])
+        self.pools = np.concatenate(
+            [self.pools, np.zeros((self.pools.shape[0], extra))], axis=1
+        )
+        self.cadence = np.concatenate([self.cadence, np.zeros(extra)])
+        self.visits += [None] * extra
+        between = int(np.median(usual)) if count else 0
+        free = np.append(~network.busy, False)
+        edges = np.flatnonzero(np.diff(np.concatenate([[False], free])))
+        for which, run in enumerate(self.reservations):
+            length = (
+                math.ceil(
+                    (run.seconds + run.pointings * between + run.lead) / step - _EPSILON
+                )
+                * step
+            )
+            if length <= 0 or run.worth <= 0:
+                continue
+            self.limits[count + which] = length
+            for first, after in zip(edges[::2], edges[1::2]):
+                first, after = int(first), int(after)
+                if (after - first) * step < length:
+                    continue
+                self.candidates.append(
+                    _Candidate(
+                        task=count + which,
+                        opens=first * step,
+                        closes=after * step,
+                        begins=[(first * step, after * step - length)],
+                        slew_steps=list(range(first, after)),
+                        least=length,
+                        most=length,
+                        lasts=length,
+                        origin=0,
+                        worth=run.worth / length,
+                    )
+                )
+        self.candidates.sort(key=lambda c: (c.opens, c.closes, c.task))
+
     def _lengths(self, candidate: _Candidate) -> list[tuple[int, int]]:
         """The runs of seconds of science a stay may collect: what whole
         snapshots of its task add up to."""
         if candidate.lasts is not None:
             return [(candidate.least, candidate.most)]
+        key = (candidate.task, candidate.least, candidate.most, candidate.lasts)
+        if key in self._duration_domains:
+            return self._duration_domains[key]
         k = candidate.task
         shortest = max(1, math.ceil(float(self.network.shortest[k]) - _EPSILON))
         longest = max(shortest, math.floor(float(self.network.longest[k]) + _EPSILON))
@@ -284,17 +419,15 @@ class IntervalProgram:
             if runs and runs[-1][1] >= candidate.most:
                 break
             pieces += 1
+        self._duration_domains[key] = runs
         return runs
 
     def _whole(self, candidate: _Candidate, seconds: float) -> int:
         """The most science of whole snapshots a stay may collect in
         ``seconds``; 0 where it is less than one snapshot."""
-        fits = [
-            min(high, int(seconds))
-            for low, high in self._lengths(candidate)
-            if low <= seconds
-        ]
-        return max(fits, default=0)
+        lengths = self._lengths(candidate)
+        at = bisect_right(lengths, seconds, key=itemgetter(0))
+        return min(lengths[at - 1][1], int(seconds)) if at else 0
 
     # ── Recorders ────────────────────────────────────────────────────────
 
@@ -314,6 +447,8 @@ class IntervalProgram:
         for the stay besides (its snapshots)."""
         held = self.network.stores[store]
         k = candidate.task
+        if k >= self.network.count:
+            return 0, 0
         each = float(held.each[k])
         pieces = max(
             1, math.ceil(candidate.most / max(1.0, float(self.network.longest[k])))
@@ -350,42 +485,49 @@ class IntervalProgram:
         the most value for the time until it ends, raised to ``power``."""
         network, step = self.network, self.step
         cands = self.candidates
-        left = network.limits.astype(float).copy()
-        pools = network.pool_limits.astype(float).copy()
+        opens = [c.opens for c in cands]
+        tasks = np.array([c.task for c in cands], dtype=np.intp)
+        closes = np.array([c.closes for c in cands])
+        minimum = np.array([c.least for c in cands])
+        begin_ends = [tuple(hi for _, hi in c.begins) for c in cands]
+        available = np.ones(len(cands), dtype=bool)
+        left = self.limits.copy()
+        pools = network.pool_limits.copy()
         last_begin: dict[int, int] = {}
         stores = self._hard_stores()
         totals = {m: np.zeros(network.stores[m].room.shape[0]) for m in stores}
         slack = {m: self._slack(m, totals[m]) for m in stores}
-        taken: set[int] = set()
         used_task: set[int] = set()
         order: _Order = []
         free, before = 0, None
         horizon = network.steps
         while free < horizon:
+            free_seconds = free * step
+            room_by_task = left.copy()
+            for members, balance in zip(self.pools, pools):
+                np.minimum(room_by_task, balance, out=room_by_task, where=members > 0)
+            eligible = available & (closes > free_seconds)
+            eligible &= room_by_task[tasks] + _EPSILON >= minimum
             best: tuple[float, int, int, int, int] | None = None
-            for n, c in enumerate(cands):
-                if n in taken or c.closes <= free * step:
-                    continue
+            for n in np.flatnonzero(eligible).tolist():
+                c = cands[n]
                 k = c.task
-                if network.visits[k] is not None and k in used_task:
+                if self.visits[k] is not None and k in used_task:
                     continue
-                at = next((t for t in c.slew_steps if t >= free), None)
-                if at is None:
+                index = bisect_left(c.slew_steps, free)
+                if index == len(c.slew_steps):
                     continue
+                at = c.slew_steps[index]
                 slew = c.origin if before is None else int(self.slews[before, k])
                 arrive = at * step + slew
-                cadence = float(network.cadence[k])
+                cadence = float(self.cadence[k])
                 if cadence > 0 and k in last_begin:
                     arrive = max(arrive, last_begin[k] + math.ceil(cadence))
-                begin = next(
-                    (max(lo, arrive) for lo, hi in c.begins if hi >= arrive), None
-                )
-                if begin is None:
+                window = bisect_left(begin_ends[n], arrive)
+                if window == len(c.begins):
                     continue
-                room = left[k]
-                members = network.pools[:, k] > 0
-                if members.any():
-                    room = min(room, float(pools[members].min()))
+                begin = max(c.begins[window][0], arrive)
+                room = float(room_by_task[k])
                 if c.lasts is not None:
                     science, lasts = c.most, c.lasts
                     if science > room + _EPSILON:
@@ -397,27 +539,29 @@ class IntervalProgram:
                         continue
                 if begin + lasts > c.closes:
                     continue
+                gain = c.worth * science / max(1, begin + lasts - free_seconds) ** power
+                if best is not None and gain <= best[0]:
+                    continue
                 if any(
-                    rate * science + once > slack[m][self._segment_of(m, begin)]
+                    rate * science + once > slack[m][segment]
                     for m in stores
-                    for rate, once in (self._adds(m, c, self._segment_of(m, begin)),)
+                    for segment in (self._segment_of(m, begin),)
+                    for rate, once in (self._adds(m, c, segment),)
                 ):
                     continue
-                gain = c.worth * science / max(1, begin + lasts - free * step) ** power
-                if best is None or gain > best[0]:
-                    best = (gain, n, at, begin, science)
+                best = (gain, n, at, begin, science)
             if best is None:
-                later = [c.opens for c in cands if c.opens > free * step]
-                if not later:
+                later = bisect_right(opens, free_seconds)
+                if later == len(opens):
                     break
-                free = max(free + 1, min(later) // step)
+                free = max(free + 1, opens[later] // step)
                 continue
             _, n, at, begin, science = best
             c = cands[n]
-            taken.add(n)
+            available[n] = False
             used_task.add(c.task)
             left[c.task] -= science
-            pools -= network.pools[:, c.task] * science
+            pools -= self.pools[:, c.task] * science
             last_begin[c.task] = begin
             for m in stores:
                 g = self._segment_of(m, begin)
@@ -443,7 +587,7 @@ class IntervalProgram:
     def _ceiling(self) -> float:
         """The most value the horizon's time, each task's exposure and
         visibility and the time budgets allow."""
-        cp_model = _cp_model()
+        cp_model = _cp_model(self.backend)
         network = self.network
         horizon = network.steps * self.step
         visible: dict[int, int] = {}
@@ -457,12 +601,12 @@ class IntervalProgram:
         model = cp_model.CpModel()
         collected = {
             k: model.new_int_var(
-                0, min(seconds, math.floor(float(network.limits[k]) + _EPSILON)), ""
+                0, min(seconds, math.floor(float(self.limits[k]) + _EPSILON)), ""
             )
             for k, seconds in visible.items()
         }
         model.add(sum(collected.values()) <= horizon)
-        for members_of, budget in zip(network.pools, network.pool_limits):
+        for members_of, budget in zip(self.pools, network.pool_limits):
             inside = [x for k, x in collected.items() if members_of[k] > 0]
             if inside:
                 model.add(sum(inside) <= math.floor(float(budget) + _EPSILON))
@@ -482,12 +626,15 @@ class IntervalProgram:
         gap: float = 0.05,
         workers: int = 0,
         seed: int = 0,
+        model_time: float | None = None,
         verbose: bool = False,
     ) -> Solution:
         """Build an order of the horizon and improve it a neighborhood at
-        a time (see the module's description)."""
+        a time (see the module's description). ``model_time`` is the most
+        seconds one neighborhood's model is given; left out, it is four
+        seconds, or less where ``time_limit`` is under a minute."""
         started = time.perf_counter()
-        _cp_model()
+        _cp_model(self.backend)
         self.placed = []
         self.rounds = self.improvements = 0
         self._largest = (0, 0)
@@ -497,53 +644,63 @@ class IntervalProgram:
         order = max((self._first_order(power) for power in _POWERS), key=self._value)
         self.first_value = self._value(order)
         bound = max(self.first_value, self._ceiling())
+        accepted: list[_Order] = [order]
         rng = np.random.default_rng(seed)
         taken = self.window
         stride = max(1, taken // 2)
-        each = min(5.0, max(1.0, time_limit / 30.0))
-        position, stalled = 0, 0
+        most = (
+            model_time
+            if model_time is not None
+            else min(_MODEL_SECONDS, max(1.0, time_limit / 15.0))
+        )
+        # What each neighborhood was last given: the seconds, whether CP-SAT
+        # finished, and how many improvements the order had had.
+        tried: dict[tuple[tuple[int, int, int, int], ...], tuple[float, bool, int]] = {}
+        position, skipped = 0, 0
         while True:
             remaining = time_limit - (time.perf_counter() - started)
-            if remaining < 1.0 or self._value(order) >= (1.0 - gap) * bound:
+            if remaining < _LEAST_SECONDS or self._value(order) >= (1.0 - gap) * bound:
                 break
-            passes = math.ceil((len(order) + 1) / stride) + 1
-            if stalled >= 2 * passes:
+            if skipped > math.ceil((len(order) + 1) / stride) + 1:
+                # A whole pass with nothing left to try.
                 break
             first = min(position, len(order))
             last = min(len(order), first + taken)
-            improved = self._improve(
+            position = first + stride
+            if position > len(order):
+                position = int(rng.integers(0, stride))
+            key = tuple(order[max(0, first - 1) : last + 1])
+            seconds = most / _FIRST_SHARE
+            if key in tried:
+                given, finished, version = tried[key]
+                if version == self.improvements and (finished or given >= most):
+                    skipped += 1
+                    continue
+                seconds = given if finished else min(most, 2.0 * given)
+            skipped = 0
+            seconds = min(seconds, remaining)
+            improved, finished = self._improve(
                 order,
                 first,
                 last,
-                seconds=min(each, remaining),
+                seconds=seconds,
                 workers=workers,
                 seed=seed + self.rounds,
                 verbose=verbose,
             )
             self.rounds += 1
             if improved is None:
-                stalled += 1
+                tried[key] = (seconds, finished, self.improvements)
             else:
-                order, stalled = improved, 0
+                order = improved
+                accepted.append(order)
                 self.improvements += 1
-            position = first + stride
-            if position > len(order):
-                position = int(rng.integers(0, stride))
 
-        step = self.step
-        stays: list[Stay] = []
-        for n, at, begins, got in order:
-            c = cands[n]
-            length = c.lasts if c.lasts is not None else got
-            stay = Stay(
-                task=c.task,
-                begins=begins // step,
-                steps=max(1, math.ceil(length / step)),
-                lead=max(0, begins // step - at),
-                seconds=float(got),
-            )
-            stays.append(stay)
-            self.placed.append((stay, at, begins // step))
+        stays, self.placed, self.reserved = self._stays(order)
+        earlier = list(reversed(accepted[-3:-1]))
+        if self.backend == "gpu" and earlier and earlier[-1] is not accepted[0]:
+            earlier.append(accepted[0])
+        self.earlier = [self._stays(one)[1] for one in earlier]
         value = self._value(order)
         return Solution(
             status="optimal" if value >= (1.0 - gap) * bound else "feasible",
@@ -553,7 +710,36 @@ class IntervalProgram:
             constraints=self._largest[1],
             seconds=time.perf_counter() - started,
             stays=stays,
+            reserved=dict(self.reserved),
         )
+
+    def _stays(
+        self, order: _Order
+    ) -> tuple[list[Stay], list[tuple[Stay, int, int]], dict[str, int]]:
+        """The stays of an order, each with the step its slew starts in and
+        the step its science begins in, and the step each reservation's run
+        begins in."""
+        step, count = self.step, self.network.count
+        stays: list[Stay] = []
+        placed: list[tuple[Stay, int, int]] = []
+        reserved: dict[str, int] = {}
+        for n, at, begins, got in order:
+            c = self.candidates[n]
+            if c.task >= count:
+                # The slew to a run starts with the run.
+                reserved[self.reservations[c.task - count].name] = begins // step
+                continue
+            length = c.lasts if c.lasts is not None else got
+            stay = Stay(
+                task=c.task,
+                begins=begins // step,
+                steps=max(1, math.ceil(length / step)),
+                lead=max(0, begins // step - at),
+                seconds=float(got),
+            )
+            stays.append(stay)
+            placed.append((stay, at, begins // step))
+        return stays, placed, reserved
 
     def _improve(
         self,
@@ -565,11 +751,11 @@ class IntervalProgram:
         workers: int,
         seed: int,
         verbose: bool,
-    ) -> _Order | None:
+    ) -> tuple[_Order | None, bool]:
         """``order`` with the stays from ``first`` up to ``last`` replaced
         by what CP-SAT keeps between the stay before them and the stay after
-        them, where that is worth more; None where it is not."""
-        cp_model = _cp_model()
+        them, where that is worth more, and None where it is not; and
+        whether CP-SAT finished its search of the model."""
         network, step, cands = self.network, self.step, self.candidates
         horizon = network.steps * step
         out = order[first:last]
@@ -591,13 +777,12 @@ class IntervalProgram:
             may start in; -1 where none reaches it in time."""
             if after is None:
                 return int(network.steps)
-            reached = [
-                g for g in cands[after[0]].slew_steps if step * g + slew <= after[2]
-            ]
-            return max(reached, default=-1)
+            allowed = cands[after[0]].slew_steps
+            last = bisect_right(allowed, (after[2] - slew) // step)
+            return allowed[last - 1] if last else -1
 
         # What everything outside the neighborhood leaves.
-        left = network.limits.astype(float).copy()
+        left = self.limits.astype(float).copy()
         pools = network.pool_limits.astype(float).copy()
         begun: dict[int, list[int]] = {}
         stores = self._hard_stores()
@@ -605,18 +790,23 @@ class IntervalProgram:
         for n, _, begins, got in rest:
             c = cands[n]
             left[c.task] -= got
-            pools -= network.pools[:, c.task] * got
+            pools -= self.pools[:, c.task] * got
             begun.setdefault(c.task, []).append(begins)
             for m in stores:
                 g = self._segment_of(m, begins)
                 rate, once = self._adds(m, c, g)
                 held[m][g] += rate * got + once
 
+        rooms: dict[int, float] = {}
+
         def room_of(c: _Candidate) -> float:
-            inside = network.pools[:, c.task] > 0
+            if c.task in rooms:
+                return rooms[c.task]
+            inside = self.pools[:, c.task] > 0
             most = float(left[c.task])
             if inside.any():
                 most = min(most, float(pools[inside].min()))
+            rooms[c.task] = most
             return most
 
         def begins_of(c: _Candidate) -> list[tuple[int, int]]:
@@ -627,7 +817,7 @@ class IntervalProgram:
                 for lo, hi in c.begins
                 if max(lo, opens) <= min(hi, closes - lasts)
             ]
-            apart = math.ceil(float(network.cadence[c.task]) - _EPSILON)
+            apart = math.ceil(float(self.cadence[c.task]) - _EPSILON)
             if apart > 0:
                 for other in begun.get(c.task, []):
                     cut: list[tuple[int, int]] = []
@@ -640,21 +830,35 @@ class IntervalProgram:
             return runs
 
         def steps_of(c: _Candidate) -> list[int]:
-            return [g for g in c.slew_steps if g >= free_from and g * step < closes]
+            steps = c.slew_steps
+            return steps[
+                bisect_left(steps, free_from) : bisect_right(
+                    steps, (closes - 1) // step
+                )
+            ]
+
+        runs_by_stay = {}
+        steps_by_stay = {}
 
         def fits(n: int) -> bool:
             c = cands[n]
-            if network.visits[c.task] is not None and c.task in begun:
+            if self.visits[c.task] is not None and c.task in begun:
                 return False
-            return (
-                room_of(c) >= c.least - _EPSILON
-                and bool(begins_of(c))
-                and bool(steps_of(c))
-            )
+            if (
+                c.closes <= opens
+                or c.opens >= closes
+                or room_of(c) < c.least - _EPSILON
+            ):
+                return False
+            runs_by_stay[n] = begins_of(c)
+            if not runs_by_stay[n]:
+                return False
+            steps_by_stay[n] = steps_of(c)
+            return bool(steps_by_stay[n])
 
         members = [n for n, _, _, _ in out if fits(n)]
         in_order = {n for n, _, _, _ in order}
-        usual = np.median(self.slews, axis=0)
+        usual = self._usual_slews
 
         def gain(n: int) -> float:
             c = cands[n]
@@ -669,10 +873,50 @@ class IntervalProgram:
         )
         chosen = members + others[: max(0, self.max_candidates - len(members))]
         if not chosen:
-            return None
+            return None, True
 
         most_worth = max(cands[n].worth for n in chosen)
         per = _VALUE / most_worth if most_worth > 0 else 1.0
+        runs_by_stay = {n: runs_by_stay[n] for n in chosen}
+
+        lengths_by_stay = {}
+        for n in chosen:
+            most = min(cands[n].most, math.floor(room_of(cands[n]) + _EPSILON))
+            lengths_by_stay[n] = [
+                (low, min(high, most))
+                for low, high in self._lengths(cands[n])
+                if low <= most
+            ]
+        if self.backend == "gpu" and len(chosen) <= _GPU_MAX_CANDIDATES:
+            packed = self._pack_neighborhood(
+                chosen,
+                out,
+                runs_by_stay,
+                steps_by_stay,
+                lengths_by_stay,
+                left,
+                pools,
+                stores,
+                held,
+                closes,
+                free_from,
+                before_task,
+                after,
+                latest,
+                per,
+                seed,
+                _GPU_BATCH if seconds < _GPU_RETRY_SECONDS else 2 * _GPU_BATCH,
+            )
+            if packed is not None:
+                # Larger neighborhoods get a second seed before this pass
+                # stops revisiting the unchanged order.
+                finished = (
+                    len(chosen) < _GPU_MIN_RETRY_CANDIDATES
+                    or seconds >= _GPU_RETRY_SECONDS
+                )
+                return self._replace(order, first, last, packed, finished)
+
+        cp_model = _cp_model(self.backend)
         model = cp_model.CpModel()
         domain = cp_model.Domain
         present: dict[int, Any] = {}
@@ -685,11 +929,9 @@ class IntervalProgram:
         last_begin: dict[int, int] = {}
         for n in chosen:
             c = cands[n]
-            runs = begins_of(c)
+            runs = runs_by_stay[n]
             most = min(c.most, math.floor(room_of(c) + _EPSILON))
-            lengths = [
-                [low, min(high, most)] for low, high in self._lengths(c) if low <= most
-            ]
+            lengths = lengths_by_stay[n]
             p = model.new_bool_var(f"present{n}")
             b = model.new_int_var_from_domain(
                 domain.from_intervals([list(run) for run in runs]), f"begin{n}"
@@ -709,7 +951,7 @@ class IntervalProgram:
             e = model.new_int_var(opens, min(c.closes, closes), f"end{n}")
             model.add(e == b + length)
             g = model.new_int_var_from_domain(
-                domain.from_values(steps_of(c)), f"slew{n}"
+                domain.from_values(steps_by_stay[n]), f"slew{n}"
             )
             q = model.new_int_var(0, network.steps, f"free{n}")
             model.add(step * q >= e)
@@ -769,9 +1011,9 @@ class IntervalProgram:
             model.add(
                 sum(science[n] for n in same) <= math.floor(float(left[k]) + _EPSILON)
             )
-            if network.visits[k] is not None:
+            if self.visits[k] is not None:
                 model.add_at_most_one(present[n] for n in same)
-            apart = math.ceil(float(network.cadence[k]) - _EPSILON)
+            apart = math.ceil(float(self.cadence[k]) - _EPSILON)
             if apart > 0:
                 for i, one in enumerate(same):
                     for two in same[i + 1 :]:
@@ -783,7 +1025,7 @@ class IntervalProgram:
                         model.add(begin[one] >= begin[two] + apart).only_enforce_if(
                             [*both, sooner.negated()]
                         )
-        for which, members_of in enumerate(network.pools):
+        for which, members_of in enumerate(self.pools):
             inside = [n for n in chosen if members_of[cands[n].task] > 0]
             if inside:
                 model.add(
@@ -801,7 +1043,7 @@ class IntervalProgram:
             most_added: dict[int, int] = {}
             for n in chosen:
                 c = cands[n]
-                runs = begins_of(c)
+                runs = runs_by_stay[n]
                 reached = [
                     g
                     for g in range(segments)
@@ -832,6 +1074,12 @@ class IntervalProgram:
             if not added:
                 continue
             touched = sorted(added)
+            # One variable for each segment's data, so that a row over a run
+            # of segments has a term for each segment and not for each stay.
+            level: dict[int, Any] = {}
+            for g in touched:
+                level[g] = model.new_int_var(0, most_added[g], "")
+                model.add(level[g] == sum(added[g]))
             running = np.concatenate([[0.0], np.cumsum(held[m])])
             for i in range(touched[-1] + 1):
                 for j in range(max(i, touched[0]), segments):
@@ -844,7 +1092,7 @@ class IntervalProgram:
                     free = math.floor(room * _DATA - (running[j + 1] - running[i]))
                     if sum(most_added[g] for g in inside_run) <= free:
                         continue
-                    model.add(sum(x for g in inside_run for x in added[g]) <= free)
+                    model.add(sum(level[g] for g in inside_run) <= free)
 
         model.maximize(
             sum(math.ceil(cands[n].worth * per - _EPSILON) * science[n] for n in chosen)
@@ -874,14 +1122,21 @@ class IntervalProgram:
         search.parameters.log_search_progress = verbose
         search.parameters.max_time_in_seconds = seconds
         search.parameters.random_seed = seed % _SEEDS
+        # Probing takes most of a second of presolve on a model this size,
+        # three times over, which is as long as the search then needs.
+        search.parameters.cp_model_probing_level = 0
         if workers > 0:
             search.parameters.num_workers = workers
         code = search.solve(model)
-        proto = model.proto
-        size = (len(proto.variables), len(proto.constraints))
+        if hasattr(model, "num_variables"):
+            size = (model.num_variables, model.num_constraints)
+        else:
+            proto = model.proto
+            size = (len(proto.variables), len(proto.constraints))
         self._largest = max(self._largest, size)
+        finished = code in (cp_model.OPTIMAL, cp_model.INFEASIBLE)
         if code not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
-            return None
+            return None, finished
         kept: _Order = sorted(
             (
                 (
@@ -895,8 +1150,22 @@ class IntervalProgram:
             ),
             key=lambda entry: entry[2],
         )
+        return self._replace(order, first, last, kept, finished)
+
+    def _replace(
+        self,
+        order: _Order,
+        first: int,
+        last: int,
+        kept: _Order,
+        finished: bool,
+    ) -> tuple[_Order | None, bool]:
+        out = order[first:last]
+        before = order[first - 1] if first > 0 else None
+        after = order[last] if last < len(order) else None
+        cands, step = self.candidates, self.step
         if self._value(kept) <= self._value(out) * (1.0 + _EPSILON) + _EPSILON:
-            return None
+            return None, finished
         tail = order[last:]
         if after is not None:
             # The slew to the stay after starts once the last stay kept ends.
@@ -911,6 +1180,153 @@ class IntervalProgram:
                 g for g in c.slew_steps if g >= since and step * g + slew <= after[2]
             ]
             if not reached:
-                return None
+                return None, True
             tail = [(after[0], reached[0], after[2], after[3]), *tail[1:]]
-        return [*order[:first], *kept, *tail]
+        return [*order[:first], *kept, *tail], finished
+
+    def _pack_neighborhood(
+        self,
+        chosen: list[int],
+        out: _Order,
+        runs: dict[int, list[tuple[int, int]]],
+        steps: dict[int, list[int]],
+        lengths: dict[int, list[tuple[int, int]]],
+        left: npt.NDArray[np.float64],
+        pools: npt.NDArray[np.float64],
+        stores: list[int],
+        held: dict[int, npt.NDArray[np.float64]],
+        closes: int,
+        free_from: int,
+        before_task: int | None,
+        after: tuple[int, int, int, int] | None,
+        latest: Callable[[int], int],
+        per: float,
+        seed: int,
+        batch: int,
+    ) -> _Order | None:
+        """Pack a batch of routes, preserving visibility and every capacity row."""
+        step, cands = self.step, self.candidates
+        after_task = cands[after[0]].task if after is not None else None
+        tasks = sorted({cands[n].task for n in chosen})
+        task_rows = {task: row for row, task in enumerate(tasks)}
+        capacity = [math.floor(float(left[task]) + _EPSILON) for task in tasks]
+        shared: dict[int, list[tuple[int, int, int]]] = {
+            task: [(task_rows[task], 1, 0)] for task in tasks
+        }
+        for task in tasks:
+            if self.visits[task] is not None:
+                shared[task].append((len(capacity), 0, 1))
+                capacity.append(1)
+        for p, members in enumerate(self.pools):
+            inside = [task for task in tasks if members[task] > 0]
+            if inside:
+                for task in inside:
+                    shared[task].append((len(capacity), 1, 0))
+                capacity.append(math.floor(float(pools[p]) + _EPSILON))
+
+        # Segment membership fixes both the recorder rate and the capacity
+        # rows charged at a start. Collapse rows with the same touched segments.
+        starts: dict[int, list[int]] = {}
+        recorder_rows: dict[int, dict[int, list[int]]] = {}
+        for m in stores:
+            firsts = self._segment_starts(m)
+            starts[m] = firsts
+            last_at = [*firsts[1:], self.network.steps * step + step]
+            touched = [
+                g
+                for g in range(len(firsts))
+                if any(
+                    a < last_at[g] and b >= firsts[g]
+                    for windows in runs.values()
+                    for a, b in windows
+                )
+            ]
+            room = self.network.stores[m].room
+            running = np.concatenate([[0.0], np.cumsum(held[m])])
+            bounds: dict[tuple[int, ...], int] = {}
+            for i in range(len(firsts)):
+                for j in range(i, len(firsts)):
+                    if not math.isfinite(float(room[i, j])):
+                        continue
+                    segments = tuple(g for g in touched if i <= g <= j)
+                    if segments:
+                        free = math.floor(
+                            float(room[i, j]) * _DATA - (running[j + 1] - running[i])
+                        )
+                        bounds[segments] = min(free, bounds.get(segments, free))
+            rows: dict[int, list[int]] = {g: [] for g in touched}
+            for segments, free in bounds.items():
+                for g in segments:
+                    rows[g].append(len(capacity))
+                capacity.append(free)
+            recorder_rows[m] = rows
+
+        cuts = sorted({second for firsts in starts.values() for second in firsts})
+        visits = []
+        for n in chosen:
+            c = cands[n]
+            windows = []
+            for low, high in runs[n]:
+                split = [
+                    low,
+                    *cuts[bisect_right(cuts, low) : bisect_right(cuts, high)],
+                    high + 1,
+                ]
+                for a, b in zip(split, split[1:]):
+                    charges = list(shared[c.task])
+                    for m, firsts in starts.items():
+                        segment = bisect_right(firsts, a) - 1
+                        rate, once = self._adds(m, c, segment)
+                        if rate or once:
+                            charges.extend(
+                                (row, rate, once) for row in recorder_rows[m][segment]
+                            )
+                    windows.append((a, b - 1, charges))
+            tail = (
+                closes
+                if after_task is None
+                else step * latest(int(self.slews[c.task, after_task]))
+            )
+            visits.append(
+                (
+                    c.task,
+                    math.ceil(float(self.cadence[c.task]) - _EPSILON),
+                    c.lasts or 0,
+                    min(c.closes, closes),
+                    math.ceil(c.worth * per - _EPSILON),
+                    tail,
+                    steps[n],
+                    lengths[n],
+                    windows,
+                )
+            )
+        transitions = [
+            int(self.slews[cands[i].task, cands[j].task])
+            for i in chosen
+            for j in chosen
+        ] + [
+            cands[j].origin
+            if before_task is None
+            else int(self.slews[before_task, cands[j].task])
+            for j in chosen
+        ]
+        indices = {n: i for i, n in enumerate(chosen)}
+        try:
+            packed = import_module("oxmip.sat.packing").pack(
+                step,
+                free_from,
+                visits,
+                transitions,
+                [min(value, _GPU_INT_LIMIT) for value in capacity],
+                [indices[n] for n, _, _, _ in out if n in indices],
+                True,
+                seed % _SEEDS,
+                batch,
+            )
+        except OverflowError:
+            # The exact CPU model also supports horizons and capacities over i32.
+            return None
+        if packed is None:
+            return None
+        self._largest = max(self._largest, (len(chosen), len(capacity)))
+        return [(chosen[i], at, begin, science) for i, at, begin, science in packed]

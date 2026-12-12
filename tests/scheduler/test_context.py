@@ -186,6 +186,42 @@ class TestSlews:
         assert ctx.slew_seconds(start, end, T0 + 600, obsid=7) == slew.slewtime
         assert ctx.slew_seconds(start, start, T0) == 0
 
+    @pytest.mark.parametrize("directional", [False, True])
+    def test_slew_seconds_matrix_matches_scalar_timings(
+        self, ctx: SchedulingContext, directional: bool
+    ) -> None:
+        if directional:
+            ctx.config.spacecraft_bus.attitude_control.max_slew_rate_body = (
+                0.8,
+                1.0,
+                1.2,
+            )
+        starts = [(0.0, 0.0, 0.0), (10.0, 20.0, 30.0), (180.0, 0.0, 0.0)]
+        destinations = [
+            (starts[0], T0, 3),
+            ((30.0, 0.0, 0.0), T0 + 600, 7),
+            ((180.0, 0.0, 1e-11), T0 + 1200, 9),
+            ((80.0, -10.0, 120.0), T0 + 1800, 10),
+        ]
+        ctx.slew_rate_fractions[9] = 0.25
+        ctx.slew_rate_fractions[10] = 0.5
+        expected = [
+            [
+                ctx.slew_seconds(start, end, at, obsid=obsid)
+                for end, at, obsid in destinations
+            ]
+            for start in starts
+        ]
+        np.testing.assert_array_equal(
+            ctx.slew_seconds_matrix(starts, destinations), expected
+        )
+        expected_diagonal = np.array(expected)
+        np.fill_diagonal(expected_diagonal, 0.0)
+        np.testing.assert_array_equal(
+            ctx.slew_seconds_matrix(starts, destinations, skip_diagonal=True),
+            expected_diagonal,
+        )
+
     def test_a_constraint_avoiding_path_is_reused_within_an_ephemeris_step(
         self, config: MissionConfig
     ) -> None:

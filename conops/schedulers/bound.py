@@ -553,70 +553,71 @@ class TimeNetwork:
         timings = [ctx.timing_for(int(r.target.obsid)) for r in requests]
         setup = np.array([float(t.setup_seconds) for t in timings])
         cleanup = np.array([float(t.cleanup_seconds) for t in timings])
-        middle = (start + stop) / 2
-        times = np.linspace(start, stop, _TRACK_SAMPLES)
-        directions = np.array(
-            [_unit(*task.pointing.position_at(middle)) for task in tasks]
-        )
-        wander = np.array([_wander(task.pointing, middle, times) for task in tasks])
-        boresights = np.array([_boresight(task.pointing) for task in tasks])
-        sequenced = np.array([r.target.sequence is not None for r in requests])
-        between = _shortest_slews(
-            planner.config,
-            directions,
-            boresights,
-            directions,
-            boresights,
-            wander[:, None] + wander[None, :],
-        )
-        between = between + cleanup[:, None] + setup[None, :]
-        between[sequenced, :] = 0.0
-        between[:, sequenced] = 0.0
-        body_x = np.array([1.0, 0.0, 0.0])
-        from_origin = np.zeros((len(origins), count))
-        for row, origin in enumerate(origins):
-            if origin is None:
-                continue
-            ra, dec = float(origin.attitude_out[0]), float(origin.attitude_out[1])
-            from_origin[row] = (
-                _shortest_slews(
-                    planner.config,
-                    _unit(ra, dec)[None, :],
-                    body_x[None, :],
-                    directions,
-                    boresights,
-                    wander[None, :],
-                )[0]
-                + setup
-            )
-            from_origin[row, sequenced] = 0.0
-        slews = np.concatenate([between, from_origin])
-        # Seconds from the end of a stay at each task to a placed block's
-        # attitude, by [block, task].
-        reach = np.zeros((len(reached), count))
-        for row, block in enumerate(reached):
-            ra, dec = float(block.attitude_in[0]), float(block.attitude_in[1])
-            reach[row] = (
-                _shortest_slews(
-                    planner.config,
-                    directions,
-                    boresights,
-                    _unit(ra, dec)[None, :],
-                    body_x[None, :],
-                    wander[:, None],
-                )[:, 0]
-                + cleanup
-            )
-            reach[row, sequenced] = 0.0
         if planned:
             slews, reach = _planned_slews(
-                planner, tasks, origins, reached, enter, edges, slews, reach
+                planner, tasks, origins, reached, enter, edges
             )
             # A slew starts on the first step after the cleanup before it.
             tidy = np.ceil(cleanup / step) * step
             slews[:count] += tidy[:, None] + setup[None, :]
             slews[count:] += setup[None, :]
             reach += tidy[None, :]
+        else:
+            middle = (start + stop) / 2
+            times = np.linspace(start, stop, _TRACK_SAMPLES)
+            directions = np.array(
+                [_unit(*task.pointing.position_at(middle)) for task in tasks]
+            )
+            wander = np.array([_wander(task.pointing, middle, times) for task in tasks])
+            boresights = np.array([_boresight(task.pointing) for task in tasks])
+            sequenced = np.array([r.target.sequence is not None for r in requests])
+            between = _shortest_slews(
+                planner.config,
+                directions,
+                boresights,
+                directions,
+                boresights,
+                wander[:, None] + wander[None, :],
+            )
+            between = between + cleanup[:, None] + setup[None, :]
+            between[sequenced, :] = 0.0
+            between[:, sequenced] = 0.0
+            body_x = np.array([1.0, 0.0, 0.0])
+            from_origin = np.zeros((len(origins), count))
+            for row, origin in enumerate(origins):
+                if origin is None:
+                    continue
+                ra, dec = float(origin.attitude_out[0]), float(origin.attitude_out[1])
+                from_origin[row] = (
+                    _shortest_slews(
+                        planner.config,
+                        _unit(ra, dec)[None, :],
+                        body_x[None, :],
+                        directions,
+                        boresights,
+                        wander[None, :],
+                    )[0]
+                    + setup
+                )
+                from_origin[row, sequenced] = 0.0
+            slews = np.concatenate([between, from_origin])
+            # Seconds from the end of a stay at each task to a placed block's
+            # attitude, by [block, task].
+            reach = np.zeros((len(reached), count))
+            for row, block in enumerate(reached):
+                ra, dec = float(block.attitude_in[0]), float(block.attitude_in[1])
+                reach[row] = (
+                    _shortest_slews(
+                        planner.config,
+                        directions,
+                        boresights,
+                        _unit(ra, dec)[None, :],
+                        body_x[None, :],
+                        wander[:, None],
+                    )[:, 0]
+                    + cleanup
+                )
+                reach[row, sequenced] = 0.0
         # A stay ends in time for the slew to the next placed block.
         leave = np.zeros((steps, count))
         for row, block in enumerate(reached):
@@ -1498,8 +1499,6 @@ def _planned_slews(
     reached: Sequence[_Block],
     enter: _Bools,
     edges: _Array,
-    least: _Array,
-    least_reach: _Array,
 ) -> tuple[_Array, _Array]:
     """Seconds of the slew into each task as the planner's slew model times
     it, with the settle that follows, by ``[from, to]``: from each task,
@@ -1526,27 +1525,19 @@ def _planned_slews(
         for pointing, attitudes in zip(ends, (arrive, depart)):
             roll, _ = ctx.select_instrument_roll(pointing, utime)
             attitudes.append(pointing.target_body_attitude(roll, at=utime))
-    slews = least.copy()
     # A plan with no start state begins at the attitude a fresh run idles at.
     opening = planner._start_attitude(None, ctx.ustart)
     starts = [*depart, *(opening if o is None else o.attitude_out for o in origins)]
-    for row, start in enumerate(starts):
-        for k, task in enumerate(tasks):
-            if row == k:
-                slews[row, k] = 0.0
-                continue
-            slews[row, k] = ctx.slew_seconds(
-                start, arrive[k], times[k], obsid=int(task.request.target.obsid)
-            )
-    reach = least_reach.copy()
-    for row, block in enumerate(reached):
-        for k in range(len(tasks)):
-            reach[row, k] = ctx.slew_seconds(
-                depart[k],
-                block.attitude_in,
-                float(block.ready),
-                obsid=int(block.entry.obsid),
-            )
+    destinations = [
+        (arrive[k], times[k], int(task.request.target.obsid))
+        for k, task in enumerate(tasks)
+    ]
+    slews = ctx.slew_seconds_matrix(starts, destinations, skip_diagonal=True)
+    reached_destinations = [
+        (block.attitude_in, float(block.ready), int(block.entry.obsid))
+        for block in reached
+    ]
+    reach = ctx.slew_seconds_matrix(depart, reached_destinations).T.copy()
     return slews, reach
 
 

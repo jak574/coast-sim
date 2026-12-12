@@ -18,8 +18,8 @@ from rust_ephem.constraints import ConstraintResult, MovingVisibilityResult
 
 from ..common import ACSMode, ObsType, dtutcfromtimestamp
 from ..common.enums import SlewAlgorithm
-from ..common.numerics import MIN_SAMPLES
-from ..common.vector import attitude_to_quat
+from ..common.numerics import MIN_SAMPLES, ROUNDOFF
+from ..common.vector import attitude_to_quat, quaternion_distances
 from ..config import AttitudeControlSystem, MissionConfig
 from ..config.constraint import (
     attitude_constraint_name_for_scope,
@@ -46,6 +46,10 @@ from ..targets.track import TrackPoint, positions_along
 
 Attitude = tuple[float, float, float]
 """Spacecraft body attitude: RA, Dec and roll in degrees."""
+
+
+_SLEW_MATRIX_BATCH = 128
+_SLEW_ROUNDING_TOLERANCE = 1e-6
 
 
 class SchedulingContext:
@@ -396,6 +400,70 @@ class SchedulingContext:
             return float(retimed.retime(slewstart))
         slew = self._new_slew(start, end, slewstart, obstype, obsid, fraction)
         return float(slew.calc_slewtime(sample_path=False))
+
+    def slew_seconds_matrix(
+        self,
+        starts: Sequence[Attitude],
+        destinations: Sequence[tuple[Attitude, float, int]],
+        *,
+        skip_diagonal: bool = False,
+    ) -> npt.NDArray[np.float64]:
+        """Time every start/destination pair, with the destination's time and obsid."""
+        times = np.zeros((len(starts), len(destinations)))
+        if not starts or not destinations:
+            return times
+        acs = self.config.spacecraft_bus.attitude_control
+        fractions = np.array(
+            [self.slew_rate_fractions.get(obsid, 1.0) for _, _, obsid in destinations]
+        )
+        rates = acs.max_slew_rate * fractions
+        acceleration = acs.slew_acceleration
+        if (
+            acs.slew_algorithm != SlewAlgorithm.QUATERNION
+            or acs.thermal_settling
+            or acs.max_slew_rate_body is not None
+            or acs.slew_acceleration_body is not None
+            or not np.isfinite(acceleration)
+            or acceleration <= 0
+            or not np.all(np.isfinite(rates) & (rates > 0) & (fractions <= 1))
+        ):
+            for i, start in enumerate(starts):
+                for j, (end, at, obsid) in enumerate(destinations):
+                    if not skip_diagonal or i != j:
+                        times[i, j] = self.slew_seconds(start, end, at, obsid=obsid)
+            return times
+
+        ends = np.array([attitude_to_quat(*end) for end, _, _ in destinations])
+        firsts = np.array([attitude_to_quat(*start) for start in starts])
+        for first in range(0, len(starts), _SLEW_MATRIX_BATCH):
+            last = min(len(starts), first + _SLEW_MATRIX_BATCH)
+            angles = quaternion_distances(firsts[first:last], ends)
+            moving = angles > 0.0
+            ramp = np.minimum(rates / acceleration, np.sqrt(angles / acceleration))
+            # Use the same expression as RestToRestMotion.duration.
+            durations = angles / np.where(moving, acceleration * ramp, 1.0) + ramp
+            durations = np.where(moving, durations + acs.settle_time, 0.0)
+            times[first:last] = np.ceil(np.maximum(durations, 0.0))
+            # Reuse the scalar model where a quaternion approximation could
+            # change which whole second the slew is rounded to or whether
+            # the angle is below its zero-motion threshold.
+            near_integer = np.abs(durations - np.rint(durations)) <= (
+                _SLEW_ROUNDING_TOLERANCE + ROUNDOFF * np.abs(durations)
+            )
+            near_zero = angles <= np.degrees(np.sqrt(ROUNDOFF))
+            scalar = (
+                (moving & (near_integer | near_zero))
+                | ~np.isfinite(angles)
+                | ~np.isfinite(durations)
+            )
+            for row, col in np.argwhere(scalar):
+                i, j = first + int(row), int(col)
+                if not skip_diagonal or i != j:
+                    end, at, obsid = destinations[j]
+                    times[i, j] = self.slew_seconds(starts[i], end, at, obsid=obsid)
+        if skip_diagonal:
+            np.fill_diagonal(times, 0.0)
+        return times
 
     def _new_slew(
         self,

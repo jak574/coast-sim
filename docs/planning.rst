@@ -2561,10 +2561,21 @@ What it gives up against ``MipScheduler``:
 Planning with CP-SAT interval models of the horizon
 ---------------------------------------------------
 
+``CpSatOnlyScheduler`` selects the oxmip GPU backend when a GPU-enabled oxmip
+Python package and a supported device are available. Build oxmip from its
+``pyoxmip/`` directory with ``maturin develop --release --features gpu`` in the
+coast-sim Python environment. Use ``cp_sat_backend="gpu"`` to require a GPU,
+``"ortools"`` to use OR-Tools, or ``"oxmip"`` for oxmip's CPU constraint solver.
+The same option is available in the scheduler configuration. The GPU backend
+evaluates batches of candidate stay orders and checks feasible schedules against
+visibility, slews, cadence, exposure, budgets, and recorder capacities. oxmip
+uses its CPU solver for neighborhoods that exceed the GPU's size or integer
+range.
+The whole-horizon upper bound still determines the reported optimality gap.
+
 ``CpSatOnlyScheduler`` builds one order of stays over the whole horizon, improves it
-with OR-Tools CP-SAT a neighborhood at a time, and decodes the result with the exact
-rules. It builds no priority-first plan, cuts the horizon into no chunks and runs no
-local search of the plan. It needs ``coast-sim[cpsat]``.
+a neighborhood at a time, and decodes the result with the exact placement rules.
+Install ``coast-sim[cpsat]`` to use the OR-Tools backend.
 
 .. code-block:: python
 
@@ -2607,8 +2618,14 @@ The search has three parts.
    starts from the stays taken out, and its answer replaces them where it is worth
    more. The run then moves half its length along the order, and after the end of
    the order starts again at a random offset.
-#. **Stopping.** The search ends at ``solver_time_limit``, after two passes over
-   the order with no improvement, or within ``mip_gap`` of the bound.
+#. **Time for each model.** A neighborhood's model is first given a short time
+   (half a second where the search has a minute or more). Most models are solved to
+   their optimum in that time or a little more. A model that is not finished is
+   given twice the time when its run comes round again, up to four seconds, and a
+   run that finished, or had its four seconds, is not tried again until the order
+   changes.
+#. **Stopping.** The search ends at ``solver_time_limit``, after a whole pass over
+   the order with nothing left to try, or within ``mip_gap`` of the bound.
 
 Every stay of the horizon is a candidate for every neighborhood its visibility
 reaches, so a stay can move from one end of the horizon to the other over several
@@ -2618,8 +2635,18 @@ on the starting order in minutes.
 
 The battery and momentum are not in the models. The decoder checks them, and the
 recorders exactly, and leaves out a snapshot that does not fit. The final order is
-decoded once at the models' times and once packed from the start of the horizon,
-and the better plan is kept.
+decoded once at the models' times and once packed from the start of the horizon.
+The two orders the search held before its last improvements are decoded as well,
+because the decoder can place more of one of them than of the last. The best plan
+decoded is kept.
+
+A consecutive group with no window of its own is first given a start
+(``settle_groups``, on by default). The same search is run on the horizon with the
+group's members left out and the group as one run of its whole length, worth the
+merit of the science its members have left, which the order may hold once from any
+step nothing fixed is in. The group is then not begun before the time that search
+put it at, or is left out of this plan where the search left it out. This search
+has a quarter of ``solver_time_limit`` in addition to the time the plan has.
 
 Its settings:
 
@@ -2630,25 +2657,30 @@ Its settings:
   With one worker, and time for each neighborhood's model to finish, the same seed
   gives the same plan. With more workers, or models stopped on their time limit,
   two runs can differ.
+* ``settle_groups`` (default true): whether the search chooses when each
+  consecutive group begins. False begins them by ``PriorityScheduler``'s rule.
+* ``ceiling`` (default false): whether to find the ceiling of `How close a plan is
+  to the best`_ before planning. ``upper_bound_seconds`` and ``gap`` then report the
+  ceiling and the share of it the plan is short of. It takes about as long as
+  :func:`~conops.schedulers.merit_upper_bound` does for the same horizon.
 * ``window`` (default 10): how many consecutive stays one model replaces.
 * ``max_candidates`` (default 60): the most stays one model holds. The circuit has
   an arc for each pair of stays one of which may follow the other, so a model grows
   with the square of this number.
 
 In a configuration it is ``kind: cp_sat_only``, with ``solver_time_limit``,
-``mip_gap``, ``workers``, ``seed`` and ``max_candidates``.
+``mip_gap``, ``workers``, ``seed``, ``window``, ``max_candidates`` and ``ceiling``.
 
 What it gives up:
 
 * **No plan to fall back on.** The result is as good as the final order decodes.
-* **A loose bound.** ``solver_gap`` and ``optimality_gap`` are against the most
-  value the horizon's time, each task's exposure and visibility and the time
-  budgets allow, with no slews and no recorder. It holds for the whole horizon and
-  is well above what any plan collects, so the gaps overstate how far the plan is
-  from the best. :func:`~conops.schedulers.merit_upper_bound` gives a tighter
-  ceiling for any scheduler's plan.
-* **Consecutive groups begin by the planner's rule.** The models do not choose
-  when a group begins.
+* **A loose bound unless the ceiling is asked for.** ``solver_gap`` and
+  ``optimality_gap`` are against the most value the horizon's time, each task's
+  exposure and visibility and the time budgets allow, with no slews and no
+  recorder. It holds for the whole horizon and is well above what any plan
+  collects, so those two gaps overstate how far the plan is from the best. With
+  ``ceiling`` set, ``gap`` is against the ceiling of the time-expanded network,
+  which is much closer.
 
 Measured results. On the one-day plan of the CP-SAT Scheduler example (100
 targets), where the priority-first plan collects 1265 merit-hours, ``CpSatScheduler``
