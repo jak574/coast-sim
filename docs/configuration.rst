@@ -2756,7 +2756,10 @@ without this section uses the default, which is queue dispatch.
   ``highs``, ``cbc``, ``gurobi`` or ``oxmip``), ``mip_gap``, ``slot_seconds``, and
   the ``solver_time_limit`` and ``workers`` it shares with ``cp_sat``.
 * ``replanning`` (:class:`~conops.config.ReplanSettings`): Settings for
-  ``rolling`` mode. They are ``horizon_seconds`` (default one day),
+  ``rolling`` mode. They are ``horizon_seconds`` (default one day; how far
+  ahead the plan written at each replan reaches), ``context_seconds`` (unset by
+  default; how far ahead each replan plans when that is further than the
+  horizon, see :doc:`planning`),
   ``replan_interval_seconds`` (default 12 hours), ``commit_lead_time_seconds``
   (default 0), ``rapid_replans`` and ``allow_interrupts`` (both default true).
 * ``allocation`` (:class:`~conops.config.AllocationSettings`, unset by default):
