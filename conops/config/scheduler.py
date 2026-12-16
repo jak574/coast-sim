@@ -31,6 +31,32 @@ class SchedulerKind(str, Enum):
     """LocalSearchScheduler: priority-first, then improved by local search."""
     CP_SAT = "cp_sat"
     """CpSatScheduler: OR-Tools CP-SAT, chunk by chunk (needs coast-sim[cpsat])."""
+    CONSTRAINED_FIRST = "constrained_first"
+    """ConstrainedFirstScheduler: time-bound requests first, then unbroken
+    groups, then the rest, each by merit."""
+    PRICE_BASED = "price_based"
+    """PriceBasedScheduler: prices the horizon's time, then places requests
+    by what they pay for it."""
+    TIME_NETWORK = "time_network"
+    """TimeNetworkScheduler: plans along the best path through a
+    time-expanded network of the horizon, then local search, and reports a
+    ceiling on what any plan could collect."""
+    SKELETON_SEARCH = "skeleton_search"
+    """SkeletonSearchScheduler: settles when each consecutive group runs,
+    the order of filling, and what is left out or held, by building and
+    scoring the plan for each alternative."""
+    MIP = "mip"
+    """MipScheduler: selects what to observe, and when each consecutive
+    group begins, with a time-indexed mixed-integer program, decodes it
+    with the planner's rules, then local search (needs coast-sim[cpsat])."""
+    MIP_ONLY = "mip_only"
+    """MipOnlyScheduler: the same time-indexed mixed-integer program, solved
+    and decoded with the planner's rules, with no priority-first plan,
+    ceiling or local search around it."""
+    CP_SAT_ONLY = "cp_sat_only"
+    """CpSatOnlyScheduler: one OR-Tools CP-SAT interval model of the whole
+    horizon, decoded with the planner's rules, with no chunks, priority-first
+    plan or local search (needs coast-sim[cpsat])."""
 
 
 _SEARCH_FIELDS = (
@@ -48,15 +74,45 @@ _SOLVER_FIELDS = (
     "chunk_seconds",
     "workers",
     "max_candidates",
+    "local_search_first",
 )
 """Settings of the CP-SAT scheduler only."""
+_SHARED_SOLVER_FIELDS = ("solver_time_limit", "workers")
+"""Settings of the CP-SAT scheduler the MIP scheduler also takes."""
+_MIP_FIELDS = (
+    "mip_solver",
+    "mip_gap",
+    "slot_seconds",
+    "slew_share",
+    "downlink_weight",
+)
+"""Settings of the MIP schedulers only."""
+_MIP_KINDS = (SchedulerKind.MIP, SchedulerKind.MIP_ONLY)
+"""The schedulers that solve the time-indexed program."""
+_ONE_MODEL_KINDS = (*_MIP_KINDS, SchedulerKind.CP_SAT_ONLY)
+"""The schedulers that solve one model of the horizon within
+``solver_time_limit``, with ``workers`` and to ``mip_gap``."""
+_INTERVAL_FIELDS = ("window", "ceiling", "cp_sat_backend")
+"""Settings of the CP-SAT-only scheduler only."""
 
 
 class ReplanSettings(ConfigModel):
     """When a rolling-horizon simulation replans."""
 
     horizon_seconds: float = Field(
-        default=86400.0, gt=0, description="How far ahead each plan looks"
+        default=86400.0,
+        gt=0,
+        description="How far ahead the plan written at each replan reaches",
+    )
+    context_seconds: float | None = Field(
+        default=None,
+        gt=0,
+        description=(
+            "How far ahead each replan plans, when that is further than "
+            "horizon_seconds: the scheduler plans this far, and only the "
+            "activities that begin within horizon_seconds are written to the "
+            "plan. None plans horizon_seconds and writes all of it"
+        ),
     )
     replan_interval_seconds: float = Field(
         default=43200.0, gt=0, description="Time between scheduled replans"
@@ -74,6 +130,18 @@ class ReplanSettings(ConfigModel):
         default=True,
         description="Whether a rapid replan may cut short the observation in progress",
     )
+
+    @model_validator(mode="after")
+    def _context_reaches_horizon(self) -> ReplanSettings:
+        if (
+            self.context_seconds is not None
+            and self.context_seconds < self.horizon_seconds
+        ):
+            raise ValueError(
+                "context_seconds must be at least horizon_seconds: a plan "
+                "cannot be written further ahead than it is planned"
+            )
+        return self
 
 
 class AllocationSettings(ConfigModel):
@@ -97,11 +165,12 @@ class AllocationSettings(ConfigModel):
         lt=1,
         description="Fraction of that capacity held back for unplanned work, such as ToOs",
     )
-    solver: Literal["milp", "greedy"] = Field(
+    solver: Literal["milp", "oxmip", "greedy"] = Field(
         default="milp",
         description=(
-            "milp solves the allocation optimally and needs OR-Tools "
-            "(coast-sim[cpsat]); greedy is a quick heuristic"
+            "milp solves the allocation optimally with HiGHS and needs OR-Tools "
+            "(coast-sim[cpsat]); oxmip solves the same program with the oxmip "
+            "solver and needs the oxmip Python package; greedy is a quick heuristic"
         ),
     )
     time_limit_seconds: float = Field(
@@ -189,7 +258,11 @@ class SchedulerConfig(ConfigModel):
         default=None, ge=1, description="Late-acceptance history length"
     )
     solver_time_limit: float | None = Field(
-        default=None, gt=0, description="Seconds CP-SAT may search per chunk"
+        default=None,
+        gt=0,
+        description=(
+            "Seconds CP-SAT may search per chunk, or the MIP solver per program"
+        ),
     )
     solver_deterministic_time: float | None = Field(
         default=None,
@@ -204,9 +277,86 @@ class SchedulerConfig(ConfigModel):
     chunk_seconds: float | None = Field(
         default=None, gt=0, description="Length of each chunk CP-SAT solves"
     )
-    workers: int | None = Field(default=None, ge=1, description="CP-SAT search workers")
+    workers: int | None = Field(
+        default=None, ge=1, description="CP-SAT search workers, or MIP solver threads"
+    )
     max_candidates: int | None = Field(
-        default=None, ge=1, description="Candidate snapshots per CP-SAT chunk"
+        default=None,
+        ge=1,
+        description=(
+            "Candidate snapshots per CP-SAT chunk, or stays in the CP-SAT-only model"
+        ),
+    )
+    window: int | None = Field(
+        default=None,
+        ge=1,
+        description=(
+            "Consecutive stays one CP-SAT model of the CP-SAT-only scheduler replaces"
+        ),
+    )
+    cp_sat_backend: Literal["auto", "gpu", "ortools", "oxmip"] | None = Field(
+        default=None,
+        description=(
+            "CP-SAT-only backend. Auto uses the oxmip GPU interval search when "
+            "available and OR-Tools otherwise. Select oxmip for CPU constraint search."
+        ),
+    )
+    ceiling: bool | None = Field(
+        default=None,
+        description=(
+            "Whether the CP-SAT-only scheduler finds the ceiling on any plan "
+            "before it plans"
+        ),
+    )
+    local_search_first: bool | None = Field(
+        default=None,
+        description=(
+            "Whether the CP-SAT scheduler runs its local search before its "
+            "chunks, which then start from the searched plan, not after them"
+        ),
+    )
+    mip_solver: Literal["scip", "highs", "cbc", "gurobi", "oxmip"] | None = Field(
+        default=None,
+        description=(
+            "Solver of the MIP scheduler: scip, highs or cbc, which come with "
+            "OR-Tools, gurobi where OR-Tools finds a licensed installation, or "
+            "oxmip, through its own Python package; defaults to scip"
+        ),
+    )
+    mip_gap: float | None = Field(
+        default=None,
+        ge=0,
+        lt=1,
+        description=(
+            "Share of its bound the MIP solver may stop within; HiGHS stops "
+            "at its own gap"
+        ),
+    )
+    slot_seconds: float | None = Field(
+        default=None,
+        gt=0,
+        description="Length of a slot of the MIP scheduler's program",
+    )
+    slew_share: float | None = Field(
+        default=None,
+        ge=0,
+        le=1,
+        description=(
+            "Which of the slews into a task, from each other task, the MIP "
+            "scheduler's program allows for before it, as a quantile: 0 is "
+            "the shortest and 1 the longest; defaults to the scheduler's own"
+        ),
+    )
+    downlink_weight: float | None = Field(
+        default=None,
+        ge=0,
+        description=(
+            "What the MIP scheduler's program is given for data downlinked "
+            "inside its horizon, as a share of the median merit a unit of "
+            "data carries among the tasks that fill the recorder, so that "
+            "no contact is left with an empty recorder while such science "
+            "waits; 0 or unset holds the recorder to its limit only"
+        ),
     )
     replanning: ReplanSettings = Field(
         default_factory=ReplanSettings,
@@ -222,10 +372,32 @@ class SchedulerConfig(ConfigModel):
     @model_validator(mode="after")
     def _settings_fit_the_scheduler(self) -> SchedulerConfig:
         unused: list[str] = []
-        if self.kind is SchedulerKind.PRIORITY:
+        if self.kind in (
+            SchedulerKind.PRIORITY,
+            SchedulerKind.CONSTRAINED_FIRST,
+            SchedulerKind.PRICE_BASED,
+            SchedulerKind.SKELETON_SEARCH,
+        ):
             unused += [f for f in _SEARCH_FIELDS if getattr(self, f) is not None]
         if self.kind is not SchedulerKind.CP_SAT:
-            unused += [f for f in _SOLVER_FIELDS if getattr(self, f) is not None]
+            unused += [
+                f
+                for f in _SOLVER_FIELDS
+                if getattr(self, f) is not None
+                and not (self.kind in _ONE_MODEL_KINDS and f in _SHARED_SOLVER_FIELDS)
+                and not (
+                    self.kind is SchedulerKind.CP_SAT_ONLY and f == "max_candidates"
+                )
+            ]
+        if self.kind not in _MIP_KINDS:
+            unused += [
+                f
+                for f in _MIP_FIELDS
+                if getattr(self, f) is not None
+                and not (self.kind is SchedulerKind.CP_SAT_ONLY and f == "mip_gap")
+            ]
+        if self.kind is not SchedulerKind.CP_SAT_ONLY:
+            unused += [f for f in _INTERVAL_FIELDS if getattr(self, f) is not None]
         if unused:
             raise ValueError(
                 f"{', '.join(unused)} do not apply to the {self.kind.value} scheduler"
@@ -245,7 +417,7 @@ class SchedulerConfig(ConfigModel):
         """
         options: dict[str, object] = {
             name: getattr(self, name)
-            for name in (*_SEARCH_FIELDS, *_SOLVER_FIELDS)
+            for name in (*_SEARCH_FIELDS, *_SOLVER_FIELDS, *_INTERVAL_FIELDS)
             if getattr(self, name) is not None and name != "chunk_seconds"
         }
         # The schedulers take None for trying every start.
@@ -254,4 +426,14 @@ class SchedulerConfig(ConfigModel):
         )
         if self.chunk_seconds is not None:
             options["chunk"] = timedelta(seconds=self.chunk_seconds)
+        if self.mip_solver is not None:
+            options["solver"] = self.mip_solver
+        if self.mip_gap is not None:
+            options["mip_gap"] = self.mip_gap
+        if self.slot_seconds is not None:
+            options["slot"] = timedelta(seconds=self.slot_seconds)
+        if self.slew_share is not None:
+            options["slew_share"] = self.slew_share
+        if self.downlink_weight is not None:
+            options["downlink_weight"] = self.downlink_weight
         return options

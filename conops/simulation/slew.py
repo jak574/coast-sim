@@ -9,6 +9,7 @@ from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, model_validator
 
 from ..common import roll_over_angle, separation, unixtime2date
 from ..common.enums import ObsType, SlewAlgorithm
+from ..common.ephemeris import sun_vector_change_deg
 from ..common.numerics import ATTITUDE_TOLERANCE_DEG
 from ..common.vector import (
     _batch_quat_to_attitudes,
@@ -16,6 +17,7 @@ from ..common.vector import (
     _quaternion_delta,
     angular_separation,
     attitude_to_quat,
+    normal_to_boresight_offset_euler_deg,
     quat_slerp,
     quat_slerp_at,
     quat_to_attitude,
@@ -23,8 +25,9 @@ from ..common.vector import (
     quaternion_slew_path,
 )
 from ..config import AttitudeControlSystem, Constraint, MissionConfig, SpacecraftFrame
-from ..config.acs import scheduled_slew_time
+from ..config.acs import ThermalSettlingStep, scheduled_slew_time
 from ..config.constants import DTOR
+from ..config.observation_categories import ObservationCategories
 
 if TYPE_CHECKING:
     from ..targets import PlanEntry
@@ -61,6 +64,49 @@ class _SlewSegment(NamedTuple):
     end_quat: npt.NDArray[np.float64]
 
 
+def _mounted_cones_in_reference_frame(
+    tree: rust_ephem.ConstraintConfig, frame: SpacecraftFrame
+) -> rust_ephem.ConstraintConfig | None:
+    """A slew tree with its boresight offsets written in the reference frame.
+
+    Each offset must be around a tree that does not depend on the roll (a
+    cone about the mounted axis): only the direction of that axis matters,
+    and it is rotated from the declared body frame into the canonical one.
+    Returns None where the tree holds anything else that depends on the
+    roll, which cannot be moved this way.
+    """
+    if isinstance(tree, rust_ephem.constraints.BoresightOffsetConstraint):
+        inner = tree.constraint
+        if Constraint._tree_contains(inner, Constraint._is_roll_dependent_node):
+            return None
+        pitch, yaw = np.deg2rad(tree.pitch_deg), np.deg2rad(tree.yaw_deg)
+        axis_body = np.array(
+            [np.cos(pitch) * np.cos(yaw), np.cos(pitch) * np.sin(yaw), -np.sin(pitch)]
+        )
+        axis = np.asarray(frame.body_from_canonical, dtype=float).T @ axis_body
+        roll_deg, pitch_deg, yaw_deg = normal_to_boresight_offset_euler_deg(axis)
+        if max(abs(pitch_deg), abs(yaw_deg)) < ATTITUDE_TOLERANCE_DEG:
+            return inner
+        return inner.boresight_offset(
+            roll_deg=roll_deg, pitch_deg=pitch_deg, yaw_deg=yaw_deg
+        )
+    if not Constraint._tree_contains(tree, Constraint._is_roll_dependent_node):
+        return tree
+    members = getattr(tree, "constraints", None)
+    if members is not None:
+        moved = [_mounted_cones_in_reference_frame(m, frame) for m in members]
+        if any(m is None for m in moved):
+            return None
+        return tree.model_copy(update={"constraints": moved})
+    nested = getattr(tree, "constraint", None)
+    if nested is not None:
+        moved_nested = _mounted_cones_in_reference_frame(nested, frame)
+        if moved_nested is None:
+            return None
+        return tree.model_copy(update={"constraint": moved_nested})
+    return None
+
+
 class Slew(BaseModel):
     """Class defines a Spacecraft Slew. Calculates slew time and slew path.
 
@@ -86,6 +132,13 @@ class Slew(BaseModel):
     endroll: float = 0.0
     slewtime: float = 0.0
     slewdist: float = 0.0
+    sun_vector_change_deg: float = 0.0
+    """How far the Sun's direction moves in the body frame between the
+    start and end attitudes, in degrees; computed with a thermal settling
+    table, zero without one."""
+    settle_seconds: float | None = None
+    """The settle the slew's time includes, from the thermal settling table
+    or the ACS's ``settle_time``; None until the time is calculated."""
     slewpath: tuple[list[float], list[float]] = Field(default_factory=lambda: ([], []))
     obstype: ObsType = ObsType.PPT
     obsid: int = 0
@@ -248,6 +301,33 @@ class Slew(BaseModel):
         """Return roll angle at the given time during the slew."""
         return self.slew_roll(utime)
 
+    def sun_vector_change(self) -> float:
+        """The angle between the Sun's directions in the body frame at the
+        start and end attitudes, in degrees, with the Sun where it is at the
+        slew's start."""
+        assert self.ephem is not None, "Ephemeris must be set for the Sun vector"
+        return sun_vector_change_deg(
+            self.ephem,
+            float(self.slewstart),
+            (self.startra, self.startdec, self.startroll),
+            (self.endra, self.enddec, self.endroll),
+        )
+
+    def _thermal_settling_table(self) -> list[ThermalSettlingStep]:
+        """The thermal settling steps that apply to this slew: none without
+        a table, for a test double's configuration, or for a slew into an
+        observation whose category skips the thermal settle."""
+        acs = self.acs_config
+        table = getattr(acs, "thermal_settling", None)
+        if not isinstance(table, list) or not table:
+            return []
+        categories = getattr(self.config, "observation_categories", None)
+        if isinstance(
+            categories, ObservationCategories
+        ) and categories.skips_thermal_settling(int(self.obsid)):
+            return []
+        return table
+
     def attitude(self, utime: float) -> tuple[float, float, float]:
         """Return the complete executed attitude from one trajectory evaluation."""
         if self._slew_segments:
@@ -262,7 +342,10 @@ class Slew(BaseModel):
         return ra, dec, self.slew_roll(utime)
 
     def attitudes(self, times: Sequence[float]) -> list[tuple[float, float, float]]:
-        """The attitude at each of ``times`` along a direct quaternion slew."""
+        """The attitude at each of ``times``, as :meth:`attitude` gives it,
+        interpolated together along a direct quaternion slew: a battery
+        ledger samples a slew at every step of its path, and one evaluation
+        per step costs more than the interpolation."""
         if len(self._slew_segments) != 1 or self.slewdist <= 0:
             return [self.attitude(float(utime)) for utime in times]
         segment = self._slew_segments[0]
@@ -432,25 +515,35 @@ class Slew(BaseModel):
         if not all(
             np.isfinite(value) and value > 0.0
             for value in (slowest.max_slew_rate, slowest.slew_acceleration)
-        ) or not (np.isfinite(slowest.settle_time) and slowest.settle_time >= 0.0):
+        ) or not (
+            np.isfinite(slowest.max_settle_seconds)
+            and slowest.max_settle_seconds >= 0.0
+        ):
             raise ValueError("Cannot bound slew duration with invalid kinematic limits")
         # Directional floating-point arithmetic can cross an integer boundary
         # before execution rounds up; reserve that extra second as well.
         return (
             scheduled_slew_time(
-                segments * slowest.motion_time(180.0) + slowest.settle_time
+                segments * slowest.motion_time(180.0) + slowest.max_settle_seconds
             )
             + 1
         )
 
-    def calc_slewtime(self) -> float:
+    def calc_slewtime(self, sample_path: bool = True) -> float:
         """Calculate time to slew between 2 coordinates, given in degrees.
 
         Uses the AttitudeControlSystem configuration for accurate slew time
         calculation with bang-bang control profile.
+
+        Without ``sample_path`` a quaternion slew's RA/Dec/roll samples are
+        not worked out, for a caller that wants the slew's time alone: the
+        time comes from the slew's distance and axis, not from its samples.
         """
         # Calculate slew distance along great circle path
-        self.predict_slew()
+        if sample_path:
+            self.predict_slew()
+        else:
+            self.predict_slew(sample_path=False)
         if (
             self.acs_config is not None
             and self.acs_config.slew_algorithm == SlewAlgorithm.CONSTRAINT_AVOIDING
@@ -464,30 +557,68 @@ class Slew(BaseModel):
             raise ValueError(
                 f"Invalid slew distance: {distance} (start={self.startra},{self.startdec} end={self.endra},{self.enddec})"
             )
+        return self._time_along_path()
 
+    def retime(self, slewstart: float) -> float:
+        """Time the slew again from ``slewstart`` along the path it has.
+
+        A quaternion slew's path does not depend on when it starts; its
+        settle does, where a thermal settling table follows the Sun. A
+        scheduler trying many starts for the same pair of attitudes
+        predicts the path once and retimes it for each start, which gives
+        the slew ``calc_slewtime`` would from that start.
+        """
+        self.slewrequest = slewstart
+        self.slewstart = slewstart
+        return self._time_along_path()
+
+    def _time_along_path(self) -> float:
+        """The slew's settle and duration from its predicted path and its start."""
+        distance = self.slewdist
         # Calculate slew time using AttitudeControlSystem
         assert self.acs_config is not None, (
             "ACS config must be set to calculate slew time"
         )
         limits = self.motion_limits
+        # The settle depends on how far the slew moves the Sun in the body
+        # frame when a thermal settling table is configured. A test double's
+        # configuration has no table.
+        acs = limits
+        table = self._thermal_settling_table()
+        self.sun_vector_change_deg = self.sun_vector_change() if table else 0.0
+        if distance <= 0.0:
+            self.settle_seconds = 0.0
+        elif table:
+            self.settle_seconds = acs.settle_seconds(self.sun_vector_change_deg)
+        elif isinstance(acs.settle_time, (int, float)):
+            self.settle_seconds = float(acs.settle_time)
+        else:
+            # A test double's configuration: the executor uses its limits.
+            self.settle_seconds = None
         if len(self._slew_segments) > 1:
             if distance <= 0.0:
                 self.slewtime = 0
             else:
                 motion_time = sum(
-                    limits.motion_time(segment.distance_deg, segment.axis_body)
+                    acs.motion_time(segment.distance_deg, segment.axis_body)
                     for segment in self._slew_segments
                 )
-                self.slewtime = scheduled_slew_time(motion_time + limits.settle_time)
+                self.slewtime = scheduled_slew_time(motion_time + self.settle_seconds)
+        elif table:
+            self.slewtime = scheduled_slew_time(
+                acs.slew_time(
+                    distance, self._rotation_axis_body, self.sun_vector_change_deg
+                )
+            )
         else:
             self.slewtime = scheduled_slew_time(
-                limits.slew_time(distance, self._rotation_axis_body)
+                acs.slew_time(distance, self._rotation_axis_body)
             )
 
         self.slewend = self.slewstart + self.slewtime
         return self.slewtime
 
-    def predict_slew(self) -> None:
+    def predict_slew(self, sample_path: bool = True) -> None:
         """Compute slew distance and path according to the configured algorithm.
 
         QUATERNION (default):
@@ -512,22 +643,23 @@ class Slew(BaseModel):
         if self.acs_config.slew_algorithm == SlewAlgorithm.CONSTRAINT_AVOIDING:
             self._predict_slew_constraint_avoiding(steps)
         else:
-            self._predict_slew_quaternion(steps)
+            self._predict_slew_quaternion(steps, sample_path)
 
-    def _predict_slew_quaternion(self, steps: int) -> None:
+    def _predict_slew_quaternion(self, steps: int, sample_path: bool = True) -> None:
         """Compute slew path via full quaternion SLERP."""
 
-        ras, decs, rolls = quaternion_slew_path(
-            self.startra,
-            self.startdec,
-            self.startroll,
-            self.endra,
-            self.enddec,
-            self.endroll,
-            steps=steps,
-        )
-        self.slewpath = (ras, decs)
-        self._quat_roll_path = rolls
+        if sample_path:
+            ras, decs, rolls = quaternion_slew_path(
+                self.startra,
+                self.startdec,
+                self.startroll,
+                self.endra,
+                self.enddec,
+                self.endroll,
+                steps=steps,
+            )
+            self.slewpath = (ras, decs)
+            self._quat_roll_path = rolls
 
         self.slewdist, rotation_axis_body = quaternion_attitude_delta(
             self.startra,
@@ -706,11 +838,15 @@ class Slew(BaseModel):
         self.slewdist = attitude_total
 
     def _predict_in_reference_frame(self, steps: int) -> bool:
-        """Route unmounted slew cones about the declared reference boresight.
+        """Route slew cones about the declared reference boresight.
 
         Waypoint selection and roll interpolation use that reference frame;
         execution and per-axis kinematics retain physical body quaternions.
-        Explicit hardware offsets remain in body coordinates.
+        A cone mounted on a body axis (a boresight offset around a tree that
+        does not depend on the roll) is routed there too, with its axis
+        written in the reference frame, so the detour is the one the
+        canonical configuration takes. A tree with any other mounted
+        hardware keeps the body-coordinate path.
         """
         frame = getattr(getattr(self.config, "spacecraft_bus", None), "frame", None)
         if not isinstance(frame, SpacecraftFrame) or frame.is_identity:
@@ -739,7 +875,9 @@ class Slew(BaseModel):
                     c.ground_contact_constraint,
                 ]
             )
-        if tree is None or Constraint._contains_boresight_offset(tree):
+        if tree is not None:
+            tree = _mounted_cones_in_reference_frame(tree, frame)
+        if tree is None:
             return False
         rotation = np.asarray(frame.quaternion_wxyz)
         inverse = rotation.copy()

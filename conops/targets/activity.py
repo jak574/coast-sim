@@ -14,11 +14,18 @@ activity entries.
 from __future__ import annotations
 
 from collections.abc import Sequence
-from datetime import datetime
+from datetime import datetime, timezone
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    field_serializer,
+    field_validator,
+    model_validator,
+)
 
-from ..common import ACSMode, ObsType
+from ..common import ACSMode, ObsType, unixtime_from
 from ..config import ActivityAttitude, MissionConfig
 from .plan_entry import PlanEntry
 
@@ -29,7 +36,10 @@ CHARGE_OBSID = 999000
 lie below the synthetic ones."""
 DESATURATION_OBSID = 997000
 """Obsids given to the thruster dumps dispatch calls for, in order."""
-DUMP_WAIT_OBSID = 996000
+SAFE_HOLD_OBSID = 996000
+"""Obsids given to the holds a planner reserves at a safe attitude after an
+entry whose own attitude cannot be held until the next one, in order."""
+DUMP_WAIT_OBSID = 995000
 """Obsids given to the holds a planner reserves before a thruster dump that
 has to wait for its firing attitude, in the order of the dumps. They lie
 below the dumps' own, so the two never meet however many dumps there are."""
@@ -96,12 +106,80 @@ class ScheduledActivity(BaseModel):
         ),
     )
 
+    for_instrument: str | None = Field(
+        default=None,
+        description=(
+            "The instrument the activity serves, such as the one a "
+            "calibration is for. With skip_if_unused_seconds, the activity is "
+            "skipped where that instrument is not observing around it"
+        ),
+    )
+    skip_if_unused_seconds: float | None = Field(
+        default=None,
+        gt=0.0,
+        allow_inf_nan=False,
+        description=(
+            "Skip the activity where its start falls in a stretch of at least "
+            "this many seconds in which for_instrument observes nothing. The "
+            "stretch counted is the one known when the activity is decided: "
+            "from the instrument's last observation to the end of a "
+            "consecutive group under way that does not use it. None: the "
+            "activity is always held"
+        ),
+    )
+
+    parallel_lead_seconds: float | None = Field(
+        default=None,
+        gt=0.0,
+        allow_inf_nan=False,
+        description=(
+            "Lets the activity be taken beside an observation instead of as "
+            "a block of its own, from this many seconds before its start: "
+            "while another instrument observes, for_instrument is in a "
+            "non-observing mode and the spacecraft is settled, for_instrument "
+            "is put in the activity's mode and the time counts toward the "
+            "activity. The mode must be one of for_instrument's internal "
+            "modes, such as a calibration behind a closed shutter. Whatever "
+            "is not done when the block begins (at the activity's start, or "
+            "later where it slides) is held as the block, shortened by what "
+            "was done; an activity done in full holds no block. Dispatch applies it; the planners reserve the whole "
+            "block. None: the activity is always a block of its own"
+        ),
+    )
+    settled_seconds: float = Field(
+        default=0.0,
+        ge=0.0,
+        allow_inf_nan=False,
+        description=(
+            "For a parallel activity: how long the spacecraft must have been "
+            "at rest since the last slew that moved the Sun's direction in "
+            "the body frame by at least settled_sun_vector_change_deg, "
+            "before the activity is taken beside an observation. 0: once the "
+            "host observation is collecting, after its own settle"
+        ),
+    )
+    settled_sun_vector_change_deg: float = Field(
+        default=0.0,
+        ge=0.0,
+        allow_inf_nan=False,
+        description=(
+            "The smallest change of the body-frame Sun direction a slew "
+            "makes for settled_seconds to be counted from it; 0: every slew. "
+            "The change is recorded on a slew only with the ACS's thermal "
+            "settling table"
+        ),
+    )
+
     @field_validator("begin", mode="before")
     @classmethod
-    def _begin_as_unix(cls, value: float | datetime) -> float:
+    def _begin_as_unix(cls, value: float | int | str | datetime) -> float:
         if isinstance(value, datetime):
             return value.timestamp()
-        return float(value)
+        return unixtime_from(value)
+
+    @field_serializer("begin", when_used="json")
+    def _serialize_begin(self, v: float) -> str:
+        return datetime.fromtimestamp(v, tz=timezone.utc).isoformat()
 
     @model_validator(mode="after")
     def _fixed_does_not_slide(self) -> ScheduledActivity:
@@ -111,7 +189,81 @@ class ScheduledActivity(BaseModel):
             raise ValueError("a safe hold cannot also be a desaturation")
         if self.fixed and self.slide_seconds > 0.0:
             raise ValueError("a fixed activity begins at its start and cannot slide")
+        if self.skip_if_unused_seconds is not None and self.for_instrument is None:
+            raise ValueError("skip_if_unused_seconds needs for_instrument")
+        if self.for_instrument is not None and not (self.skippable or self.parallel):
+            raise ValueError(
+                "for_instrument is given with skip_if_unused_seconds or "
+                "parallel_lead_seconds"
+            )
+        if self.parallel:
+            if self.for_instrument is None:
+                raise ValueError("a parallel activity names for_instrument")
+            if self.for_instrument not in self.instrument_modes:
+                raise ValueError(
+                    "a parallel activity names the mode for_instrument is in"
+                )
+            if self.desaturation or self.safe_hold:
+                raise ValueError(
+                    "a thruster dump or a safe hold cannot be taken in parallel"
+                )
+            if self.attitude.kind != "inherited":
+                raise ValueError(
+                    "a parallel activity holds the attitude it finds (inherited)"
+                )
+        elif self.settled_seconds or self.settled_sun_vector_change_deg:
+            raise ValueError(
+                "settled_seconds and settled_sun_vector_change_deg apply to a "
+                "parallel activity"
+            )
+        if self.skip_if_unused_seconds is not None and (
+            self.desaturation or self.safe_hold
+        ):
+            raise ValueError("a thruster dump or a safe hold cannot be skipped")
         return self
+
+    @property
+    def parallel(self) -> bool:
+        """Whether the activity may be taken beside an observation."""
+        return self.parallel_lead_seconds is not None
+
+    @property
+    def parallel_from(self) -> float:
+        """The earliest the activity may be taken beside an observation."""
+        return self.begin - (self.parallel_lead_seconds or 0.0)
+
+    @property
+    def parallel_mode(self) -> dict[str, str]:
+        """The mode a parallel activity puts its instrument in, by name."""
+        if self.for_instrument is None:
+            return {}
+        return {self.for_instrument: self.instrument_modes[self.for_instrument]}
+
+    @property
+    def skippable(self) -> bool:
+        """Whether the activity may be skipped while its instrument is unused."""
+        return self.skip_if_unused_seconds is not None
+
+    def skipped_in(self, unused_from: float, unused_to: float) -> bool:
+        """Whether the activity is skipped, its instrument being known to
+        observe nothing from ``unused_from`` to ``unused_to``: its start is
+        inside that stretch and the stretch is long enough."""
+        if self.skip_if_unused_seconds is None:
+            return False
+        return (
+            unused_from <= self.begin <= unused_to
+            and unused_to - unused_from >= self.skip_if_unused_seconds
+        )
+
+    @property
+    def hold_mode(self) -> ACSMode:
+        return (
+            ACSMode.SAFE
+            if self.safe_hold
+            else ACSMode.DESAT
+            if self.desaturation
+            else ACSMode.ACTIVITY
+        )
 
     @property
     def end(self) -> float:
@@ -126,15 +278,13 @@ class ScheduledActivity(BaseModel):
     def slides(self) -> bool:
         return self.slide_seconds > 0.0
 
-    @property
-    def hold_mode(self) -> ACSMode:
-        """The ACS mode during the stationary part of this activity."""
-        if self.safe_hold:
-            return ACSMode.SAFE
-        return ACSMode.DESAT if self.desaturation else ACSMode.ACTIVITY
-
     def hold_start_for_run(self, run_begin: float) -> float:
-        """Start assumed by an independent run without prior execution state."""
+        """Start assumed by an independent run without prior execution state.
+
+        A still-open slide window can start a whole hold within this run.
+        After the window closes, resume from the latest permitted start;
+        a fixed activity has only its nominal start.
+        """
         return max(self.begin, min(run_begin, self.latest_start))
 
     def plan_entry(
@@ -174,6 +324,29 @@ class ScheduledActivity(BaseModel):
         return entry
 
 
+def uses_instrument(item: object, instrument: str) -> bool:
+    """Whether a request or a plan entry observes with ``instrument``: it
+    names the instrument, or a step of its observation sequence does."""
+    if getattr(item, "instrument_name", None) == instrument:
+        return True
+    sequence = getattr(item, "sequence", None)
+    steps = getattr(sequence, "steps", None)
+    return isinstance(steps, list) and any(
+        getattr(step, "instrument_name", None) == instrument for step in steps
+    )
+
+
+def visit_seconds(target: object) -> float:
+    """How long the science a request still has to collect takes, at the
+    least: the science and calibration of a sequence visit, else the
+    exposure it has left."""
+    sequence = getattr(target, "sequence", None)
+    if sequence is not None:
+        return float(sequence.science_seconds) + float(sequence.calibration_seconds)
+    left = getattr(target, "exptime", None)
+    return float(left) if isinstance(left, (int, float)) else 0.0
+
+
 def assign_obsids(
     activities: Sequence[ScheduledActivity],
 ) -> list[ScheduledActivity]:
@@ -201,11 +374,18 @@ def periodic_activities(
     slide_seconds: float = 0.0,
     attitude: ActivityAttitude | None = None,
     safe_hold: bool = False,
+    for_instrument: str | None = None,
+    skip_if_unused_seconds: float | None = None,
+    parallel_lead_seconds: float | None = None,
+    settled_seconds: float = 0.0,
+    settled_sun_vector_change_deg: float = 0.0,
 ) -> list[ScheduledActivity]:
     """Activities named ``name`` every ``interval_seconds`` from ``first``,
     each ``duration_seconds`` long, ``count`` of them or as many as begin by
-    ``until``; the instrument modes, data, ``fixed`` and ``slide_seconds``
-    apply to each. A campaign's twice-daily calibration is one call."""
+    ``until``; the instrument modes, data, ``fixed``, ``slide_seconds`` and
+    the skip rule (``for_instrument``, ``skip_if_unused_seconds``) and the
+    parallel rule (``parallel_lead_seconds`` and the settled condition) apply
+    to each. A campaign's twice-daily calibration is one call."""
     if interval_seconds <= 0.0:
         raise ValueError("interval_seconds must be positive")
     if (count is None) == (until is None):
@@ -228,6 +408,11 @@ def periodic_activities(
                 slide_seconds=slide_seconds,
                 attitude=attitude or ActivityAttitude(),
                 safe_hold=safe_hold,
+                for_instrument=for_instrument,
+                skip_if_unused_seconds=skip_if_unused_seconds,
+                parallel_lead_seconds=parallel_lead_seconds,
+                settled_seconds=settled_seconds,
+                settled_sun_vector_change_deg=settled_sun_vector_change_deg,
             )
         )
         k += 1

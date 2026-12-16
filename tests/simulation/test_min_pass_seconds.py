@@ -10,7 +10,6 @@ from conops.common import AntennaType
 from conops.config import CommunicationsSystem, MissionConfig
 from conops.simulation import PassTimes
 from conops.simulation.contact_schedule import ContactScheduler
-
 from tests.simulation.test_network_contacts import network
 
 # Separate windows of 5, 8 and 20 one-minute steps.

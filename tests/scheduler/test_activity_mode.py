@@ -1,5 +1,4 @@
-"""Scheduled activities are held in ACTIVITY mode, with the IDLE loads and
-constraint scopes unless ACTIVITY is given its own."""
+"""Scheduled holds report their own mode without changing legacy loads or safety."""
 
 from datetime import timedelta
 
@@ -26,6 +25,7 @@ from .planning_scenario import BEGIN, MIN, T0, make_config
     "fields,mode",
     [
         ({}, ACSMode.ACTIVITY),
+        ({"safe_hold": True}, ACSMode.SAFE),
         ({"desaturation": True}, ACSMode.DESAT),
     ],
 )

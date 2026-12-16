@@ -1368,6 +1368,7 @@ def test_idle_certificate_reuse_preserves_environmental_torques(
     idle_certificate_scenario,
 ):
     from types import SimpleNamespace
+
     from conops.config.surfaces import Surface, SurfaceModel
 
     sim, _ = idle_certificate_scenario

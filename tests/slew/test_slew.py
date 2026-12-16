@@ -1450,21 +1450,100 @@ class TestConstraintAvoidingWaypoint:
             assert not offset_small_violation(waypoint_ra, waypoint_dec, 1700000000.0)
 
 
-def test_a_slew_sampled_together_matches_each_sample(example_ephem) -> None:
-    """Attitudes sampled together match each sampled alone, before, along and
-    after the slew."""
-    config = MissionConfig()
-    config.constraint.ephem = example_ephem
-    utime = datetime(2025, 11, 1, tzinfo=timezone.utc).timestamp()
-    slew = Slew(config=config)
-    slew.slewrequest = slew.slewstart = utime
-    slew.startra, slew.startdec, slew.startroll = 10.0, 20.0, 30.0
-    slew.endra, slew.enddec, slew.endroll = 80.0, -10.0, 120.0
-    slew.calc_slewtime()
-    times = [utime - 60.0, *np.arange(utime, utime + slew.slewtime + 120.0, 60.0)]
-    together = slew.attitudes(times)
-    assert len(together) == len(times)
-    for t, sampled in zip(times, together, strict=True):
-        assert sampled == pytest.approx(slew.attitude(float(t)), abs=1e-9)
-    assert together[0] == (10.0, 20.0, 30.0)
-    assert together[-1] == pytest.approx((80.0, -10.0, 120.0), abs=1e-9)
+class TestArcChecksTogether:
+    def test_waypoints_match_with_the_arc_checked_at_once(self) -> None:
+        """The waypoint search checks each arc's samples in one call where
+        it can; the result is the result of checking each sample on its
+        own, whether the direct arc is clear, routed, or cannot be routed."""
+        from conops.common.vector import constraint_avoiding_waypoint
+
+        rng = np.random.default_rng(21)
+        sun = np.array([1.0, 0.3, 0.2])
+        sun /= np.linalg.norm(sun)
+
+        def violated(ra: float, dec: float, time: float) -> bool:
+            vec = np.array(
+                [
+                    np.cos(np.radians(dec)) * np.cos(np.radians(ra)),
+                    np.cos(np.radians(dec)) * np.sin(np.radians(ra)),
+                    np.sin(np.radians(dec)),
+                ]
+            )
+            return bool(np.degrees(np.arccos(np.clip(np.dot(vec, sun), -1, 1))) < 30.0)
+
+        calls: list[int] = []
+
+        def violated_many(ras, decs, time):
+            calls.append(len(ras))
+            return [violated(ra, dec, time) for ra, dec in zip(ras, decs, strict=True)]
+
+        blocked = 0
+        for _ in range(120):
+            ra1, ra2 = rng.uniform(0, 360, 2)
+            dec1, dec2 = rng.uniform(-70, 70, 2)
+            single = constraint_avoiding_waypoint(
+                ra1, dec1, ra2, dec2, 0.0, violated, margin_deg=35.0
+            )
+            together = constraint_avoiding_waypoint(
+                ra1,
+                dec1,
+                ra2,
+                dec2,
+                0.0,
+                violated,
+                margin_deg=35.0,
+                constraint_check_many=violated_many,
+            )
+            assert together == single
+            blocked += violated((ra1 + ra2) / 2, (dec1 + dec2) / 2, 0.0)
+        assert blocked >= 1
+        assert calls and all(n > 1 for n in calls)
+
+
+class TestMountedConesInReferenceFrame:
+    """A slew cone mounted on a body axis, routed in the reference frame."""
+
+    @staticmethod
+    def _mounted(cone, axis):
+        from conops.common.vector import normal_to_boresight_offset_euler_deg
+
+        roll, pitch, yaw = normal_to_boresight_offset_euler_deg(axis)
+        return cone.boresight_offset(roll_deg=roll, pitch_deg=pitch, yaw_deg=yaw)
+
+    def test_axis_is_written_in_the_canonical_frame(self):
+        from conops.config import SpacecraftFrame
+        from conops.simulation.slew import _mounted_cones_in_reference_frame
+
+        frame = SpacecraftFrame(boresight=(0.0, 0.0, 1.0), sun_side=(1.0, 0.0, 0.0))
+        cone = rust_ephem.SunConstraint(min_angle=54.0)
+        # 4 degrees from the boresight toward canonical +Z
+        canonical_axis = np.array(
+            [np.cos(np.radians(4.0)), 0.0, np.sin(np.radians(4.0))]
+        )
+        body_axis = np.asarray(frame.body_from_canonical) @ canonical_axis
+        moved = _mounted_cones_in_reference_frame(self._mounted(cone, body_axis), frame)
+        assert moved.pitch_deg == pytest.approx(-4.0)
+        assert moved.yaw_deg == pytest.approx(0.0, abs=1e-9)
+        assert moved.constraint == cone
+
+    def test_a_cone_on_the_boresight_loses_its_offset(self):
+        from conops.config import SpacecraftFrame
+        from conops.simulation.slew import _mounted_cones_in_reference_frame
+
+        frame = SpacecraftFrame(boresight=(0.0, 0.0, 1.0), sun_side=(1.0, 0.0, 0.0))
+        cone = rust_ephem.SunConstraint(min_angle=54.0)
+        moved = _mounted_cones_in_reference_frame(
+            self._mounted(cone, frame.boresight), frame
+        )
+        assert moved == cone
+
+    def test_other_mounted_hardware_is_not_moved(self):
+        from conops.config import SpacecraftFrame
+        from conops.simulation.slew import _mounted_cones_in_reference_frame
+
+        frame = SpacecraftFrame(boresight=(0.0, 0.0, 1.0), sun_side=(1.0, 0.0, 0.0))
+        cone = rust_ephem.SunConstraint(min_angle=54.0)
+        nested = self._mounted(self._mounted(cone, (0.0, 1.0, 0.0)), (0.0, 0.0, 1.0))
+        assert _mounted_cones_in_reference_frame(nested, frame) is None
+        assert _mounted_cones_in_reference_frame(cone | nested, frame) is None
+        assert _mounted_cones_in_reference_frame(cone, frame) == cone

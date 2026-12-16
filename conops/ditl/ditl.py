@@ -232,6 +232,7 @@ class DITL(DITLMixin, DITLStats):
                 self.passes = self.coverage.pass_times
 
         self._reset_stored_momentum_tracker()
+        self._reset_thermal_network()
 
         # Set up ACS ephemeris if not already set
         if self.acs.ephem is None:
@@ -401,6 +402,9 @@ class DITL(DITLMixin, DITLStats):
                     self.solar_panel,
                     observing_constraint_of(mounted_target, self.constraint),
                     drive_state=self.acs.solar_array_drive_state,
+                    max_roll_from_optimum=(
+                        self.config.spacecraft_bus.attitude_control.max_roll_from_optimum_deg
+                    ),
                 )
             else:
                 nominal_roll = optimum_body_roll(
@@ -513,11 +517,19 @@ class DITL(DITLMixin, DITLStats):
                 ),
             )
             drive_angles = self._solar_array_drive_telemetry()
+            radiator_temperatures, node_temperatures, radiator_heat_w = (
+                self._thermal_telemetry(self.utime[i], mode, bus_power, payload_power)
+            )
+            telescope_ra, telescope_dec = self._telescope_line_of_sight(
+                ra, dec, roll, self.ppt
+            )
             hk = Housekeeping(
                 timestamp=datetime.fromtimestamp(self.utime[i], tz=timezone.utc),
                 ra=ra,
                 dec=dec,
                 roll=roll,
+                telescope_ra=telescope_ra,
+                telescope_dec=telescope_dec,
                 roll_offset_deg=roll_offset_deg,
                 acs_mode=mode,
                 collection_seconds=collection_seconds,
@@ -537,6 +549,9 @@ class DITL(DITLMixin, DITLStats):
                 recorder_fill_fraction=self.recorder.get_fill_fraction(),
                 recorder_alert=self.recorder.get_alert_level(),
                 sun_angle_deg=sun_angle_deg,
+                telescope_sun_angle_deg=self._compute_sun_angle(
+                    self.utime[i], telescope_ra, telescope_dec
+                ),
                 for_solid_angle_sr=for_solid_angle_sr,
                 in_eclipse=self.acs.in_eclipse,
                 star_tracker_hard_violations=self.acs.star_tracker_hard_violations,
@@ -552,7 +567,9 @@ class DITL(DITLMixin, DITLStats):
                 else None,
                 radiator_sun_exposure=self.acs.radiator_sun_exposure,
                 radiator_earth_exposure=self.acs.radiator_earth_exposure,
-                radiator_heat_dissipation_w=self.acs.radiator_heat_dissipation_w,
+                radiator_heat_dissipation_w=radiator_heat_w,
+                radiator_temperatures_k=radiator_temperatures,
+                thermal_node_temperatures_k=node_temperatures,
                 sun_body_vector=sun_body_vector,
                 earth_body_vector=earth_body_vector,
                 quat_w=float(_q[0]),
@@ -829,6 +846,22 @@ class DITL(DITLMixin, DITLStats):
             return False
         changed = False
         if (
+            self._active_entry is not None
+            and self._active_entry.safe_hold
+            and self._active_entry.activity_hold_begin is not None
+            and utime >= self._active_entry.activity_hold_begin
+        ):
+            self.acs.begin_safe_hold()
+        if (
+            self._active_entry is not None
+            and entry_obstype(self._active_entry) == ObsType.ACTIVITY
+            and not self._active_entry.safe_hold
+            and not self._active_entry.desaturation
+            and self._active_entry.activity_hold_begin is not None
+            and utime >= self._active_entry.activity_hold_begin
+        ):
+            self.acs.begin_activity_hold()
+        if (
             self._active_pass is not None
             and self.acs.current_pass is None
             and self._active_pass.in_pass(utime)
@@ -917,6 +950,9 @@ class DITL(DITLMixin, DITLStats):
                     self._unload_stored_momentum(utime, entry.obsid)
         else:
             self.acs.cancel_pending_slews(entry.obsid)
+            # The entry may end between ticks. Stop its installed tracking
+            # there, before advancing this tick, so the forecast brake and
+            # the next command use the same physical handoff.
             self.acs.end_science_observation(min(float(entry.end), utime))
         self._active_entry = None
 
@@ -960,6 +996,14 @@ class DITL(DITLMixin, DITLStats):
             entry.activity_hold_begin = float(entry.begin) + entry.slewtime
         if entry.activity_hold_end is None:
             entry.activity_hold_end = float(entry.end)
+        if entry.safe_hold and utime >= entry.activity_hold_begin:
+            self.acs.begin_safe_hold()
+        if (
+            not entry.safe_hold
+            and not entry.desaturation
+            and utime >= entry.activity_hold_begin
+        ):
+            self.acs.begin_activity_hold()
         resumed = entry.activity_resumed or entry.activity_hold_begin < max(
             float(entry.begin), self.ustart
         )
@@ -995,6 +1039,7 @@ class DITL(DITLMixin, DITLStats):
         mounted = entry.uses_mounted_attitude()
         if instrument_roll == -1.0:
             telescope = entry.science_telescope()
+            band = self.config.spacecraft_bus.attitude_control.max_roll_from_optimum_deg
             instrument_roll = (
                 optimum_instrument_roll(
                     entry.ra,
@@ -1005,6 +1050,7 @@ class DITL(DITLMixin, DITLStats):
                     self.solar_panel,
                     observing_constraint_of(entry, self.constraint),
                     drive_state=self.acs.solar_array_drive_state,
+                    max_roll_from_optimum=band,
                 )
                 if telescope is not None
                 else optimum_body_roll(
@@ -1015,6 +1061,7 @@ class DITL(DITLMixin, DITLStats):
                     self.solar_panel,
                     observing_constraint_of(entry, self.constraint),
                     drive_state=self.acs.solar_array_drive_state,
+                    max_roll_from_optimum=band,
                 )
             )
             entry.roll = instrument_roll

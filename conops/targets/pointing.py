@@ -18,7 +18,11 @@ from .merit import MeritBreakdown
 from .plan_entry import PlanEntry
 from .sequence import ObservationSequence
 from .track import TrackPoint, body_track
-from .visits import VisitWindow
+from .visits import VisitSeries, VisitWindow
+
+# How long the first window of a visit series stays open where neither its
+# deadline nor the target's visibility bounds it.
+_SERIES_OPEN_SECONDS = 10 * 365.25 * 86400.0
 
 
 class Pointing(PlanEntry):
@@ -94,6 +98,24 @@ class Pointing(PlanEntry):
             "for a target observed whenever it ranks highest"
         ),
     )
+    visit_series: VisitSeries | None = Field(
+        default=None,
+        exclude_if=lambda v: v is None,
+        description=(
+            "Visits a fixed interval apart whose first visit the scheduler "
+            "places: once the first visit begins, the later visits are due at "
+            "that interval from it and become this target's visit_windows. "
+            "Not with visit_windows of its own, earliest_start or deadline"
+        ),
+    )
+    series_anchor: float | None = Field(
+        default=None,
+        exclude_if=lambda v: v is None,
+        description=(
+            "Run state: when the first visit of visit_series began collecting "
+            "(Unix seconds); None until it has"
+        ),
+    )
     roll_deg: float | None = Field(
         default=None,
         exclude_if=lambda v: v is None,
@@ -117,6 +139,11 @@ class Pointing(PlanEntry):
     _visit_seconds: dict[int, float] = PrivateAttr(default_factory=dict)
     _visit_attempt_seconds: dict[int, float] = PrivateAttr(default_factory=dict)
     _collecting_visit: int | None = PrivateAttr(default=None)
+    _later_visits_planned: bool = PrivateAttr(default=False)
+    """Whether a plan being built has given the later visits of a series
+    that has not begun their windows (see :meth:`plan_later_visits`)."""
+    _window_before_plan: VisitWindow | None = PrivateAttr(default=None)
+    """The first window of the series as it was before that."""
     _visit_parent: "Pointing | None" = PrivateAttr(default=None)
 
     @field_validator("deadline", "earliest_start", mode="before")
@@ -165,6 +192,33 @@ class Pointing(PlanEntry):
         return self
 
     @model_validator(mode="after")
+    def _series_sets_the_visits(self) -> "Pointing":
+        """A target with a visit series is visited ``count`` times, each visit
+        whole. Its first window is opened when a run first offers it (see
+        :meth:`open_series`); the others when the first visit begins."""
+        series = self.visit_series
+        if series is None:
+            return self
+        if self.earliest_start is not None or self.deadline is not None:
+            raise ValueError(
+                "visit_series bounds its first visit with its own earliest_start "
+                "and deadline; the target's cannot be set with it"
+            )
+        if (
+            self.series_anchor is None
+            and len(self.visit_windows) > 1
+            and not getattr(self, "_later_visits_planned", False)
+        ):
+            raise ValueError(
+                "visit_series gives the visit windows; they cannot be set with it"
+            )
+        if self.sequence is None:
+            self.ss_min = self.ss_max
+        if self.exptime is None:
+            self.exptime = series.count * self.per_visit_seconds
+        return self
+
+    @model_validator(mode="after")
     def _windows_set_the_visits(self) -> "Pointing":
         """A target with visit windows is visited once per window, each visit
         whole: a plain pointing's snapshot is its ``ss_max``, and its
@@ -189,6 +243,91 @@ class Pointing(PlanEntry):
         if self.exptime is None:
             self.exptime = self.visits * self.per_visit_seconds
         return self
+
+    @property
+    def visits_wanted(self) -> int:
+        """How many windowed visits the target has in all: its windows, or
+        the visits of its series while the later windows are not yet set."""
+        if self.visit_series is not None:
+            return max(self.visit_series.count, len(self.visit_windows))
+        return len(self.visit_windows)
+
+    def open_series(self, utime: float) -> None:
+        """Open the first window of an unanchored visit series at ``utime``:
+        the next span in which the first visit can begin with every later
+        visit visible in its own window. Left as it is while that window is
+        still open; without visibility, the series' own bounds."""
+        series = self.visit_series
+        if series is None or self.series_anchor is not None:
+            return
+        if self.visit_windows and self.visit_windows[0].deadline >= utime:
+            return
+        visible = getattr(self, "windows", None)
+        lo = utime if series.earliest_start is None else series.earliest_start
+        hi = lo + _SERIES_OPEN_SECONDS if series.deadline is None else series.deadline
+        span: tuple[float, float] | None = (max(lo, utime), hi)
+        if visible:
+            spans = series.first_visit_spans(
+                [(float(w[0]), float(w[1])) for w in visible], self.per_visit_seconds
+            )
+            span = next(((max(a, utime), b) for a, b in spans if b >= utime), None)
+        if span is None or span[1] < span[0]:
+            # No first visit can be followed by the rest: the series is not
+            # offered, and its window is one that has already closed.
+            self.visit_windows = [VisitWindow(start=utime - 1.0, deadline=utime - 1.0)]
+            return
+        self.visit_windows = [VisitWindow(start=span[0], deadline=span[1])]
+
+    def plan_later_visits(self, began: float, before: float) -> int:
+        """Give the later visits of a series that has not begun the windows
+        they would have were its first visit to begin collecting at
+        ``began``, for a plan that places that visit: those that open
+        before ``before``. The series is not anchored; the windows stand
+        until :meth:`forget_planned_visits`, or until the first visit is
+        flown and sets them. Returns how many windows it gave."""
+        series = self.visit_series
+        if series is None or self.series_anchor is not None or not self.visit_windows:
+            return 0
+        later = [
+            window for window in series.later_windows(began) if window.start < before
+        ]
+        first = self.visit_windows[0]
+        self._later_visits_planned = True
+        self._window_before_plan = first
+        self.visit_windows = [
+            # As when the series is anchored: the first visit begins within
+            # the slack of when the plan has it begin.
+            VisitWindow(
+                start=min(first.start, began), deadline=began + series.slack_seconds
+            ),
+            *later,
+        ]
+        return len(later)
+
+    def forget_planned_visits(self) -> None:
+        """Take back the windows :meth:`plan_later_visits` gave."""
+        if (
+            self._later_visits_planned
+            and self.series_anchor is None
+            and self._window_before_plan is not None
+        ):
+            self.visit_windows = [self._window_before_plan]
+        self._later_visits_planned = False
+        self._window_before_plan = None
+
+    def _anchor_series(self, began: float) -> None:
+        """Fix the later windows of the series from a first visit whose
+        collection began at ``began``."""
+        series = self.visit_series
+        assert series is not None
+        self.series_anchor = began
+        first = self.visit_windows[0] if self.visit_windows else None
+        start = began if first is None else min(first.start, began)
+        self.visit_windows = [
+            # The first visit may be taken again, whole, within the slack.
+            VisitWindow(start=start, deadline=began + series.slack_seconds),
+            *series.later_windows(began),
+        ]
 
     @property
     def per_visit_seconds(self) -> float:
@@ -329,6 +468,8 @@ class Pointing(PlanEntry):
                 if visit is not None and 0 <= visit < len(self.visit_windows)
                 else self.visit_index_at(utime - seconds)
             )
+            if index == 0 and self.visit_series and self.series_anchor is None:
+                self._anchor_series(utime - seconds)
             if index is not None:
                 self._collecting_visit = index
                 self._visit_seconds[index] = (
@@ -343,7 +484,7 @@ class Pointing(PlanEntry):
     def _exposure_is_the_visits_left(self) -> None:
         """A windowed target's exposure is the science of the whole visits
         still to take, whatever a visit cut short collected."""
-        left = len(self.visit_windows) - len(self._visits_done)
+        left = self.visits_wanted - len(self._visits_done)
         self.exptime = self.per_visit_seconds * max(0, left)
 
     def record_calibration(self, utime: float, seconds: float) -> None:
@@ -351,24 +492,41 @@ class Pointing(PlanEntry):
         if self._visit_parent is not None:
             self._visit_parent.record_calibration(utime, seconds)
 
-    def record_interruption(self, utime: float, *, visit: int | None = None) -> None:
+    def record_interruption(
+        self,
+        utime: float,
+        *,
+        began: float | None = None,
+        visit: int | None = None,
+    ) -> None:
         """A visit cut short is taken again, whole, while its window is
         open: the window counts as visited only once one attempt has
         collected a whole visit's science in it, uninterrupted. The science
         every attempt collected still counts. Follow the visit credited by
         collection, including when it runs past the next window's opening.
 
-        ``visit`` is the visit flown where the caller knows it (a visit
-        copy knows its own): an attempt cut before it collected anything
-        leaves every earlier visit as it was."""
-        super().record_interruption(utime)
-        flown = visit if visit is not None else self.visit
+        ``began`` is when the observation that was cut began. Where the
+        target has collected nothing since then, the cut observation
+        collected nothing, and the visit last credited belongs to an
+        earlier observation that was not cut: it stays as it is.
+
+        ``visit`` is the visit the cut observation flew, where the caller
+        knows it. Where the visit last credited is a different one, it
+        belongs to an earlier observation and stays as it is."""
+        collected_before = (
+            began is not None
+            and self._last_collection_time is not None
+            and self._last_collection_time <= began
+        )
+        super().record_interruption(utime, began=began, visit=visit)
         if self._visit_parent is not None:
-            self._visit_parent.record_interruption(utime, visit=flown)
+            self._visit_parent.record_interruption(utime, began=began, visit=visit)
         if self.visit_windows:
-            index = self._collecting_visit
-            self.end_visit_attempt()
-            if index is not None and (flown is None or flown == index):
+            index = None if collected_before else self._collecting_visit
+            if visit is not None and index != visit:
+                index = None
+            self._collecting_visit = None
+            if index is not None:
                 attempt = self._visit_attempt_seconds.pop(index, 0.0)
                 if attempt < self.per_visit_seconds - 1e-6:
                     self._visits_done.discard(index)
@@ -635,7 +793,7 @@ class Pointing(PlanEntry):
             # One visit per window, and every window has had its whole
             # visit; a visit cut short and taken again collects more than
             # the exposure, which does not end the target early.
-            if len(self._visits_done) >= len(self.visit_windows):
+            if len(self._visits_done) >= self.visits_wanted:
                 self._done = True
             return self._done
         if self.exptime is not None and self.exptime <= 0:
@@ -657,9 +815,12 @@ class Pointing(PlanEntry):
         self.collection_limit = None
         self._visits_done = set()
         self._visit_seconds = {}
-        self._visit_attempt_seconds = {}  # Retries must start with no prior progress.
+        self._visit_attempt_seconds = {}
         self._collecting_visit = None
         self.visit = None
+        if self.visit_series is not None:
+            self.series_anchor = None
+            self.visit_windows = []
         self.begin = 0
         self.end = 0
         self.slewtime = 0
@@ -750,8 +911,8 @@ class MovingPointing(Pointing):
         begin: float | int | str | datetime,
         end: float | int | str | datetime,
     ) -> list[list[float]]:
-        """As :meth:`PlanEntry.visibility_in`, after the body's track is looked
-        up when none was given."""
+        """As :meth:`PlanEntry.visibility_in`, after the body's track is
+        looked up when none was given."""
         if not self.track and self.body is not None:
             self.fetch_track()
         return super().visibility_in(begin, end)

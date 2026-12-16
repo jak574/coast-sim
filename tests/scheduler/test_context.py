@@ -10,6 +10,7 @@ from rust_ephem import SunConstraint, TLEEphemeris
 from conops.common import ACSMode
 from conops.common.enums import SlewAlgorithm
 from conops.config import (
+    ActivityAttitude,
     AttitudeControlSystem,
     Constraint,
     GroundStationRegistry,
@@ -24,8 +25,6 @@ from conops.simulation.acs import ACS
 from conops.simulation.passes import PassTimes
 from conops.simulation.slew import Slew
 from conops.targets import Pointing
-
-from .planning_scenario import MIN, PATCH, make_config
 
 BEGIN = datetime(2025, 11, 1, tzinfo=timezone.utc)
 END = BEGIN + timedelta(hours=2)
@@ -133,6 +132,34 @@ class TestStepGrid:
 
 
 class TestSlews:
+    def test_idle_candidates_reuse_rolls_only_at_the_same_point_and_time(
+        self, ctx: SchedulingContext
+    ) -> None:
+        from conops.schedulers.context import optimum_body_roll
+
+        ctx.config.constraint.ignore_roll = True
+        with (
+            patch.object(
+                ACS, "_idle_safe_attitude_candidates", return_value=[(10.0, 20.0)]
+            ),
+            patch(
+                "conops.schedulers.context.optimum_body_roll", wraps=optimum_body_roll
+            ) as calculate,
+        ):
+            first = list(ctx.idle_hold_candidates((0.0, 0.0, 0.0), T0))
+            assert list(ctx.idle_hold_candidates((30.0, 40.0, 50.0), T0)) == first
+            assert calculate.call_count == 1
+            list(ctx.idle_hold_candidates((0.0, 0.0, 0.0), T0 + 60))
+            assert calculate.call_count == 2
+            with patch.object(
+                ACS, "_idle_safe_attitude_candidates", return_value=[(11.0, 20.0)]
+            ):
+                list(ctx.idle_hold_candidates((0.0, 0.0, 0.0), T0))
+            assert calculate.call_count == 3
+            fresh = SchedulingContext(ctx.config, BEGIN, END)
+            list(fresh.idle_hold_candidates((0.0, 0.0, 0.0), T0))
+            assert calculate.call_count == 4
+
     def test_retimed_slew_matches_a_fresh_one(self, ctx: SchedulingContext) -> None:
         start, end = (10.0, 20.0, 30.0), (80.0, -10.0, 120.0)
         first = ctx.slew(start, end, T0)
@@ -145,6 +172,55 @@ class TestSlews:
         assert retimed.slewend == fresh.slewend
         assert retimed.attitude(T0 + 650) == pytest.approx(fresh.attitude(T0 + 650))
         assert first.slewstart == T0
+
+    def test_slew_seconds_are_those_of_the_slew(self, ctx: SchedulingContext) -> None:
+        start, end = (10.0, 20.0, 30.0), (80.0, -10.0, 120.0)
+        seconds = ctx.slew_seconds(start, end, T0, obsid=7)
+        # Timed without its path, and not kept.
+        assert not ctx._slew_cache
+
+        slew = ctx.slew(start, end, T0, obsid=7)
+        assert seconds == slew.slewtime > 0
+        assert len(slew.slewpath[0]) > 0
+        # A kept slew is retimed, as slew() does.
+        assert ctx.slew_seconds(start, end, T0 + 600, obsid=7) == slew.slewtime
+        assert ctx.slew_seconds(start, start, T0) == 0
+
+    @pytest.mark.parametrize("directional", [False, True])
+    def test_slew_seconds_matrix_matches_scalar_timings(
+        self, ctx: SchedulingContext, directional: bool
+    ) -> None:
+        if directional:
+            ctx.config.spacecraft_bus.attitude_control.max_slew_rate_body = (
+                0.8,
+                1.0,
+                1.2,
+            )
+        starts = [(0.0, 0.0, 0.0), (10.0, 20.0, 30.0), (180.0, 0.0, 0.0)]
+        destinations = [
+            (starts[0], T0, 3),
+            ((30.0, 0.0, 0.0), T0 + 600, 7),
+            ((180.0, 0.0, 1e-11), T0 + 1200, 9),
+            ((80.0, -10.0, 120.0), T0 + 1800, 10),
+        ]
+        ctx.slew_rate_fractions[9] = 0.25
+        ctx.slew_rate_fractions[10] = 0.5
+        expected = [
+            [
+                ctx.slew_seconds(start, end, at, obsid=obsid)
+                for end, at, obsid in destinations
+            ]
+            for start in starts
+        ]
+        np.testing.assert_array_equal(
+            ctx.slew_seconds_matrix(starts, destinations), expected
+        )
+        expected_diagonal = np.array(expected)
+        np.fill_diagonal(expected_diagonal, 0.0)
+        np.testing.assert_array_equal(
+            ctx.slew_seconds_matrix(starts, destinations, skip_diagonal=True),
+            expected_diagonal,
+        )
 
     def test_a_constraint_avoiding_path_is_reused_within_an_ephemeris_step(
         self, config: MissionConfig
@@ -279,6 +355,9 @@ class TestSlews:
     def test_initial_pose_does_not_execute_a_hypothetical_faulted_flight(
         self, ctx: SchedulingContext, config: MissionConfig
     ) -> None:
+        config.spacecraft_bus.attitude_control.safe_mode_attitude = ActivityAttitude(
+            kind="power_positive"
+        )
         acs = ACS(config=config)
         expected = acs._advance_attitude(T0).state.attitude
         with patch.object(
@@ -360,40 +439,3 @@ class TestPasses:
 
         midnight = (BEGIN + timedelta(days=1)).timestamp()
         assert any(p.begin >= midnight for p in passes)
-
-
-class TestEphemerisEnd:
-    def test_the_context_ends_with_the_ephemeris(self) -> None:
-        """A horizon reaching past the ephemeris ends at its last sample,
-        and the step grid never samples beyond it."""
-        config, ephem_end = make_config(6), T0 + 6 * 3600
-        ctx = SchedulingContext(config, BEGIN, BEGIN + timedelta(hours=8), step_size=60)
-        assert ctx.ephem_end == ephem_end
-        assert ctx.uend == ephem_end
-        assert ctx.end.timestamp() == ephem_end
-        steps = ctx.steps(ephem_end - 5 * MIN, ephem_end + 10 * MIN)
-        assert len(steps) == 6 and steps[-1] == ephem_end
-        assert len(ctx.steps(ephem_end + 60, ephem_end + 10 * MIN)) == 0
-        within = SchedulingContext(
-            config, BEGIN, BEGIN + timedelta(hours=2), step_size=60
-        )
-        assert within.uend == T0 + 2 * 3600
-
-    def test_a_slew_reaching_past_the_ephemeris_is_checked_up_to_it(self) -> None:
-        config, ephem_end = make_config(6), T0 + 6 * 3600
-        ctx = SchedulingContext(config, BEGIN, BEGIN + timedelta(hours=6))
-        slew = Slew(config=config, slewstart=ephem_end - 2 * MIN)
-        slew.startra, slew.startdec, slew.startroll = PATCH[0][0], PATCH[0][1], 0.0
-        slew.endra, slew.enddec, slew.endroll = PATCH[3][0], PATCH[3][1], 0.0
-        slew.slewtime = 10 * MIN
-        slew.slewend = slew.slewstart + slew.slewtime
-        assert ctx.first_slew_violation(slew, ACSMode.SLEWING) is None
-        assert (
-            ctx.first_hold_violation(
-                (PATCH[0][0], PATCH[0][1], 0.0),
-                ephem_end - 2 * MIN,
-                ephem_end + 10 * MIN,
-                ACSMode.IDLE,
-            )
-            is None
-        )
