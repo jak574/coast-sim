@@ -57,6 +57,7 @@ from ..simulation.momentum_planning import (
 )
 from ..simulation.passes import Pass, pass_slew_trigger_buffer
 from ..simulation.roll import optimum_body_roll, optimum_instrument_roll
+from ..simulation.safe_hold import holds_power_positive
 from ..simulation.slew import Slew
 from ..targets import (
     DESATURATION_OBSID,
@@ -1445,7 +1446,8 @@ class QueueDITL(DITLMixin, DITLStats):
         changed = False
         self._skip_unused_activities(utime)
         active = self._active_activity
-        if active is not None and self.acs.in_safe_mode:
+        fault_safe = self.acs.in_safe_mode
+        if active is not None and fault_safe:
             self._activity_meets_safe_mode(utime, (ra, dec, roll))
         if active is not None and utime >= self._activity_end:
             self._end_activity(utime)
@@ -1475,10 +1477,12 @@ class QueueDITL(DITLMixin, DITLStats):
             self.acs.begin_activity_hold()
         if self._active_activity is None:
             if self._paused_activity is not None:
+                waiting_for_recharge = not fault_safe and (
+                    self.charging_ppt is not None or self.battery.battery_alert
+                )
                 if (
-                    self.charging_ppt is not None
+                    waiting_for_recharge
                     or self._slew_under_way(utime)
-                    or self.battery.battery_alert
                     or self._gsp_activity_in_progress(utime)
                 ):
                     return changed
@@ -1508,13 +1512,13 @@ class QueueDITL(DITLMixin, DITLStats):
                 due = self._activity_needing_ingress(utime)
             if due is not None:
                 pending_source = due
-                if self.charging_ppt is not None:
+                if not fault_safe and self.charging_ppt is not None:
                     self._defer_activity_for_charging(due, utime)
                     return changed
                 if due.obsid in self._charge_deferred_activities:
-                    if self.battery.battery_alert or self._gsp_activity_in_progress(
-                        utime
-                    ):
+                    if (
+                        not fault_safe and self.battery.battery_alert
+                    ) or self._gsp_activity_in_progress(utime):
                         return changed
                     due = due.model_copy(
                         update={"begin": utime, "fixed": False, "slide_seconds": 0.0}
@@ -1535,15 +1539,19 @@ class QueueDITL(DITLMixin, DITLStats):
                     return changed
                 if self._reserve_activity_cleanup(due, utime):
                     return changed
-                if self._should_initiate_charging(utime):
+                if self._should_initiate_charging(
+                    utime
+                ) and not self._battery_fault_due(utime):
                     # Before starting a block, decide whether its whole hold
                     # can wait out the alert. Do not begin a zero-length
                     # calibration or generate its data just to cancel it.
                     ingress = None
                     pose = (ra, dec, roll)
                     begin = max(utime, due.begin)
-                    if due.attitude.kind != "inherited":
+                    explicit = due.attitude.kind != "inherited"
+                    if explicit:
                         ingress = self._activity_ingress(due, utime)
+                    if ingress is not None:
                         pose = (ingress.endra, ingress.enddec, ingress.endroll)
                         begin = max(
                             begin, self._activity_model().ceil_step(ingress.slewend)
@@ -1552,7 +1560,11 @@ class QueueDITL(DITLMixin, DITLStats):
                     assumed = due.hold_start_for_run(self.ustart)
                     if utime == self.ustart and assumed < self.ustart:
                         end = assumed + due.duration_seconds
-                    if not self._activity_fits_before_recharge(
+                    # Without an ingress to its own attitude there is no hold
+                    # to weigh against the recharge: admission decides.
+                    if (
+                        not explicit or ingress is not None
+                    ) and not self._activity_fits_before_recharge(
                         due, utime, begin, end, pose, ingress
                     ):
                         self._initiate_charging(utime, ra, dec)
@@ -1648,28 +1660,77 @@ class QueueDITL(DITLMixin, DITLStats):
             )
         return ctx
 
-    def _activity_ingress(self, activity: ScheduledActivity, utime: float) -> Slew:
+    def _activity_ingress(
+        self,
+        activity: ScheduledActivity,
+        utime: float,
+        *,
+        hold_start: float | None = None,
+        resumed: bool = False,
+    ) -> Slew | None:
+        """Find an ingress from the current handoff to the requested hold.
+
+        During lookahead a fixed pose needs only a travel-time estimate.
+        A power-positive request can choose among poses, so its estimate
+        uses a reachable one. At admission both kinds require a clear
+        slew, any IDLE wait, and the complete remaining hold.
+        """
         assert activity.obsid is not None
         ctx = self._activity_model()
         start = ctx.ceil_step(self.acs.handoff_ready_time(utime))
-        hold_begin = max(activity.begin, start)
-        # Include every possible shifted hold in the window. The pose remains
-        # valid when the real ingress chooses a later start within that window.
-        end = min(
-            max(activity.latest_start, hold_begin) + activity.duration_seconds,
-            self.uend,
-        )
+        origin = self.acs.predicted_attitude(start)
+        earliest = activity.begin if hold_start is None else hold_start
+        begin = max(earliest, start)
+        bounded = activity.fixed or activity.slides
+        if (
+            activity.attitude.kind == "power_positive"
+            and bounded
+            and not resumed
+            and begin > activity.latest_start
+        ):
+            return None
+        last_start = earliest if resumed else max(activity.latest_start, begin)
+        end = min(last_start + activity.duration_seconds, self.uend)
         try:
-            fixed = ctx.activity_attitude(activity, hold_begin, end)
+            for pose in ctx.activity_attitudes(activity, begin, end):
+                ingress = ctx.slew(
+                    origin, pose, start, obstype=ObsType.IDLE, obsid=activity.obsid
+                )
+                if hold_start is None and activity.attitude.kind == "fixed":
+                    return ingress
+                arrival = ctx.ceil_step(float(ingress.slewend))
+                hold_begin = max(earliest, arrival)
+                if resumed:
+                    if arrival > utime:
+                        continue
+                    hold_end = earliest + activity.duration_seconds
+                else:
+                    if bounded and hold_begin > activity.latest_start:
+                        continue
+                    hold_end = hold_begin + activity.duration_seconds
+                held_end = min(hold_end, self.uend)
+                # The poses are power-qualified up to ``end``. A request with
+                # no latest start it must keep begins at the ingress's
+                # arrival, which may hold it past ``end``.
+                if (
+                    activity.attitude.kind == "power_positive"
+                    and held_end > end
+                    and not holds_power_positive(
+                        self.config,
+                        activity.attitude,
+                        pose,
+                        hold_begin,
+                        held_end,
+                        activity.hold_mode,
+                        activity.instrument_modes,
+                    )
+                ):
+                    continue
+                if self._activity_path_allowed(activity, ingress, hold_begin, held_end):
+                    return ingress
         except ValueError as exc:
             raise ActivitySchedulingError(activity, str(exc)) from exc
-        return ctx.slew(
-            self.acs.predicted_attitude(start),
-            fixed,
-            start,
-            obstype=ObsType.IDLE,
-            obsid=activity.obsid,
-        )
+        return None
 
     def _safe_hold_ingress(
         self,
@@ -1746,21 +1807,11 @@ class QueueDITL(DITLMixin, DITLStats):
         )
         return None
 
-    def _explicit_attitude_allowed(
-        self, activity: ScheduledActivity, utime: float
+    def _activity_path_allowed(
+        self, activity: ScheduledActivity, ingress: Slew, hold_begin: float, end: float
     ) -> bool:
-        """Whether an activity that asks for an attitude can begin now: the
-        slew to the attitude is clear, and the attitude can be held from the
-        slew's end through the activity. These are the checks made when the
-        activity begins (see :meth:`_begin_activity`)."""
-        try:
-            ingress = self._activity_ingress(activity, utime)
-        except ActivitySchedulingError:
-            return False
         ctx = self._activity_model()
         pose = (float(ingress.endra), float(ingress.enddec), float(ingress.endroll))
-        hold_begin = max(activity.begin, utime, ctx.ceil_step(float(ingress.slewend)))
-        end = min(hold_begin + activity.duration_seconds, self.uend)
         return (
             ctx.first_slew_violation(ingress, ACSMode.SLEWING) is None
             and ctx.first_hold_violation(
@@ -1787,12 +1838,15 @@ class QueueDITL(DITLMixin, DITLStats):
             or self.acs.in_safe_mode
         ):
             return False
-        if not self._explicit_attitude_allowed(activity, utime):
+        ingress = self._activity_ingress(activity, utime)
+        assert ingress is not None  # fixed firing attitude
+        arrival = self._activity_model().ceil_step(float(ingress.slewend))
+        firing_begin = max(activity.begin, utime, arrival)
+        firing_end = firing_begin + activity.duration_seconds
+        if not self._activity_path_allowed(
+            activity, ingress, firing_begin, min(firing_end, self.uend)
+        ):
             return True
-        arrival = self._activity_model().ceil_step(
-            float(self._activity_ingress(activity, utime).slewend)
-        )
-        firing_end = max(activity.begin, utime, arrival) + activity.duration_seconds
         # A scheduled activity that begins as the firing ends, holding the
         # attitude it finds, holds the firing attitude: so does each such
         # activity that follows at once. The attitude has to be allowed for
@@ -1804,7 +1858,7 @@ class QueueDITL(DITLMixin, DITLStats):
                 or a.begin + a.duration_seconds <= utime
             ):
                 continue
-            if a.attitude.fixed_pointing is not None or a.begin > kept:
+            if a.attitude.kind != "inherited" or a.begin > kept:
                 break
             kept += a.duration_seconds
         ctx = self._activity_model()
@@ -1900,9 +1954,17 @@ class QueueDITL(DITLMixin, DITLStats):
                 or self._dump_held_back(activity, utime)
             ):
                 continue
-            slew = self._activity_ingress(
-                activity, self._activity_release_time(utime, anticipate_collection=True)
-            )
+            release = self._activity_release_time(utime, anticipate_collection=True)
+            slew = self._activity_ingress(activity, release)
+            if slew is None:
+                # Cancelling before collection can still leave time for ingress.
+                release_now = self._activity_release_time(utime)
+                if (
+                    release_now < release
+                    and self._activity_ingress(activity, release_now) is not None
+                ):
+                    return activity
+                continue
             if slew.slewend + self.step_size >= activity.latest_start:
                 return activity
         return None
@@ -1962,12 +2024,15 @@ class QueueDITL(DITLMixin, DITLStats):
             and ppt is not self.charging_ppt
             and utime < activity.latest_start
         ):
-            if activity.attitude.kind != "inherited":
+            if activity.attitude.kind != "inherited" and not self.acs.in_safe_mode:
                 ingress = self._activity_ingress(
                     activity,
                     self._activity_release_time(utime, anticipate_collection=True),
                 )
-                if ingress.slewend + self.step_size >= activity.latest_start:
+                if (
+                    ingress is None
+                    or ingress.slewend + self.step_size >= activity.latest_start
+                ):
                     return None
             return (
                 f"observation {ppt.obsid} under way, until "
@@ -2587,6 +2652,37 @@ class QueueDITL(DITLMixin, DITLStats):
             raise ActivitySchedulingError(
                 activity, "observation cleanup/handoff has not finished before ingress"
             )
+        # Delayed by a slew, an observation or the activity that was under
+        # way at its start, the activity keeps its length from when it begins.
+        delayed = (
+            self._activity_waiting is activity or activity.begin < self._activity_end
+        )
+        assumed_start = activity.hold_start_for_run(self.ustart)
+        resumed = utime == self.ustart and assumed_start < self.ustart
+        if resumed:
+            hold_start = assumed_start
+        elif delayed or activity.begin < self.ustart:
+            hold_start = utime
+        else:
+            hold_start = activity.begin
+        if (
+            activity.safe_hold
+            and activity.attitude.kind == "inherited"
+            and not self.acs.in_safe_mode
+        ):
+            ctx = self._activity_model()
+            end = min(hold_start + activity.duration_seconds, self.uend)
+            if (
+                self.acs.handoff_ready_time(utime) > utime
+                or ctx.first_hold_violation(
+                    attitude, max(utime, hold_start), end, ACSMode.SAFE
+                )
+                is not None
+            ):
+                raise ActivitySchedulingError(
+                    activity,
+                    "its inherited attitude cannot be held safely for the full hold",
+                )
         if self.ppt is not None:
             if self.ppt == self.charging_ppt:
                 self._terminate_charging_ppt(utime)
@@ -2601,20 +2697,8 @@ class QueueDITL(DITLMixin, DITLStats):
         self._active_activity = activity
         self._activity_started = utime
         self._activity_attitude = attitude
-        # Delayed by a slew, an observation or the activity that was under
-        # way at its start, the activity keeps its length from when it begins.
-        delayed = (
-            self._activity_waiting is activity or activity.begin < self._activity_end
-        )
         self._activity_waiting = None
-        assumed_start = activity.hold_start_for_run(self.ustart)
-        resumed = utime == self.ustart and assumed_start < self.ustart
-        if resumed:
-            self._activity_hold_begin = assumed_start
-        elif delayed or activity.begin < self.ustart:
-            self._activity_hold_begin = utime
-        else:
-            self._activity_hold_begin = activity.begin
+        self._activity_hold_begin = hold_start
         self._activity_slew = None
         self._activity_safe_mode = utime if self.acs.in_safe_mode else None
         self._activity_left_pose = False
@@ -2639,7 +2723,14 @@ class QueueDITL(DITLMixin, DITLStats):
                     acs_mode=self.acs.acsmode,
                 )
         elif explicit:
-            ingress = self._activity_ingress(activity, utime)
+            ingress = self._activity_ingress(
+                activity, utime, hold_start=hold_start, resumed=resumed
+            )
+            if ingress is None:
+                raise ActivitySchedulingError(
+                    activity,
+                    "no safe ingress reaches the requested attitude in its start window for the full hold",
+                )
         else:
             ingress = self._safe_hold_ingress(
                 activity, utime, attitude, resumed=resumed
@@ -2651,32 +2742,10 @@ class QueueDITL(DITLMixin, DITLStats):
                 float(ingress.enddec),
                 float(ingress.endroll),
             )
-            arrival = ctx.ceil_step(float(ingress.slewend))
-            hold_begin = max(self._activity_hold_begin, arrival)
-            if (
-                (activity.fixed and hold_begin > activity.begin)
-                or (activity.slides and hold_begin > activity.latest_start)
-                or (resumed and arrival > utime)
-            ):
-                raise ActivitySchedulingError(
-                    activity,
-                    "its requested attitude cannot be reached in its start window",
-                )
-            mode = activity.hold_mode
-            end = min(hold_begin + activity.duration_seconds, self.uend)
-            if (
-                ctx.first_slew_violation(ingress, ACSMode.SLEWING) is not None
-                or ctx.first_hold_violation(
-                    fixed, ingress.slewend, hold_begin, ACSMode.IDLE
-                )
-                is not None
-                or ctx.first_hold_violation(fixed, hold_begin, end, mode) is not None
-            ):
-                raise ActivitySchedulingError(
-                    activity, "its ingress or full hold violates attitude constraints"
-                )
             if not resumed:
-                self._activity_hold_begin = hold_begin
+                self._activity_hold_begin = max(
+                    hold_start, ctx.ceil_step(float(ingress.slewend))
+                )
             self._activity_attitude = fixed
             self._activity_slew = ingress
             if ingress.slewtime > 0:
@@ -2688,16 +2757,13 @@ class QueueDITL(DITLMixin, DITLStats):
                     )
                 )
         self._activity_end = self._activity_hold_begin + activity.duration_seconds
-        if activity.safe_hold and utime >= self._activity_hold_begin:
-            self.acs.begin_safe_hold()
-        if activity.desaturation and utime >= self._activity_hold_begin:
-            self.acs.begin_desaturation()
-        if (
-            not activity.safe_hold
-            and not activity.desaturation
-            and utime >= self._activity_hold_begin
-        ):
-            self.acs.begin_activity_hold()
+        if utime >= self._activity_hold_begin:
+            if activity.safe_hold:
+                self.acs.begin_safe_hold()
+            elif activity.desaturation:
+                self.acs.begin_desaturation()
+            else:
+                self.acs.begin_activity_hold()
         if not resumed and not continuation:
             self._add_activity_data(float(activity.data_gb), activity)
         description = f"Scheduled activity {activity.name} {'resumes' if resumed or continuation else 'begins'}"
@@ -2752,9 +2818,8 @@ class QueueDITL(DITLMixin, DITLStats):
             or self._activity_continuation
         ):
             entry.fixed_data_gb = 0.0
-        # Recorded at its end so the plan stays in begin order. A dump that
-        # safe mode stopped before it began has no length to record.
-        if entry.end > entry.begin:
+        # Record executed time in begin order once the activity has stopped.
+        if float(entry.end) > float(entry.begin):
             entries = self.plan.entries
             index = len(entries)
             while index > 0 and float(entries[index - 1].begin) > float(entry.begin):
@@ -3803,6 +3868,7 @@ class QueueDITL(DITLMixin, DITLStats):
         *,
         update_end: bool = False,
         preserve_collection_window: bool = False,
+        preserve_begin: bool = False,
     ) -> None:
         """Copy slew timing and physical attitude onto a plan entry.
 
@@ -3811,8 +3877,11 @@ class QueueDITL(DITLMixin, DITLStats):
         while a late arrival can still reduce the science that fits.
         """
         collection_begin, collection_end = entry.collection_begin, entry.collection_end
-        entry.begin = int(slew.slewstart)
-        entry.slewtime = int(round(slew.slewtime))
+        if preserve_begin:
+            entry.slewtime = ceil(float(slew.slewend) - float(entry.begin))
+        else:
+            entry.begin = int(slew.slewstart)
+            entry.slewtime = int(round(slew.slewtime))
         entry.slew_rate_fraction = slew.rate_fraction
         entry.slewdist = float(slew.slewdist)
         entry.great_circle_deg = float(slew.great_circle_deg)
@@ -3912,21 +3981,23 @@ class QueueDITL(DITLMixin, DITLStats):
             entry.roll = float(slew.endroll)
 
     def _sync_slew_metadata(self, slew: Slew) -> None:
-        """Sync slew metadata onto the GSP or PPT plan entry the slew belongs to."""
+        """Sync executed contact, science or charging slew metadata."""
         if slew.obstype == ObsType.GSP or slew in self._gsp_slew_plan_entries:
             self._sync_gsp_slew_metadata(slew)
             return
 
         if slew.obstype == ObsType.CHARGE:
+            # Charging takes control at its command time. Its physical slew
+            # can start later while the previous motion safely brakes.
             if self.charging_ppt is not None and self.charging_ppt.obsid == slew.obsid:
-                self._apply_slew_metadata(self.charging_ppt, slew)
+                self._apply_slew_metadata(self.charging_ppt, slew, preserve_begin=True)
             for entry in reversed(list(self.plan)):
                 if (
                     entry.obstype == ObsType.CHARGE
                     and entry.obsid == slew.obsid
                     and float(entry.begin) <= float(slew.slewstart) < float(entry.end)
                 ):
-                    self._apply_slew_metadata(entry, slew)
+                    self._apply_slew_metadata(entry, slew, preserve_begin=True)
                     break
             return
 
@@ -4247,6 +4318,31 @@ class QueueDITL(DITLMixin, DITLStats):
             utime, "No path-validated safe-IDLE recovery found before hold expiry"
         )
 
+    def _battery_fault_due(self, utime: float) -> bool:
+        """Whether this tick's battery sample already calls for fault safe mode."""
+        faults = self.fault_management
+        if faults.safe_mode_requested:
+            return True
+        if not faults.safe_mode_on_red:
+            return False
+        state = faults.states.get("battery_level")
+        red_seconds = (
+            state.continuous_red_seconds + self.step_size
+            if state is not None and state.current == "red"
+            else 0.0
+        )
+        return any(
+            threshold.name == "battery_level"
+            and threshold.triggers_safe_mode
+            and threshold.safe_mode_delay_seconds <= red_seconds
+            and threshold.classify(self.battery.battery_level) == "red"
+            and (
+                threshold.acs_modes is None
+                or self.acs.get_mode(utime) in threshold.acs_modes
+            )
+            for threshold in faults.thresholds
+        )
+
     def _should_initiate_charging(self, utime: float) -> bool:
         """Check if emergency charging should be initiated.
 
@@ -4255,7 +4351,8 @@ class QueueDITL(DITLMixin, DITLStats):
         tracking attitude the contact needs.
         """
         eligible = (
-            self.charging_ppt is None
+            not self.acs.in_safe_mode
+            and self.charging_ppt is None
             and not self._gsp_activity_in_progress(utime)
             and self.emergency_charging.should_initiate_charging(
                 utime, self.ephem, self.battery.battery_alert
@@ -4264,6 +4361,8 @@ class QueueDITL(DITLMixin, DITLStats):
         activity = self._active_activity
         if not eligible or activity is None:
             return eligible
+        if self._battery_fault_due(utime):
+            return False
         can_finish = self._activity_fits_before_recharge(
             activity,
             utime,

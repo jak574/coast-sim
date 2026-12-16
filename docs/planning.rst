@@ -579,6 +579,8 @@ observation depends on how far it has got:
   observation's full teardown is paid before ingress.
 * Already collected science is never reclassified as cleanup to fit the hold.
 
+An activity that holds the attitude it finds also waits for the observation's outstanding cleanup and handoff, including when collection has already ended.
+
 The planners reserve the ingress before the full hold, and search a sliding window
 for a feasible time at the requested pose. An unsafe required pose is reported
 explicitly and is not replaced with another attitude. Replans retain the validated

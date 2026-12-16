@@ -33,6 +33,72 @@ def ecliptic_poles() -> list[tuple[float, float]]:
     ]
 
 
+def _hold_samples(
+    config: "MissionConfig", begin: float, end: float
+) -> tuple[list[float], list[float]]:
+    """The times a hold over ``[begin, end)`` is checked at, and the sunlit
+    ones among them."""
+    ephem = config.constraint.ephem
+    if ephem is None:
+        raise ValueError("power-positive attitude selection needs an ephemeris")
+    if end <= begin or end > ephem.timestamp[-1].timestamp():
+        raise SafeHoldUnavailableError(
+            "safe-hold interval is empty or outside the ephemeris"
+        )
+    times = [
+        begin,
+        *(t.timestamp() for t in ephem.timestamp if begin < t.timestamp() < end),
+    ]
+    lit = [t for t in times if not config.constraint.in_eclipse(0, 0, t)]
+    if not lit:
+        raise SafeHoldUnavailableError(
+            "no sunlit samples to verify a power-positive safe hold"
+        )
+    return times, lit
+
+
+def _hold_load(
+    config: "MissionConfig",
+    mode: ACSMode,
+    instrument_modes: Mapping[str, str] | None,
+) -> float:
+    """The sunlit load of the bus and the payload during a hold in ``mode``."""
+    return config.spacecraft_bus.power(mode, in_eclipse=False) + config.payload.power(
+        mode,
+        in_eclipse=False,
+        instrument_modes=instrument_modes,
+    )
+
+
+def holds_power_positive(
+    config: "MissionConfig",
+    request: ActivityAttitude,
+    pose: Attitude,
+    begin: float,
+    end: float,
+    mode: ACSMode,
+    instrument_modes: Mapping[str, str] | None = None,
+) -> bool:
+    """Whether ``pose`` exceeds the load by the requested margin at every
+    sunlit sample of a hold over ``[begin, end)``: the power test of
+    :func:`power_positive_attitudes` for one pose over another interval, as
+    when the hold begins later than the interval the pose was chosen for.
+    False for an interval with no sunlit sample to verify."""
+    ephem = config.constraint.ephem
+    if ephem is None:
+        raise ValueError("power-positive attitude selection needs an ephemeris")
+    try:
+        _, lit = _hold_samples(config, begin, end)
+    except SafeHoldUnavailableError:
+        return False
+    load = _hold_load(config, mode, instrument_modes)
+    return all(
+        float(config.solar_panel.power(t, pose[0], pose[1], ephem, roll=pose[2])) - load
+        > request.minimum_margin_w
+        for t in lit
+    )
+
+
 def power_positive_attitudes(
     config: "MissionConfig",
     request: ActivityAttitude,
@@ -54,24 +120,8 @@ def power_positive_attitudes(
         raise ValueError(
             "power-positive whole-hold selection requires body-mounted panels"
         )
-    times = [
-        begin,
-        *(t.timestamp() for t in ephem.timestamp if begin < t.timestamp() < end),
-    ]
-    if end <= begin or end > ephem.timestamp[-1].timestamp():
-        raise SafeHoldUnavailableError(
-            "safe-hold interval is empty or outside the ephemeris"
-        )
-    lit = [t for t in times if not config.constraint.in_eclipse(0, 0, t)]
-    if not lit:
-        raise SafeHoldUnavailableError(
-            "no sunlit samples to verify a power-positive safe hold"
-        )
-    load = config.spacecraft_bus.power(mode, in_eclipse=False) + config.payload.power(
-        mode,
-        in_eclipse=False,
-        instrument_modes=instrument_modes,
-    )
+    times, lit = _hold_samples(config, begin, end)
+    load = _hold_load(config, mode, instrument_modes)
     if not config.solar_panel.panels:
         raise SafeHoldUnavailableError("no solar panels supply the safe-hold load")
     scopes = config.attitude_constraint_scopes_for_mode(mode)

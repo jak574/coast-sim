@@ -177,7 +177,7 @@ class DITLMixin:
         """The mode each instrument is in at this step: the observation's
         while ACS is in SCIENCE mode, a calibration step's own during a
         setup or cleanup step at ``utime``, a scheduled activity's while ACS
-        holds for it in ACTIVITY mode, or in DESAT for a thruster dump, else
+        holds for it in ACTIVITY, scheduled SAFE, or DESAT mode, else
         None, when every instrument idles or holds a mode named like the
         ACS mode."""
         try:

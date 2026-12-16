@@ -6,6 +6,7 @@ from unittest.mock import patch
 import numpy as np
 import pytest
 from pydantic import ValidationError
+from rust_ephem import EarthLimbConstraint
 
 from conops import DITL, QueueDITL
 from conops.common import ACSMode, ObsType
@@ -38,7 +39,10 @@ from .test_activity_safety import _planner
 POLICY = ActivityAttitude(kind="power_positive", minimum_margin_w=100)
 
 
-def test_future_collection_must_not_consume_the_activity_handoff_window():
+@pytest.mark.parametrize(
+    "pose", [ActivityAttitude(kind="fixed", ra_deg=105, dec_deg=10, roll_deg=0), POLICY]
+)
+def test_future_collection_must_not_consume_the_activity_handoff_window(pose):
     config = configuration(hours=2)
     config.payload.observation_timing = ObservationTiming(cleanup_seconds=10 * MIN)
     hold = ScheduledActivity(
@@ -47,7 +51,7 @@ def test_future_collection_must_not_consume_the_activity_handoff_window():
         duration_seconds=20 * MIN,
         fixed=True,
         safe_hold=True,
-        attitude=ActivityAttitude(kind="fixed", ra_deg=105, dec_deg=10, roll_deg=0),
+        attitude=pose,
     )
     run = QueueDITL(
         config=config, begin=BEGIN, end=BEGIN + timedelta(hours=2), activities=[hold]
@@ -375,18 +379,17 @@ def test_ledger_counts_safe_load_only_from_hold_start_and_invalidates_mode_cache
     ledger = BatteryLedger(config, T0, T0 + 4 * HOUR, start_deficit_wh=0, step_size=MIN)
     addition = ledger.addition(entry)
     idle = config.spacecraft_bus.power(ACSMode.IDLE) + config.payload.power(
-        ACSMode.IDLE, instrument_modes=hold.instrument_modes
+        ACSMode.IDLE
     )
     safe = config.spacecraft_bus.power(ACSMode.SAFE) + config.payload.power(
         ACSMode.SAFE, instrument_modes=hold.instrument_modes
     )
-    # The wait before the hold is idle time without the activity's modes.
-    waiting = config.spacecraft_bus.power(ACSMode.IDLE) + config.payload.power(
-        ACSMode.IDLE
-    )
-    assert addition.amount == pytest.approx(waiting / 6 + safe * 5 / 6)
+    assert addition.amount == pytest.approx(idle / 6 + safe * 5 / 6)
     entry.safe_hold = False
-    assert ledger.addition(entry).amount == pytest.approx(waiting / 6 + idle * 5 / 6)
+    ordinary = config.spacecraft_bus.power(ACSMode.ACTIVITY) + config.payload.power(
+        ACSMode.ACTIVITY, instrument_modes=hold.instrument_modes
+    )
+    assert ledger.addition(entry).amount == pytest.approx(idle / 6 + ordinary * 5 / 6)
 
 
 def test_fixed_fault_safe_pose_is_retained():
@@ -447,3 +450,125 @@ def test_validator_checks_safe_hold_mode_and_whole_attitude(
         attitude_violation_at=lambda *args: None,
     )
     assert any(message in mismatch.message for mismatch in validator.validate())
+
+
+def test_power_policy_checks_the_reserved_tail_after_an_internal_horizon():
+    config = configuration(hours=4)
+    hold = ScheduledActivity(
+        name="Safe hold beyond planning cutoff",
+        begin=T0 + HOUR,
+        duration_seconds=HOUR,
+        fixed=True,
+        safe_hold=True,
+        attitude=POLICY,
+    )
+    with (
+        patch.object(type(config.constraint), "in_eclipse", return_value=False),
+        patch.object(
+            SolarPanelSet,
+            "power",
+            side_effect=lambda t, *args, **kw: 3000 if t < T0 + 90 * MIN else 0,
+        ),
+    ):
+        with pytest.raises(ActivitySchedulingError, match="every sunlit sample"):
+            scheduler, options = _planner("priority")
+            scheduler(
+                config,
+                [],
+                BEGIN,
+                BEGIN + timedelta(minutes=65),
+                simulation_end=BEGIN + timedelta(hours=4),
+                activities=[hold],
+                include_passes=False,
+                **options,
+            ).schedule()
+
+
+def test_dispatch_finds_power_positive_pose_reachable_by_fixed_start():
+    config = configuration(hours=1)
+    hold = activity().model_copy(
+        update={"begin": T0 + 2 * MIN, "duration_seconds": 20 * MIN}
+    )
+    run = QueueDITL(
+        config=config, begin=BEGIN, end=BEGIN + timedelta(hours=1), activities=[hold]
+    )
+    assert run.calc()
+    [entry] = [entry for entry in run.plan if entry.obstype == ObsType.ACTIVITY]
+    assert entry.activity_hold_begin == hold.begin
+    assert entry.activity_finishes
+    assert not run.validate_plan_matches_execution()
+    samples = [
+        hk
+        for hk in run.telemetry.housekeeping
+        if hold.begin <= hk.timestamp.timestamp() < hold.end
+        and not config.constraint.in_eclipse(0, 0, hk.timestamp.timestamp())
+    ]
+    assert samples
+    for hk in samples:
+        power = config.solar_panel.power(
+            hk.timestamp.timestamp(),
+            hk.ra,
+            hk.dec,
+            config.constraint.ephem,
+            roll=hk.roll,
+        )
+        assert hk.acs_mode == ACSMode.SAFE
+        assert power - hk.power_bus - hk.power_payload > POLICY.minimum_margin_w
+
+
+@pytest.mark.parametrize("duration,allowed", [(20 * MIN, True), (2 * HOUR, False)])
+def test_dispatch_checks_inherited_safe_pose_before_start(duration, allowed):
+    config = make_config(2, open_sky=True)
+    config.constraint.safety_constraint = EarthLimbConstraint(min_angle=0)
+    hold = ScheduledActivity(
+        name="Inherited SAFE", begin=T0, duration_seconds=duration, safe_hold=True
+    )
+    run = QueueDITL(
+        config=config, begin=BEGIN, end=BEGIN + timedelta(hours=2), activities=[hold]
+    )
+    if allowed:
+        assert run.calc()
+        assert not run.validate_plan_matches_execution()
+    else:
+        with pytest.raises(ActivitySchedulingError, match="Inherited SAFE"):
+            run.calc()
+        assert not run.acs.scheduled_safe_hold
+        assert run._active_activity is None
+        assert any(pending.name == hold.name for pending in run._activities_left)
+
+
+@pytest.mark.parametrize("lit_until,allowed", [(HOUR, True), (20 * MIN, False)])
+def test_dispatch_checks_power_to_the_end_of_an_ingress_delayed_hold(
+    lit_until, allowed
+):
+    """A request with no latest start it must keep begins when its ingress
+    arrives, so its hold ends after the interval its pose was chosen for."""
+    config = configuration(hours=1)
+    hold = ScheduledActivity(
+        name="Flexible SAFE",
+        begin=T0,
+        duration_seconds=20 * MIN,
+        safe_hold=True,
+        attitude=POLICY,
+    )
+    run = QueueDITL(
+        config=config, begin=BEGIN, end=BEGIN + timedelta(hours=1), activities=[hold]
+    )
+    with (
+        patch.object(type(config.constraint), "in_eclipse", return_value=False),
+        patch.object(
+            SolarPanelSet,
+            "power",
+            side_effect=lambda t, *args, **kw: 3000 if t < T0 + lit_until else 0,
+        ),
+    ):
+        if not allowed:
+            with pytest.raises(ActivitySchedulingError, match="Flexible SAFE"):
+                run.calc()
+            return
+        assert run.calc()
+    [entry] = [entry for entry in run.plan if entry.obstype == ObsType.ACTIVITY]
+    # The ingress delays the hold past the 20 minutes from its start.
+    assert entry.activity_hold_begin > hold.begin
+    assert entry.activity_hold_end > hold.begin + hold.duration_seconds
+    assert not run.validate_plan_matches_execution()

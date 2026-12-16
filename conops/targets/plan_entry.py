@@ -651,7 +651,7 @@ class PlanEntry(BaseModel):
 
     @property
     def activity_finishes(self) -> bool:
-        """Whether the reserved interval reaches the full hold's end.
+        """Whether the activity reached the full hold's end without interruption.
 
         Legacy entries without hold metadata retain their original meaning:
         their entry end is the activity's completion time.
