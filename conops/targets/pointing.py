@@ -621,6 +621,7 @@ class Pointing(PlanEntry):
             ss_max=step.duration_seconds,
             step=step.name,
             calibration=not step.science,
+            desaturation=step.momentum_dump,
             visit=self.visit,
             roll_deg=roll_deg,
             roll_offset_deg=roll_offset,

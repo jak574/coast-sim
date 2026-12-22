@@ -5458,6 +5458,7 @@ class PriorityScheduler:
                 ss_max=step.duration_seconds,
                 step=step.name,
                 calibration=not step.science,
+                desaturation=step.momentum_dump,
                 visit=request.visit if request.timed else None,
             )
             entry.exptime = step.duration_seconds

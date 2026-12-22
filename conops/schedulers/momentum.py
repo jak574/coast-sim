@@ -241,10 +241,14 @@ class MomentumForecast:
                     else float(step.end)
                 )
                 unload = None
+                # A dump activity, or a sequence step that is a dump.
                 if (
-                    entry_obstype(block.entry) == ObsType.ACTIVITY
-                    and block.entry.desaturation
-                    and block.entry.activity_finishes
+                    (
+                        entry_obstype(block.entry) == ObsType.ACTIVITY
+                        or step.step is not None
+                    )
+                    and step.desaturation
+                    and step.activity_finishes
                     and dump is not None
                 ):
                     unload = dump.residual_fraction

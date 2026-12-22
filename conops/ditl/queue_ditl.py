@@ -3011,6 +3011,10 @@ class QueueDITL(DITLMixin, DITLStats):
             )
         finally:
             run.advancing = False
+        if complete and step.momentum_dump:
+            self._unload_stored_momentum(utime, run.parent.obsid)
+            # The wheels are empty: nothing called for before the dump stands.
+            self._dump_pending = False
         last = run.index + 1 == len(run.sequence.steps)
         if not complete or (run.ending and not last):
             self._cut_sequence(utime)

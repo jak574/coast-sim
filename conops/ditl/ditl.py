@@ -950,6 +950,9 @@ class DITL(DITLMixin, DITLStats):
                     self._unload_stored_momentum(utime, entry.obsid)
         else:
             self.acs.cancel_pending_slews(entry.obsid)
+            if entry.desaturation and utime >= float(entry.end):
+                # A sequence step that is a momentum dump has run its length.
+                self._unload_stored_momentum(utime, entry.obsid)
             # The entry may end between ticks. Stop its installed tracking
             # there, before advancing this tick, so the forecast brake and
             # the next command use the same physical handoff.

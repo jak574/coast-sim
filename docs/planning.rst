@@ -1448,7 +1448,18 @@ with:
 * an optional pointing and instrument;
 * whether it collects science;
 * whether it pays the setup budget;
-* an optional ``roll_offset_deg`` on top of the target's own roll.
+* an optional ``roll_offset_deg`` on top of the target's own roll;
+* whether it is a thruster momentum dump (``momentum_dump``).
+
+A ``momentum_dump`` step places a dump at a fixed point inside a visit. The
+spacecraft holds the step's pointing for the step's duration, and when the step
+ends the wheels are left with the residual fraction that
+``stored_momentum.thruster_dump`` configures (see :doc:`momentum`). The step must
+have ``science`` set to false, and it is recorded as a calibration step whose plan
+entry also has ``desaturation`` set. Dispatch, the planned executor and the
+planners' momentum forecast all unload at the step's end, so a planner counts the
+dump when it decides whether another one is needed. A step that is cut short
+unloads nothing, and so does a step in a configuration without ``thruster_dump``.
 
 ``visits`` says how many times the sequence is wanted. A sequence target's snapshot
 is one visit's science, no more and no less, and its exposure is its visits' science

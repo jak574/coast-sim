@@ -391,6 +391,11 @@ observation sequence is under way. The dump waits for the visit to end. The
 planners plan the slew from the attitude of whatever precedes the dump, and the
 dump begins when that slew ends.
 
+A dump can also be written into an observation sequence as a step with
+``momentum_dump`` set (see :doc:`planning`). That dump is held at the step's own
+pointing for the step's duration, and the ``duration_seconds`` and ``attitude`` of
+``thruster_dump`` do not apply to it.
+
 A fixed firing attitude can be blocked when a dump is called for: the Earth's limb
 crosses any inertial attitude once an orbit, for example. The dump then waits for
 the attitude, and neither dispatch nor the planners stop:
