@@ -11,6 +11,8 @@ copies of it:
   rapid replans for ToOs;
 * planned:cp_sat / rolling:cp_sat: the same with the CP-SAT scheduler, when
   OR-Tools is installed (``pip install coast-sim[cpsat]``);
+* planned:cp_sat_only/ortools / planned:cp_sat_only/gpu: compare interval
+  backends with ``--cp-sat-only-backends ortools gpu``;
 * dispatch+alloc / rolling:*+alloc: for runs of two days or more, the same
   steered by a long-range allocator with one-day bins.
 
@@ -40,6 +42,7 @@ from conops.benchmark import (  # noqa: E402
 )
 from conops.benchmark.scenarios import SCENARIOS  # noqa: E402
 from conops.schedulers import (  # noqa: E402
+    CpSatOnlyScheduler,
     CpSatScheduler,
     LocalSearchScheduler,
     PriorityScheduler,
@@ -118,6 +121,12 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--seed", type=int, default=1234, help="random seed")
     parser.add_argument(
+        "--cp-sat-only-backends",
+        nargs="+",
+        choices=["ortools", "gpu", "oxmip"],
+        help="compare only the selected CP-SAT-only backends with one CPU worker",
+    )
+    parser.add_argument(
         "--time-limit",
         type=float,
         default=10.0,
@@ -131,7 +140,20 @@ def main(argv: list[str] | None = None) -> int:
     names = list(SCENARIOS) if args.scenario == "all" else [args.scenario]
     for name in names:
         scenario = SCENARIOS[name](TLE, seed=args.seed)
-        contenders = build_contenders(scenario, args.time_limit, args.lead_minutes)
+        if args.cp_sat_only_backends:
+            contenders = [
+                planned(
+                    CpSatOnlyScheduler,
+                    name=f"planned:cp_sat_only/{backend}",
+                    solver_time_limit=args.time_limit,
+                    cp_sat_backend=backend,
+                    workers=1,
+                    seed=args.seed,
+                )
+                for backend in args.cp_sat_only_backends
+            ]
+        else:
+            contenders = build_contenders(scenario, args.time_limit, args.lead_minutes)
         print(f"\nScenario: {scenario.name}")
         print(format_results(run_benchmark(scenario, contenders)), flush=True)
     return 0

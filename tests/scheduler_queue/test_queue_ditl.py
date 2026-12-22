@@ -728,7 +728,6 @@ class TestManagePPTLifecycle:
         self, queue_ditl: QueueDITL
     ) -> None:
         mock_ppt = Mock()
-        mock_ppt.obsid = 1
         mock_ppt.exptime = 300.0
         mock_ppt.ra = 10.0
         mock_ppt.dec = 20.0
@@ -1037,6 +1036,7 @@ class TestFetchNewPPT:
             queue_ditl.config.solar_panel,
             queue_ditl.config.constraint,
             drive_state=queue_ditl.acs.solar_array_drive_state,
+            max_roll_from_optimum=None,
         )
 
     def test_fetch_ppt_enqueues_slew_command(

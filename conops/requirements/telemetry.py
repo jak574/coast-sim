@@ -26,7 +26,8 @@ class TelemetryLimitRequirement(Requirement):
 
     ``quantity`` is the name of a housekeeping field, such as
     ``battery_level`` or ``recorder_fill_fraction``. For a field that holds a
-    mapping of names to values, ``key`` selects the entry.
+    mapping of names to values, such as ``radiator_temperatures_k``, ``key``
+    selects the entry.
     Samples where the quantity is not recorded are not checked. Where the
     limits apply to samples of a run and none of them records the quantity,
     as with a subsystem the run did not simulate, the requirement is reported

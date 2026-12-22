@@ -9,7 +9,7 @@ from functools import partial
 
 import numpy as np
 import rust_ephem
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 from ..common import ACSMode, ObsType
 from ..config import MissionConfig, ObservationTiming
@@ -38,6 +38,7 @@ from ..simulation.passes import Pass
 from ..simulation.slew import Slew
 from ..targets import Plan, PlanEntry, Pointing, ScheduledActivity, assign_obsids
 from ..targets.merit import MeritModel
+from ..targets.plan_entry import ParallelActivity
 from ..targets.too import PLAIN_SNAPSHOT_MIN_S, UNBOUNDED_SNAPSHOT_S, TOORequest
 from .ditl import DITL
 from .ditl_log import DITLLog
@@ -69,6 +70,21 @@ class ReplanRecord(BaseModel):
         interrupted_obsid: The observation cut short for it, if any.
         seed_entries: How many entries of the run's start plan seeded the
             replan's scheduler.
+        solver_statuses: For a CP-SAT plan, the solver's status for each
+            chunk; empty for another scheduler.
+        solver_chunks_used: For each chunk, whether the solver's snapshots
+            were kept over the priority-first plan's.
+        solver_limits: What ended each chunk's search: optimal, the
+            deterministic budget, the wall clock, the solver itself, or reused.
+        search_iterations: Changes tried in each local-search pass across
+            all candidate plans built for this replan, including rejected ones.
+        search_limits: What ended each corresponding local-search pass:
+            iteration budget, wall clock, or disabled.
+        solver_search_statuses: Every actual CP-SAT chunk search's status
+            across all passes and candidate plans, including rejected ones.
+        solver_search_limits: What ended each corresponding CP-SAT search.
+        solver_reused_chunks: Cached responses read across all candidate plans;
+            these are not counted as actual solver searches.
     """
 
     model_config = ConfigDict(frozen=True)
@@ -85,6 +101,62 @@ class ReplanRecord(BaseModel):
     interrupted_obsid: int | None = None
     seed_entries: int = 0
     """How many entries of the run's start plan seeded this replan's scheduler."""
+    solver_statuses: list[str] = Field(default_factory=list)
+    """CP-SAT's status for each chunk of the plan; empty for another scheduler."""
+    solver_chunks_used: list[bool] = Field(default_factory=list)
+    """For each chunk, whether the solver's snapshots were kept."""
+    solver_limits: list[str] = Field(default_factory=list)
+    """What ended each chunk's search (see
+    :func:`~conops.schedulers.cpsat_scheduler.search_ending`)."""
+    search_iterations: list[int] = Field(default_factory=list)
+    search_limits: list[str] = Field(default_factory=list)
+    solver_search_statuses: list[str] = Field(default_factory=list)
+    solver_search_limits: list[str] = Field(default_factory=list)
+    solver_reused_chunks: int = Field(default=0, ge=0)
+
+
+class _PlanSummary(BaseModel):
+    """What one call of the planner reported: the seed it was given and,
+    for CP-SAT, what the solver did; kept with the plan it belongs to, since
+    a replan may build more than one plan and keep an earlier one."""
+
+    seed_entries: int = 0
+    solver_statuses: list[str] = Field(default_factory=list)
+    solver_chunks_used: list[bool] = Field(default_factory=list)
+    solver_limits: list[str] = Field(default_factory=list)
+    search_iterations: list[int] = Field(default_factory=list)
+    search_limits: list[str] = Field(default_factory=list)
+    solver_search_statuses: list[str] = Field(default_factory=list)
+    solver_search_limits: list[str] = Field(default_factory=list)
+    solver_reused_chunks: int = 0
+
+    @classmethod
+    def of(cls, scheduler: object, seed_entries: int) -> "_PlanSummary":
+        """The summary of a scheduler that has built its plan; a scheduler
+        without CP-SAT reports nothing of the solver."""
+
+        def strings(name: str) -> list[str]:
+            value = getattr(scheduler, name, None)
+            return [str(v) for v in value] if isinstance(value, list) else []
+
+        used = getattr(scheduler, "solver_chunks_used", None)
+        iterations = getattr(scheduler, "search_iterations", None)
+        reused = getattr(scheduler, "solver_reused_chunks", 0)
+        return cls(
+            seed_entries=seed_entries,
+            solver_statuses=strings("solver_statuses"),
+            solver_chunks_used=(
+                [bool(v) for v in used] if isinstance(used, list) else []
+            ),
+            solver_limits=strings("solver_limits"),
+            search_iterations=(
+                [int(v) for v in iterations] if isinstance(iterations, list) else []
+            ),
+            search_limits=strings("search_limits"),
+            solver_search_statuses=strings("solver_search_statuses"),
+            solver_search_limits=strings("solver_search_limits"),
+            solver_reused_chunks=reused if isinstance(reused, int) else 0,
+        )
 
 
 class RollingHorizonDITL(DITL):
@@ -134,7 +206,14 @@ class RollingHorizonDITL(DITL):
         ephem: Ephemeris; defaults to the one on the config's constraint.
         begin: Simulation start.
         end: Simulation end.
-        horizon: How far ahead each plan looks.
+        horizon: How far ahead the plan written at each replan reaches.
+        context: How far ahead each replan plans, when that is further than
+            ``horizon``. The scheduler plans this far, so that what it places
+            inside the horizon allows for what follows it, and only the
+            activities that begin inside the horizon are written to the plan
+            (with the rest of a sequence visit that begins there). Those
+            left out are planned again by the next replan. None plans the
+            horizon and writes all of it.
         replan_interval: Time between scheduled replans.
         commit_lead_time: Time between building a plan and it taking effect.
             Activities starting before then are kept from the previous plan.
@@ -177,6 +256,7 @@ class RollingHorizonDITL(DITL):
         end: datetime | None = None,
         *,
         horizon: timedelta = timedelta(days=1),
+        context: timedelta | None = None,
         replan_interval: timedelta = timedelta(hours=12),
         commit_lead_time: timedelta = timedelta(0),
         rapid_replans: bool = True,
@@ -193,13 +273,15 @@ class RollingHorizonDITL(DITL):
     ) -> None:
         if horizon <= timedelta(0) or replan_interval <= timedelta(0):
             raise ValueError("horizon and replan_interval must be positive")
+        if context is not None and context < horizon:
+            raise ValueError("context must be at least horizon")
         if allocator is not None and allocation is not None:
             raise ValueError("give allocator or allocation, not both")
         if commit_lead_time < timedelta(0):
             raise ValueError("commit_lead_time must not be negative")
-        if start_plan is not None and not issubclass(scheduler, LocalSearchScheduler):
-            # As a planned run refuses it: a seed silently dropped looks
-            # like a seeded run.
+        if start_plan is not None and not (
+            isinstance(scheduler, type) and issubclass(scheduler, LocalSearchScheduler)
+        ):
             raise ValueError("only the local-search schedulers take a start plan")
         super().__init__(
             config=config,
@@ -213,6 +295,8 @@ class RollingHorizonDITL(DITL):
         self.activities = assign_obsids(activities)
         """Fixed-time activities every plan reserves."""
         self.horizon = horizon
+        self.context = horizon if context is None else context
+        """How far ahead each replan plans; the horizon unless longer."""
         self.replan_interval = replan_interval
         self.commit_lead_time = commit_lead_time
         self.rapid_replans = rapid_replans
@@ -224,8 +308,16 @@ class RollingHorizonDITL(DITL):
         """The interval's ground passes, predicted once for every plan in it."""
         self.start_plan = start_plan
         """A plan each replan starts from, such as a dispatch run's: the
-        entries of it inside the replan's horizon seed the scheduler."""
+        entries of it inside the replan's horizon seed the scheduler, for a
+        scheduler that takes a start plan."""
         self._last_seed_entries = 0
+        self._last_plan = _PlanSummary()
+        """What the last plan built reported (see :class:`_PlanSummary`)."""
+        self._replan_search_iterations: list[int] = []
+        self._replan_search_limits: list[str] = []
+        self._replan_solver_search_statuses: list[str] = []
+        self._replan_solver_search_limits: list[str] = []
+        self._replan_solver_reused_chunks = 0
         self.allocator = allocator
         self.allocation_bonus = allocation_bonus
         self.allocation: Allocation | None = allocation
@@ -241,6 +333,43 @@ class RollingHorizonDITL(DITL):
         self._pending_interruptions: dict[int, float] = {}
         """Science cutoff of an accepted cut, recorded only once it is flown."""
         self._next_replan: float | None = None
+        self._series_begun = False
+        self.parallel_activities: list[dict[str, object]] = []
+        """Each stretch of a scheduled activity taken beside an observation
+        (``ScheduledActivity.parallel_lead_seconds``), in time order: the
+        activity's name and obsid, the observation's obsid and name, when
+        the stretch begins and ends, and whether it completed the activity."""
+        self._parallel_done: dict[int, float] = {}
+        """Seconds of each parallel activity taken so far, by its obsid."""
+        self._parallel_complete: set[int] = set()
+        self._parallel_slews: list[tuple[float, float]] = []
+        """When each slew flown ended, and the change of the Sun vector in
+        the body frame over it."""
+        self._parallel_host: PlanEntry | None = None
+        self._parallel_taken = False
+        """Whether an activity was completed beside an observation since the
+        last plan, whose block the next plan leaves out."""
+        self._parallel_whole: dict[int, ScheduledActivity] = {}
+        for activity in self.activities:
+            if not activity.parallel or activity.obsid is None:
+                continue
+            name = activity.for_instrument
+            assert name is not None
+            instrument = next(
+                (i for i in self.config.payload.instruments if i.name == name), None
+            )
+            own = (
+                instrument.mode(activity.instrument_modes[name])
+                if instrument is not None
+                else None
+            )
+            if own is None or not own.internal:
+                raise ValueError(
+                    f"parallel activity {activity.name!r} needs "
+                    f"{activity.instrument_modes[name]!r} to be an internal mode "
+                    f"of {name!r} (InstrumentMode.internal)"
+                )
+            self._parallel_whole[activity.obsid] = activity
 
     # ── Public API ────────────────────────────────────────────────────────
 
@@ -268,6 +397,7 @@ class RollingHorizonDITL(DITL):
         self.plan = Plan(ground_contacts=self._booked_ground_contacts())
         self.replans = []
         self._next_replan = None
+        self._series_begun = False
         self._pending_interruptions.clear()
         # The passes belong to the interval: a later one predicts its own.
         self._run_passes = None
@@ -287,7 +417,176 @@ class RollingHorizonDITL(DITL):
                 # An interrupt may have cut the observation in progress to now.
                 self._finish_expired_entry(utime)
                 changed = had_active and self._active_entry is None
-        return super()._execute_plan(utime) or changed
+        changed = super()._execute_plan(utime) or changed
+        if self._parallel_whole and not self.acs.in_safe_mode:
+            self._take_activities_in_parallel(utime)
+        return changed
+
+    def _command_entry(self, entry: PlanEntry, utime: float) -> bool:
+        """Leave out the block of an activity already completed beside
+        observations, where a plan committed before then still holds it."""
+        if (
+            entry_obstype(entry) == ObsType.ACTIVITY
+            and int(entry.obsid) in self._parallel_complete
+        ):
+            self.plan.entries = [e for e in self.plan.entries if e is not entry]
+            return False
+        return super()._command_entry(entry, utime)
+
+    def _activity_block_ahead(self, obsid: int, utime: float) -> bool:
+        """Whether the plan holds the whole of the activity's block after
+        ``utime``: none of it begun, and some of it planned."""
+        blocks = [
+            entry
+            for entry in self.plan.entries
+            if entry_obstype(entry) == ObsType.ACTIVITY and int(entry.obsid) == obsid
+        ]
+        return bool(blocks) and all(float(entry.begin) > utime for entry in blocks)
+
+    def _settled_for(self, activity: ScheduledActivity, utime: float) -> bool:
+        """Whether the spacecraft has been at rest long enough for
+        ``activity`` since the last slew that counts for it."""
+        if activity.settled_seconds <= 0.0:
+            return True
+        for stopped, change in reversed(self._parallel_slews):
+            if change >= activity.settled_sun_vector_change_deg:
+                return utime - stopped >= activity.settled_seconds
+        return utime - self.ustart >= activity.settled_seconds
+
+    def _take_activities_in_parallel(self, utime: float) -> None:
+        """Take a step of the first parallel activity that can be taken beside
+        the observation the plan is collecting now
+        (``ScheduledActivity.parallel_lead_seconds``).
+
+        An activity is taken while the plan still holds its whole block
+        ahead, its instrument is in a non-observing mode in the observation,
+        and the spacecraft has been settled for as long as the activity
+        asks. The stretch is recorded on the observation's entry and its
+        data stored. Once the whole activity is taken its block is left out:
+        the next plan, built at once where rapid replans are on, does not
+        hold it, and a block already committed is not commanded."""
+        host = self._active_entry
+        if host is not None and host is not self._parallel_host:
+            self._parallel_host = host
+            if float(host.slewtime or 0.0) > 0.0:
+                self._parallel_slews.append(
+                    (
+                        float(host.begin)
+                        + float(host.slewtime)
+                        - float(getattr(host, "settle_seconds", 0.0) or 0.0),
+                        float(getattr(host, "sun_vector_change_deg", 0.0) or 0.0),
+                    )
+                )
+        if (
+            host is None
+            or entry_obstype(host) not in PLAN_SCIENCE_OBSTYPES
+            or self.acs.acsmode != ACSMode.SCIENCE
+            or host.collection_begin is None
+            or host.collection_end is None
+            or not float(host.collection_begin) <= utime < float(host.collection_end)
+        ):
+            return
+        host_modes = host.instrument_modes_at(utime)
+        payload = self.config.payload
+        for obsid, activity in self._parallel_whole.items():
+            if obsid in self._parallel_complete or activity.parallel_from > utime:
+                continue
+            name = activity.for_instrument
+            assert name is not None
+            host_mode = host_modes.get(name)
+            if host_mode is not None and payload.observes_in(name, host_mode):
+                continue
+            if not self._activity_block_ahead(obsid, utime):
+                continue
+            if not self._settled_for(activity, utime):
+                continue
+            self._take_parallel_step(activity, host, utime)
+            return
+
+    def _take_parallel_step(
+        self, activity: ScheduledActivity, host: PlanEntry, utime: float
+    ) -> None:
+        assert activity.obsid is not None and host.collection_end is not None
+        whole = float(activity.duration_seconds)
+        before = self._parallel_done.get(activity.obsid, 0.0)
+        left = whole - before
+        taken = min(float(self.step_size), left, float(host.collection_end) - utime)
+        if taken <= 0.0:
+            return
+        data_gb = float(activity.data_gb) * taken / whole
+        if data_gb > 0.0:
+            piece = activity.model_copy(update={"data_gb": data_gb})
+            self._add_activity_data(
+                data_gb,
+                piece.plan_entry(
+                    self.config,
+                    (float(self.acs.ra), float(self.acs.dec), float(self.acs.roll)),
+                    begin=utime,
+                ),
+            )
+        end = utime + taken
+        stretches = host.parallel_activities
+        last = stretches[-1] if stretches else None
+        record = self.parallel_activities[-1] if self.parallel_activities else None
+        if (
+            last is not None
+            and record is not None
+            and last.obsid == activity.obsid
+            and last.end == utime
+            and record["host_obsid"] == host.obsid
+            and record["end"] == utime
+        ):
+            stretches[-1] = last.model_copy(
+                update={"end": end, "data_gb": last.data_gb + data_gb}
+            )
+            record["end"] = end
+        else:
+            stretches.append(
+                ParallelActivity(
+                    name=activity.name,
+                    obsid=activity.obsid,
+                    begin=utime,
+                    end=end,
+                    instrument_modes=activity.parallel_mode,
+                    data_gb=data_gb,
+                )
+            )
+            record = {
+                "name": activity.name,
+                "obsid": activity.obsid,
+                "host_obsid": host.obsid,
+                "host_name": host.name,
+                "begin": utime,
+                "end": end,
+                "completed": False,
+            }
+            self.parallel_activities.append(record)
+            self.log.log_event(
+                utime=utime,
+                event_type="ACTIVITY",
+                description=(
+                    f"Scheduled activity {activity.name} taken beside "
+                    f"{host.name} (obsid={host.obsid}), "
+                    f"{before:.0f}s of {whole:.0f}s done before"
+                ),
+                obsid=activity.obsid,
+                acs_mode=self.acs.acsmode,
+            )
+        self._parallel_done[activity.obsid] = before + taken
+        if left <= taken:
+            record["completed"] = True
+            self._parallel_complete.add(activity.obsid)
+            self._parallel_taken = True
+            self.log.log_event(
+                utime=end,
+                event_type="ACTIVITY",
+                description=(
+                    f"Scheduled activity {activity.name} completed beside "
+                    "observations: no block is held for it"
+                ),
+                obsid=activity.obsid,
+                acs_mode=self.acs.acsmode,
+            )
 
     def _credit_collection(self, entry: PlanEntry, start: float, stop: float) -> None:
         """Credit collected science to the target that requested it."""
@@ -297,9 +596,17 @@ class RollingHorizonDITL(DITL):
         if entry.calibration:
             target.record_calibration(stop, stop - start)
         else:
+            unanchored = (
+                getattr(target, "visit_series", None) is not None
+                and target.series_anchor is None
+            )
             target.record_collection(
                 stop, stop - start, visit=entry.visit, step=self.step_size
             )
+            if unanchored and target.series_anchor is not None:
+                # The later visits of the series now have their windows:
+                # they are planned at once, not at the next scheduled replan.
+                self._series_begun = True
         self._first_collection.setdefault(int(entry.obsid), start)
         for too in self.too_register:
             if too.obsid == entry.obsid:
@@ -310,20 +617,14 @@ class RollingHorizonDITL(DITL):
         assert entry is not None
         interrupted = self._pending_interruptions.pop(id(entry), None)
         super()._finish_active_entry(utime)
-        target = self._target_for(int(entry.obsid))
         if interrupted is not None:
             at = min(interrupted, utime)
+            target = self._target_for(int(entry.obsid))
             if target is not None:
-                # The visit this entry flew: a cut before it collected
-                # anything leaves the target's earlier visits as they were.
-                target.record_interruption(at, visit=entry.visit)
+                target.record_interruption(at, began=float(entry.begin))
             if entry is not target:
                 # Record this entry without a Pointing's parent delegation.
                 PlanEntry.record_interruption(entry, at)
-        elif target is not None:
-            # Ended without an interruption: a later one is not of the visit
-            # this entry collected.
-            target.end_visit_attempt()
 
     # ── Replanning ───────────────────────────────────────────────────────
 
@@ -398,9 +699,12 @@ class RollingHorizonDITL(DITL):
                     ),
                     reverse=True,
                 )
+        begun, self._series_begun = self._series_begun, False
+        # A block no longer needed frees its time for science.
+        begun, self._parallel_taken = begun or self._parallel_taken, False
         if scheduled:
             return ReplanReason.SCHEDULED, triggers
-        if triggers:
+        if triggers or (begun and self.rapid_replans):
             return ReplanReason.RAPID, triggers
         return None, []
 
@@ -499,6 +803,11 @@ class RollingHorizonDITL(DITL):
         self, utime: float, reason: ReplanReason, triggers: Sequence[TOORequest]
     ) -> None:
         """Keep committed activities and plan the rest of the horizon again."""
+        self._replan_search_iterations = []
+        self._replan_search_limits = []
+        self._replan_solver_search_statuses = []
+        self._replan_solver_search_limits = []
+        self._replan_solver_reused_chunks = 0
         # The first plan is built before the run, so nothing waits for it.
         cutoff = (
             self._ceil_step(utime)
@@ -510,14 +819,17 @@ class RollingHorizonDITL(DITL):
         planned = None
 
         began = time.perf_counter()
-        # The plan with the observation under way left whole, built before any cut.
+        # The plan with the observation under way left whole, built once
+        # and before any cut: a ToO it collects by its deadline waits for
+        # the observation, as it does in dispatch, and only a ToO it does
+        # not interrupts.
         whole_log = DITLLog()
         whole = (
             self._plan_after(utime, cutoff, whole_log)
             if triggers and self.allow_interrupts
             else None
         )
-        whole_seed_entries = self._last_seed_entries
+        whole_summary = self._last_plan
         for too in triggers:
             # Each attempt logs privately, so a rejected one leaves no trace
             # in the live log or its store.
@@ -564,7 +876,7 @@ class RollingHorizonDITL(DITL):
         if planned is None:
             if whole is not None:
                 planned = whole
-                self._last_seed_entries = whole_seed_entries
+                self._last_plan = whole_summary
                 self.log.add_events(whole_log.events)
             else:
                 planned = self._plan_after(utime, cutoff, self.log)
@@ -583,7 +895,15 @@ class RollingHorizonDITL(DITL):
             planning_seconds=planning_seconds,
             trigger_obsid=trigger.obsid if trigger is not None else None,
             interrupted_obsid=interrupted,
-            seed_entries=self._last_seed_entries,
+            seed_entries=self._last_plan.seed_entries,
+            solver_statuses=self._last_plan.solver_statuses,
+            solver_chunks_used=self._last_plan.solver_chunks_used,
+            solver_limits=self._last_plan.solver_limits,
+            search_iterations=self._replan_search_iterations,
+            search_limits=self._replan_search_limits,
+            solver_search_statuses=self._replan_solver_search_statuses,
+            solver_search_limits=self._replan_solver_search_limits,
+            solver_reused_chunks=self._replan_solver_reused_chunks,
         )
         self.replans.append(record)
         self.log.log_event(
@@ -615,9 +935,9 @@ class RollingHorizonDITL(DITL):
         progress, so they may not take its place either: a higher-ranked one
         would push the interrupting ToO past its deadline and undo the cut.
         They are held back while the interrupting ToO is placed, then the
-        plan up to and including its entry is pinned and the rest of the
-        horizon planned again with them; one whose deadline falls before the
-        entry ends waits for the next plan.
+        plan up to and including its whole visit is pinned and the rest of
+        the horizon planned again with them; one whose deadline falls before
+        that visit ends waits for the next plan.
         """
         waiting = [
             self._too_targets[id(request)]
@@ -636,9 +956,21 @@ class RollingHorizonDITL(DITL):
         if not waiting:
             log.add_events(first.events)
             return planned
-        follow = float(placed.end)
+        stop = planned[2].index(placed) + 1
+        pinned = planned[2][:stop]
+        visit = self._visit_step(placed, None) if placed.step is not None else None
+        for following in planned[2][stop:]:
+            if visit is None or following.step is None:
+                break
+            continued = self._visit_step(following, visit, continuing=True)
+            if continued is None:
+                break
+            pinned.append(following)
+            visit = continued
+        # A waiting request follows the whole interrupting visit, including
+        # calibration and its final cleanup, rather than only its first step.
+        follow = float(pinned[-1].end)
         held = [t for t in waiting if t.deadline is not None and t.deadline < follow]
-        pinned = planned[2][: planned[2].index(placed) + 1]
         again = DITLLog()
         replanned = self._plan_after(
             utime, cutoff, again, held=held, pinned=pinned, cut_entry=cut_entry
@@ -648,7 +980,8 @@ class RollingHorizonDITL(DITL):
 
     @staticmethod
     def _collects_by_deadline(entry: PlanEntry, too: TOORequest) -> bool:
-        """Whether a ToO's planned entry begins collecting by its deadline."""
+        """Whether a ToO's planned entry begins collecting by the ToO's
+        deadline, the latest its science may begin."""
         if too.deadline is None:
             return True
         begins = (
@@ -668,6 +1001,18 @@ class RollingHorizonDITL(DITL):
                 if int(e.obsid) == obsid and entry_obstype(e) in PLAN_SCIENCE_OBSTYPES
             ),
             None,
+        )
+
+    def _seed_plan(self, start: float, end: float, source: Plan | None = None) -> Plan:
+        """Clip a source plan to the new horizon; default to the external seed."""
+        source = self.start_plan if source is None else source
+        assert source is not None
+        return Plan(
+            entries=[
+                entry
+                for entry in source
+                if float(entry.end) > start and float(entry.begin) < end
+            ]
         )
 
     def _plan_after(
@@ -700,6 +1045,9 @@ class RollingHorizonDITL(DITL):
         if horizon_end <= start:
             # Committed entries fill this horizon; keep them without scheduling more.
             return committed, dropped, list(pinned), 0
+        # The scheduler plans to here; what begins after the horizon is
+        # context for what comes before it and is not written to the plan.
+        plan_end = min(utime + self.context.total_seconds(), self.uend)
         start_deficit_wh, start_drive_state = self._battery_start(utime, start, leading)
         if self.include_passes and self._run_passes is None:
             # Predicted once, as every plan would predict them for itself:
@@ -739,10 +1087,29 @@ class RollingHorizonDITL(DITL):
             options["allocated"] = self.allocation.allocated(
                 [int(t.obsid) for t in targets if not t.done],
                 start,
-                horizon_end,
+                plan_end,
                 used,
             )
             options["allocation_bonus"] = self.allocation_bonus
+        self._last_seed_entries = 0
+        if (
+            self.start_plan is not None
+            and "start_plan" not in options
+            and isinstance(self.scheduler, type)
+            and issubclass(self.scheduler, LocalSearchScheduler)
+        ):
+            seed = self._seed_plan(start, plan_end)
+            self._last_seed_entries = len(seed)
+            if seed.entries:
+                options["start_plan"] = seed
+        if (
+            isinstance(self.scheduler, type)
+            and issubclass(self.scheduler, LocalSearchScheduler)
+            and "additional_start_plans" not in options
+        ):
+            incumbent = self._seed_plan(start, plan_end, self.plan)
+            if incumbent.entries:
+                options["additional_start_plans"] = (incumbent,)
         # The first committed fragment fixes when an activity actually started.
         activity_starts: dict[int, float] = {}
         for entry in leading:
@@ -763,11 +1130,28 @@ class RollingHorizonDITL(DITL):
                 assumed = activity.hold_start_for_run(self.ustart)
                 if assumed < self.ustart and actual_start is None:
                     actual_start = assumed
+            if (
+                activity.skippable
+                and actual_start is None
+                and activity.latest_start < start
+            ):
+                # Its start window closed without the activity being
+                # committed: an earlier plan skipped it, its instrument not
+                # being in use. It is not offered again, since it could no
+                # longer be reserved.
+                continue
+            if activity.obsid in self._parallel_complete:
+                continue  # Taken whole beside observations.
             begin = max(start, activity.begin)
             # A queued request still needs its full duration, even if overdue.
             duration = activity.duration_seconds
+            beside = 0.0
             if actual_start is not None:
                 duration -= begin - actual_start
+            else:
+                # What was taken beside observations is not held again.
+                beside = min(duration, self._parallel_done.get(activity.obsid, 0.0))
+                duration -= beside
             if duration <= 0:
                 continue  # Already completed by the committed entries.
             if actual_start is not None:
@@ -784,34 +1168,26 @@ class RollingHorizonDITL(DITL):
                     update={
                         "begin": begin,
                         "duration_seconds": duration,
-                        # Data is added once, when the activity first starts.
-                        "data_gb": activity.data_gb if actual_start is None else 0.0,
+                        # Data is added once, when the activity first starts,
+                        # less the share stored with what was taken beside
+                        # observations.
+                        "data_gb": activity.data_gb
+                        * (1.0 - beside / activity.duration_seconds)
+                        if actual_start is None
+                        else 0.0,
                         "slide_seconds": 0.0
                         if partial_open
                         else max(0.0, activity.latest_start - begin),
                     }
                 )
             )
-        self._last_seed_entries = 0
-        if self.start_plan is not None and "start_plan" not in options:
-            # The start plan's entries overlapping this horizon.
-            seed = Plan(
-                entries=[
-                    entry
-                    for entry in self.start_plan
-                    if float(entry.end) > start and float(entry.begin) < horizon_end
-                ]
-            )
-            self._last_seed_entries = len(seed)
-            if seed.entries:
-                options["start_plan"] = seed
         scheduler = self.scheduler(
             self.config,
             # Finished and held targets too: the scheduler does not place
             # them, but their science counts towards their programs' shares.
             targets,
             _as_datetime(start),
-            _as_datetime(horizon_end),
+            _as_datetime(plan_end),
             step_size=self.step_size,
             include_passes=self.include_passes,
             log=log,
@@ -831,17 +1207,57 @@ class RollingHorizonDITL(DITL):
             activities=activities,
             **options,  # type: ignore[arg-type]
         )
-        entries = scheduler.schedule().entries
+        entries = self._written(scheduler.schedule().entries, horizon_end)
         for entry in entries:
             hold = activity_holds.get(int(entry.obsid))
             if entry_obstype(entry) == ObsType.ACTIVITY and hold is not None:
                 entry.activity_hold_begin, entry.activity_hold_end = hold
+        self._last_plan = _PlanSummary.of(scheduler, self._last_seed_entries)
+        # Rejected candidate plans can also have a load-dependent search.
+        # Keep every attempt's endings even if an earlier plan is selected.
+        self._replan_search_iterations.extend(self._last_plan.search_iterations)
+        self._replan_search_limits.extend(self._last_plan.search_limits)
+        self._replan_solver_search_statuses.extend(
+            self._last_plan.solver_search_statuses
+        )
+        self._replan_solver_search_limits.extend(self._last_plan.solver_search_limits)
+        self._replan_solver_reused_chunks += self._last_plan.solver_reused_chunks
         return (committed, dropped, [*pinned, *entries], len(scheduler.unplaced))
+
+    def _written(
+        self, entries: Sequence[PlanEntry], horizon_end: float
+    ) -> list[PlanEntry]:
+        """The planned entries that are written to the plan: those that begin
+        before ``horizon_end``, and the steps after it that continue a
+        sequence visit under way there, which is taken whole. With no
+        context beyond the horizon that is every entry."""
+        written: list[PlanEntry] = []
+        visit: tuple[int, int] | None = None
+        for entry in entries:
+            if float(entry.begin) < horizon_end:
+                written.append(entry)
+                visit = (
+                    self._visit_step(entry, visit) if entry.step is not None else None
+                )
+                continue
+            if visit is None or entry.step is None:
+                break
+            continued = self._visit_step(entry, visit, continuing=True)
+            if continued is None:
+                break
+            written.append(entry)
+            visit = continued
+        return written
 
     def _planning_targets(
         self, committed: Sequence[PlanEntry], *, cut_entry: PlanEntry | None = None
     ) -> list[Pointing]:
-        """Project accepted or proposed cuts without changing flown history."""
+        """Project accepted or proposed cuts without changing flown history.
+
+        A window marked visited while collecting must reopen if this plan
+        stops its attempt short. The real request records that interruption
+        when its command finishes, after all science before the cut is credited.
+        """
         cuts = {
             int(entry.obsid): self._pending_interruptions[id(entry)]
             for entry in committed
@@ -859,7 +1275,8 @@ class RollingHorizonDITL(DITL):
             if at is None:
                 targets.append(target)
                 continue
-            # Share runtime bindings that cannot be copied.
+            # These read-only runtime inputs can contain native objects that
+            # cannot be copied. Every mutable part of request history is copied.
             memo: dict[int, object] = {}
             for runtime in (
                 target.config,
@@ -916,6 +1333,10 @@ class RollingHorizonDITL(DITL):
             return None
         category = self.merit_model.categories.get_category(int(entry.obsid))
         if not category.interruptible:
+            return None
+        if self.merit_model.groups.position(int(entry.obsid)) is not None:
+            # No other science goes between the observations of a
+            # consecutive group: the ToO waits for the group.
             return None
         target = self._too_targets[id(too)]
         too_value = self.merit_model.value_terms(
@@ -1208,7 +1629,8 @@ class RollingHorizonDITL(DITL):
             return None
         state = predict(end)
         if state is not None:
-            # Brake from the installed motion's actual terminal state.
+            # Retained entries can cut the originally installed motion. Brake
+            # from its actual terminal state rather than a rebuilt short track.
             brake = AttitudeTrajectory.braking(state, limits)
             rest = float(brake.end) if brake is not None else end
 
@@ -1280,12 +1702,53 @@ class RollingHorizonDITL(DITL):
             rest_time, attitude = max(
                 (self._rest_after(e) for e in pending), key=lambda rest: rest[0]
             )
-            return StartState(time=max(cutoff, rest_time), attitude=attitude)
-        # Before the first command, keep the pose the ACS actually holds.
+            return StartState(
+                time=max(cutoff, rest_time),
+                attitude=attitude,
+                instrument_last_used=self._instrument_last_used(committed, cutoff),
+            )
+        # Before the first command, the real ACS may already have an explicit
+        # initial pose. With no pending entry, keep the pose it actually holds;
+        # constructing a fresh ACS would silently replace that boundary state.
         return StartState(
             time=cutoff,
             attitude=(float(self.acs.ra), float(self.acs.dec), float(self.acs.roll)),
+            instrument_last_used=self._instrument_last_used(committed, cutoff),
         )
+
+    def _instrument_last_used(
+        self, committed: Sequence[PlanEntry], cutoff: float
+    ) -> dict[str, float]:
+        """When each instrument last observes before ``cutoff``, among the
+        science flown and the science committed, by instrument name."""
+        last: dict[str, float] = {}
+        for entry in [*self.plan.entries, *committed]:
+            name = entry.instrument_name
+            if name is None or entry_obstype(entry) not in PLAN_SCIENCE_OBSTYPES:
+                continue
+            if float(entry.begin) >= cutoff:
+                continue
+            ended = min(float(entry.end), cutoff)
+            last[name] = max(last.get(name, ended), ended)
+        return last
+
+    @property
+    def skipped_activities(self) -> list[ScheduledActivity]:
+        """The activities that may be skipped while their instrument is
+        unused (``ScheduledActivity.skip_if_unused_seconds``), are past
+        their latest end and were not held."""
+        held = {
+            entry.obsid
+            for entry in self.plan.entries
+            if entry_obstype(entry) == ObsType.ACTIVITY
+        }
+        return [
+            activity
+            for activity in self.activities
+            if activity.skippable
+            and activity.obsid not in held
+            and activity.latest_start + activity.duration_seconds <= self.uend
+        ]
 
     def _rest_after(self, entry: PlanEntry) -> tuple[float, Attitude]:
         """Return when an entry leaves the spacecraft at rest, and where.
@@ -1370,7 +1833,12 @@ class RollingHorizonDITL(DITL):
     def _reserved_visit_windows(
         self, committed: Sequence[PlanEntry], utime: float
     ) -> dict[int, int]:
-        """Recorded windows of whole visits still committed to collect after now."""
+        """Recorded windows of whole visits still committed to collect after now.
+
+        Preserve the window even when sequence overhead extends its science
+        into the next window's opening; elapsed time cannot identify it. A
+        pending cut attempt does not reserve its window against a whole retry.
+        """
         targets = {int(t.obsid): t for t in self.targets if t.visit_windows}
         windows: dict[int, int] = {}
         sequence_seconds: dict[tuple[int, int], float] = {}

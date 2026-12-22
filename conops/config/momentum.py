@@ -360,6 +360,18 @@ class StoredMomentumConfig(ConfigModel):
         default_factory=AtmosphereConfig,
         description="The atmosphere drag is computed in",
     )
+    linear_buildup_rate_n_m: float | None = Field(
+        default=None,
+        gt=0.0,
+        allow_inf_nan=False,
+        description=(
+            "A simplified build-up model: the stored momentum's norm grows at "
+            "this constant rate, in N m s per second (N m), whatever the orbit "
+            "and attitude. With capacity_n_m_s and thruster_dump, a dump is "
+            "called for every planning_level × capacity_n_m_s / rate seconds "
+            "of build-up. None: off"
+        ),
+    )
     geomagnetic_field: Literal["dipole", "igrf"] = Field(
         default="dipole",
         description=(
@@ -519,6 +531,7 @@ class StoredMomentumConfig(ConfigModel):
             self.gravity_gradient_enabled
             or self.solar_radiation_pressure_enabled
             or self.aerodynamic_drag_enabled
+            or self.linear_buildup_rate_n_m is not None
             or self.magnetorquer_max_dipole_a_m2 is not None
             or self.residual_dipole_body_a_m2 is not None
             or self.slew_momentum_enabled

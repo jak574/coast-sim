@@ -22,7 +22,7 @@ from ..common import (
     whole_steps,
 )
 from ..common.enums import ACSCommandType, SlewAlgorithm
-from ..common.ephemeris import position_vectors
+from ..common.ephemeris import position_vectors, sun_vector_change_deg
 from ..common.numerics import TIME_TOLERANCE_S
 from ..common.vector import (
     attitude_to_quat,
@@ -69,9 +69,11 @@ from ..targets import (
     TargetSlewEstimate,
     assign_obsids,
 )
+from ..targets.activity import uses_instrument, visit_seconds
 from ..targets.merit import MeritBreakdown, MeritModel
 from ..targets.plan_entry import (
     ActivityInterruption,
+    ParallelActivity,
     instrument_modes_of,
     observing_constraint_of,
     snapshot_min_seconds,
@@ -95,6 +97,10 @@ _ROOM_BISECTIONS = 40
 """What dispatch keeps the recorder below its planning limit by, as the
 schedulers' ledger does: the recorder's red alert fires at the threshold."""
 
+_SAFE_HOLD_CANDIDATES = 50
+"""Idle hold attitudes tried for an activity whose own attitude cannot be
+held, as the planners try (see ``priority_scheduler._SAFE_HOLD_CANDIDATES``)."""
+
 
 class _ObservationRequest(BaseModel):
     model_config = ConfigDict(frozen=True, arbitrary_types_allowed=True)
@@ -113,7 +119,7 @@ class _ScienceWindow(BaseModel):
 
 
 class _PausedActivity(BaseModel):
-    model_config = ConfigDict(frozen=True)
+    model_config = ConfigDict(frozen=True, arbitrary_types_allowed=True)
 
     source: ScheduledActivity
     remaining_seconds: float
@@ -293,8 +299,6 @@ class QueueDITL(DITLMixin, DITLStats):
         ends when one begins, the spacecraft holds its attitude in ACTIVITY mode for
         its length, and no observation starts before it ends."""
         self._active_activity: ScheduledActivity | None = None
-        self._activities_left: list[ScheduledActivity] = list(self.activities)
-        """The activities that have not begun, in time order."""
         self._activity_started: float = 0.0
         self._activity_hold_begin: float = 0.0
         self._automatic_dumps: set[int] = set()
@@ -308,6 +312,24 @@ class QueueDITL(DITLMixin, DITLStats):
         dump has no start it must keep, and waits for its firing attitude."""
         self._activity_slew: Slew | None = None
         self._activity_context: SchedulingContext | None = None
+        self._activities_left: list[ScheduledActivity] = list(self.activities)
+        self.skipped_activities: list[ScheduledActivity] = []
+        """Activities not held because the instrument each serves observed
+        nothing around it (``ScheduledActivity.skip_if_unused_seconds``)."""
+        self.parallel_activities: list[dict[str, object]] = []
+        """The stretches of scheduled activities taken beside observations
+        (``ScheduledActivity.parallel_lead_seconds``), in time order: the
+        activity's name and obsid, the host observation's obsid and name,
+        the stretch's begin and end, and whether it completed the activity."""
+        self._parallel_done: dict[int, float] = {}
+        """Seconds of each parallel activity taken so far, by its obsid."""
+        self._parallel_whole: dict[int, ScheduledActivity] = {}
+        """Each parallel activity as it was given, by its obsid."""
+        self._parallel_slews: list[tuple[float, float]] = []
+        """When each observation's slew stopped moving and how far it moved
+        the Sun's direction in the body frame, in degrees."""
+        self._parallel_host: object | None = None
+        self._check_parallel_activities()
         self._activity_end: float = 0.0
         self._activity_attitude: tuple[float, float, float] = (0.0, 0.0, 0.0)
         self._paused_activity: _PausedActivity | None = None
@@ -481,6 +503,11 @@ class QueueDITL(DITLMixin, DITLStats):
             # Nothing is inserted inside a sequence visit; the TOOs are
             # queued for the next selection.
             return False
+        if self.merit_model.groups.position(int(self.ppt.obsid)) is not None:
+            # No other science goes between the observations of a
+            # consecutive group; the TOOs are queued for the next selection
+            # after the group.
+            return False
         if not self.merit_model.category(self.ppt).interruptible:
             # The observation's category does not allow it to be cut short;
             # the TOOs are already queued for the next selection.
@@ -497,6 +524,11 @@ class QueueDITL(DITLMixin, DITLStats):
             if not too.interrupt:
                 continue
             if too.deadline is not None and utime > too.deadline:
+                continue
+            # Admission refuses a request its budget has no room for, and one
+            # whose next visit window is not open: neither is previewed.
+            within_budget = getattr(self.queue, "_within_budget", None)
+            if within_budget is not None and not within_budget(target):
                 continue
             visibility_window = target.visible(utime, utime)
             if not visibility_window:
@@ -526,6 +558,13 @@ class QueueDITL(DITLMixin, DITLStats):
             utime + ceil((cleanup_end - utime) / self.step_size) * self.step_size
         )
         if dispatch_time >= self._simulation_end_deadline():
+            return False
+        # A visit whose window is not open when the replacement would begin
+        # is refused by admission: it is not previewed.
+        outranking = [
+            item for item in outranking if self._visit_open_at(item[1], dispatch_time)
+        ]
+        if not outranking:
             return False
 
         if dispatch_time > utime:
@@ -646,7 +685,8 @@ class QueueDITL(DITLMixin, DITLStats):
             obsid=too.obsid,
             acs_mode=self.acs.acsmode,
         )
-        # Don't cut short a sequence visit admission already began.
+        # Admission may have begun the replacement's sequence visit; ending
+        # the interrupted observation must not cut that visit short.
         replacement_run = self._sequence
         self._sequence = None
         self._terminate_ppt(
@@ -717,6 +757,15 @@ class QueueDITL(DITLMixin, DITLStats):
                 )
         return volume
 
+    @staticmethod
+    def _visit_open_at(target: Pointing, utime: float) -> bool:
+        """Whether target may begin a visit at utime: it has no visit
+        windows, or its next one has opened."""
+        if not target.visit_windows:
+            return True
+        visit = target.next_visit(utime)
+        return visit is not None and target.visit_windows[visit].start <= utime
+
     def _preview_too_admission(
         self,
         dispatch_time: float,
@@ -779,7 +828,8 @@ class QueueDITL(DITLMixin, DITLStats):
         )
         if slew is None or preview.ppt is None:
             return None
-        # A sequence's first step stands for it; the candidate is its parent.
+        # A sequence target is taken up as its first step's pointing: the
+        # candidate behind it is the visit's parent.
         taken = preview._sequence.parent if preview._sequence is not None else None
         too, target, value = next(
             item
@@ -813,25 +863,26 @@ class QueueDITL(DITLMixin, DITLStats):
         self._committed_too = None
         target = commitment.target
         prepared = commitment.prepared
-        if isinstance(getattr(target, "sequence", None), ObservationSequence):
-            # The admitted observation is the sequence's first step.
+        # Freeze the admitted value on the parent before creating its first
+        # step. Every later step is built from this parent as well.
+        target.merit_breakdown = commitment.value
+        if target.sequence is not None:
+            # A sequence target is observed step by step: the admitted
+            # observation is its first step, which takes the prepared slew.
             target = self._begin_sequence(target, utime)
-        for name in (
-            "begin",
-            "end",
-            "slewtime",
-            "slewdist",
-            "slewpath",
-            "roll",
-            "spacecraft_attitude",
-            "instrument_name",
-            "slew_rate_fraction",
-            "collection_begin",
-            "collection_end",
-            "merit",
-        ):
-            setattr(target, name, getattr(prepared, name))
-        target.merit_breakdown = prepared.merit_breakdown
+        target.begin = prepared.begin
+        target.end = prepared.end
+        target.slewtime = prepared.slewtime
+        target.slewdist = prepared.slewdist
+        target.slewpath = prepared.slewpath
+        target.roll = prepared.roll
+        target.spacecraft_attitude = prepared.spacecraft_attitude
+        target.instrument_name = prepared.instrument_name
+        target.slew_rate_fraction = prepared.slew_rate_fraction
+        target.collection_begin = prepared.collection_begin
+        target.collection_end = prepared.collection_end
+        target.merit = prepared.merit
+        target.merit_breakdown = commitment.value
         commitment.slew.at = target
         self.log.log_event(
             utime=utime,
@@ -844,7 +895,8 @@ class QueueDITL(DITLMixin, DITLStats):
             obsid=target.obsid,
             acs_mode=self.acs.acsmode,
         )
-        # Don't cut the replacement's sequence visit when the old one ends.
+        # The sequence visit begun for the replacement must not be cut by
+        # the end of the observation it replaces.
         replacement_run = self._sequence
         self._sequence = None
         self._terminate_ppt(
@@ -984,6 +1036,7 @@ class QueueDITL(DITLMixin, DITLStats):
         # Set step_size from ephem
         self.step_size = self.ephem.step_size
         self._reset_stored_momentum_tracker()
+        self._reset_thermal_network()
 
         # Set ACS ephemeris if not already set
         if self.acs.ephem is None:
@@ -1021,6 +1074,9 @@ class QueueDITL(DITLMixin, DITLStats):
                 ra, dec, roll, obsid = self._pointing(utime)
                 self._sync_acs_slew_metadata()
                 mode = self.acs.get_mode(utime)
+
+            # Take a step of a parallel activity beside the observation
+            self._take_activities_in_parallel(utime, mode)
 
             # Begin or end a scheduled activity due now
             if self._manage_activities(utime, ra, dec, roll):
@@ -1121,6 +1177,263 @@ class QueueDITL(DITLMixin, DITLStats):
 
     # ── Scheduled activities ──────────────────────────────────────────────
 
+    def _instrument_unused(self, instrument: str, utime: float) -> tuple[float, float]:
+        """The stretch around ``utime`` in which ``instrument`` is known to
+        observe nothing: from its last observation in this run, or the run's
+        start where it has made none, to the end of a consecutive group
+        under way that does not use it, or ``utime`` where there is none."""
+        since = self.ustart
+        for entry in reversed(self.plan.entries):
+            if entry_obstype(entry) != ObsType.AT or not uses_instrument(
+                entry, instrument
+            ):
+                continue
+            # An observation under way ends later than now: in use now.
+            since = min(float(entry.end), utime) if entry.end else utime
+            break
+        until = utime
+        under_way = getattr(self.queue, "groups_under_way", None)
+        for _, members in under_way() if callable(under_way) else []:
+            if any(uses_instrument(member, instrument) for member in members):
+                continue
+            until = max(until, utime + sum(visit_seconds(m) for m in members))
+        return since, until
+
+    def _skip_unused_activities(self, utime: float) -> None:
+        """Skip each activity whose instrument is known to observe nothing
+        for long enough around it (``skip_if_unused_seconds``). A skipped
+        activity is not held and reserves no time."""
+        for activity in list(self._activities_left):
+            if not activity.skippable or activity.for_instrument is None:
+                continue
+            since, until = self._instrument_unused(activity.for_instrument, utime)
+            if not activity.skipped_in(since, until):
+                continue
+            self._activities_left = [
+                a for a in self._activities_left if a is not activity
+            ]
+            self.skipped_activities.append(activity)
+            self.log.log_event(
+                utime=utime,
+                event_type="ACTIVITY",
+                description=(
+                    f"Scheduled activity {activity.name} skipped: "
+                    f"{activity.for_instrument} observes nothing from "
+                    f"{unixtime2date(since)} to {unixtime2date(until)}"
+                ),
+                obsid=activity.obsid,
+                acs_mode=self.acs.acsmode,
+            )
+
+    def _check_parallel_activities(self) -> None:
+        """Raise unless each parallel activity puts its instrument in one of
+        that instrument's internal modes."""
+        for activity in self.activities:
+            if not activity.parallel:
+                continue
+            name = activity.for_instrument
+            assert name is not None
+            instrument = next(
+                (i for i in self.config.payload.instruments if i.name == name), None
+            )
+            own = (
+                instrument.mode(activity.instrument_modes[name])
+                if instrument is not None
+                else None
+            )
+            if own is None or not own.internal:
+                raise ValueError(
+                    f"parallel activity {activity.name!r} needs "
+                    f"{activity.instrument_modes[name]!r} to be an internal mode "
+                    f"of {name!r} (InstrumentMode.internal)"
+                )
+            if activity.obsid is not None:
+                self._parallel_whole[activity.obsid] = activity
+
+    def _replace_activity(
+        self, old: ScheduledActivity, new: ScheduledActivity | None
+    ) -> None:
+        """Put ``new`` where ``old`` waits to be held, or take it away."""
+        kept: list[ScheduledActivity] = []
+        for waiting in self._activities_left:
+            if waiting is not old:
+                kept.append(waiting)
+            elif new is not None:
+                kept.append(new)
+        self._activities_left = kept
+        if self._activity_waiting is old:
+            self._activity_waiting = new
+
+    def _settled_for(self, activity: ScheduledActivity, utime: float) -> bool:
+        """Whether the spacecraft has been at rest long enough for
+        ``activity`` since the last slew that counts for it."""
+        if activity.settled_seconds <= 0.0:
+            return True
+        for stopped, change in reversed(self._parallel_slews):
+            if change >= activity.settled_sun_vector_change_deg:
+                return utime - stopped >= activity.settled_seconds
+        return utime - self.ustart >= activity.settled_seconds
+
+    def _parallel_host_at(self, utime: float, mode: ACSMode) -> Pointing | None:
+        """The observation collecting at ``utime``, beside which an activity
+        may be taken; None while slewing, settling, in a setup or cleanup
+        step, in an activity, charging or in safe mode."""
+        ppt = self.ppt
+        if (
+            ppt is None
+            or mode != ACSMode.SCIENCE
+            or self._active_activity is not None
+            or ppt == self.charging_ppt
+            or self.acs.in_safe_mode
+            or ppt.collection_begin is None
+            or ppt.collection_end is None
+            or not float(ppt.collection_begin) <= utime < float(ppt.collection_end)
+        ):
+            return None
+        return ppt
+
+    def _take_activities_in_parallel(self, utime: float, mode: ACSMode) -> None:
+        """Take a step of the first parallel activity that can be taken beside
+        the observation collecting now (``ScheduledActivity.
+        parallel_lead_seconds``): its instrument, in a non-observing mode in
+        the observation, is put in the activity's mode for the step, the
+        activity's data for the step is stored, and the block the activity
+        would hold is shortened by the step, or dropped once nothing is left
+        of it."""
+        if not self._parallel_whole:
+            return
+        ppt = self.ppt
+        if ppt is not None and ppt is not self._parallel_host:
+            self._parallel_host = ppt
+            if float(ppt.slewtime or 0.0) > 0.0:
+                self._parallel_slews.append(
+                    (
+                        float(ppt.begin)
+                        + float(ppt.slewtime)
+                        - float(getattr(ppt, "settle_seconds", 0.0) or 0.0),
+                        float(getattr(ppt, "sun_vector_change_deg", 0.0) or 0.0),
+                    )
+                )
+        host = self._parallel_host_at(utime, mode)
+        if host is None:
+            return
+        host_modes = host.instrument_modes_at(utime)
+        payload = self.config.payload
+        for activity in self._activities_left:
+            if activity.parallel_from > utime:
+                break
+            name = activity.for_instrument
+            if not activity.parallel or name is None or activity.obsid is None:
+                continue
+            host_mode = host_modes.get(name)
+            if host_mode is not None and payload.observes_in(name, host_mode):
+                continue
+            if not self._settled_for(activity, utime):
+                continue
+            if activity.skippable:
+                since, until = self._instrument_unused(name, utime)
+                if activity.model_copy(update={"begin": utime}).skipped_in(
+                    since, until
+                ):
+                    continue
+            self._take_parallel_step(activity, host, utime)
+            return
+
+    def _take_parallel_step(
+        self, activity: ScheduledActivity, host: Pointing, utime: float
+    ) -> None:
+        assert activity.obsid is not None and host.collection_end is not None
+        whole = self._parallel_whole.get(activity.obsid, activity)
+        left = float(activity.duration_seconds)
+        taken = min(float(self.step_size), left, float(host.collection_end) - utime)
+        if taken <= 0.0:
+            return
+        data_gb = float(activity.data_gb) * taken / left
+        if data_gb > 0.0:
+            piece = activity.model_copy(update={"data_gb": data_gb})
+            self._add_activity_data(
+                data_gb,
+                piece.plan_entry(
+                    self.config,
+                    (float(self.acs.ra), float(self.acs.dec), float(self.acs.roll)),
+                    begin=utime,
+                ),
+            )
+        end = utime + taken
+        stretches = host.parallel_activities
+        last = stretches[-1] if stretches else None
+        record = self.parallel_activities[-1] if self.parallel_activities else None
+        if (
+            last is not None
+            and record is not None
+            and last.obsid == activity.obsid
+            and last.end == utime
+            and record["host_obsid"] == host.obsid
+            and record["end"] == utime
+        ):
+            stretches[-1] = last.model_copy(
+                update={"end": end, "data_gb": last.data_gb + data_gb}
+            )
+            record["end"] = end
+        else:
+            stretches.append(
+                ParallelActivity(
+                    name=activity.name,
+                    obsid=activity.obsid,
+                    begin=utime,
+                    end=end,
+                    instrument_modes=activity.parallel_mode,
+                    data_gb=data_gb,
+                )
+            )
+            record = {
+                "name": activity.name,
+                "obsid": activity.obsid,
+                "host_obsid": host.obsid,
+                "host_name": host.name,
+                "begin": utime,
+                "end": end,
+                "completed": False,
+            }
+            self.parallel_activities.append(record)
+            self.log.log_event(
+                utime=utime,
+                event_type="ACTIVITY",
+                description=(
+                    f"Scheduled activity {activity.name} taken beside "
+                    f"{host.name} (obsid={host.obsid}), "
+                    f"{whole.duration_seconds - left:.0f}s of "
+                    f"{whole.duration_seconds:.0f}s done before"
+                ),
+                obsid=activity.obsid,
+                acs_mode=self.acs.acsmode,
+            )
+        done = self._parallel_done.get(activity.obsid, 0.0) + taken
+        self._parallel_done[activity.obsid] = done
+        if left <= taken:
+            record["completed"] = True
+            self._replace_activity(activity, None)
+            self.log.log_event(
+                utime=end,
+                event_type="ACTIVITY",
+                description=(
+                    f"Scheduled activity {activity.name} completed beside "
+                    "observations: no block is held for it"
+                ),
+                obsid=activity.obsid,
+                acs_mode=self.acs.acsmode,
+            )
+            return
+        self._replace_activity(
+            activity,
+            activity.model_copy(
+                update={
+                    "duration_seconds": left - taken,
+                    "data_gb": float(activity.data_gb) - data_gb,
+                }
+            ),
+        )
+
     def _manage_activities(
         self, utime: float, ra: float, dec: float, roll: float
     ) -> bool:
@@ -1131,6 +1444,7 @@ class QueueDITL(DITLMixin, DITLStats):
         another activity is under way begins when that one ends, for its
         full length. Returns whether the spacecraft's state changed."""
         changed = False
+        self._skip_unused_activities(utime)
         active = self._active_activity
         fault_safe = self.acs.in_safe_mode
         if active is not None and fault_safe:
@@ -1147,12 +1461,16 @@ class QueueDITL(DITLMixin, DITLStats):
         elif (
             active is not None
             and active.desaturation
-            and active.attitude.fixed_pointing is not None
+            and (
+                active.attitude.fixed_pointing is not None
+                or self._activity_slew is not None
+            )
             and utime >= self._activity_hold_begin
         ):
             self.acs.begin_desaturation()
         elif (
             active is not None
+            and not active.safe_hold
             and not active.desaturation
             and utime >= self._activity_hold_begin
         ):
@@ -1262,36 +1580,6 @@ class QueueDITL(DITLMixin, DITLStats):
                 changed = True
         return changed
 
-    def _activity_meets_safe_mode(
-        self, utime: float, attitude: tuple[float, float, float]
-    ) -> None:
-        """Safe mode is on during the activity under way. It takes the
-        spacecraft to its own attitude, so an activity that asked for one is
-        no longer recorded as holding it: it runs on as one that holds the
-        attitude it finds, recorded where safe mode has the spacecraft by
-        the activity's end. A dump does not fire in safe mode, and is ended
-        there (see :meth:`_end_activity`)."""
-        active = self._active_activity
-        assert active is not None
-        if self._activity_safe_mode is None:
-            self._activity_safe_mode = utime
-        if self._activity_slew is not None:
-            self._activity_slew = None
-            self._activity_left_pose = True
-            self.log.log_event(
-                utime=utime,
-                event_type="ACTIVITY",
-                description=(
-                    f"Safe mode began during scheduled activity {active.name}: "
-                    "its requested attitude is not held, and it holds the "
-                    "attitude safe mode has"
-                ),
-                obsid=active.obsid,
-                acs_mode=self.acs.acsmode,
-            )
-        if self._activity_left_pose:
-            self._activity_attitude = attitude
-
     def _defer_activity_for_charging(
         self, activity: ScheduledActivity, utime: float
     ) -> None:
@@ -1332,6 +1620,36 @@ class QueueDITL(DITLMixin, DITLStats):
             charge_wh=float(self.battery.charge_level),
             drive_state=self.acs.solar_array_drive_state,
         )
+
+    def _activity_meets_safe_mode(
+        self, utime: float, attitude: tuple[float, float, float]
+    ) -> None:
+        """Safe mode is on during the activity under way. It takes the
+        spacecraft to its own attitude, so an activity that asked for one is
+        no longer recorded as holding it: it runs on as one that holds the
+        attitude it finds, recorded where safe mode has the spacecraft by
+        the activity's end. A dump does not fire in safe mode, and is ended
+        there (see :meth:`_end_activity`)."""
+        active = self._active_activity
+        assert active is not None
+        if self._activity_safe_mode is None:
+            self._activity_safe_mode = utime
+        if self._activity_slew is not None:
+            self._activity_slew = None
+            self._activity_left_pose = True
+            self.log.log_event(
+                utime=utime,
+                event_type="ACTIVITY",
+                description=(
+                    f"Safe mode began during scheduled activity {active.name}: "
+                    "its requested attitude is not held, and it holds the "
+                    "attitude safe mode has"
+                ),
+                obsid=active.obsid,
+                acs_mode=self.acs.acsmode,
+            )
+        if self._activity_left_pose:
+            self._activity_attitude = attitude
 
     def _activity_model(self) -> SchedulingContext:
         """Geometry shared with the planners, for explicit activity ingress."""
@@ -1412,6 +1730,81 @@ class QueueDITL(DITLMixin, DITLStats):
                     return ingress
         except ValueError as exc:
             raise ActivitySchedulingError(activity, str(exc)) from exc
+        return None
+
+    def _safe_hold_ingress(
+        self,
+        activity: ScheduledActivity,
+        utime: float,
+        attitude: tuple[float, float, float],
+        *,
+        resumed: bool,
+    ) -> Slew | None:
+        """The slew to a safe attitude for an activity that holds the
+        attitude it finds the spacecraft at, where that attitude cannot be
+        held through the activity; None where it can, or where no safe
+        attitude is reached in the activity's start window.
+
+        The planners do the same for a block that follows what precedes it
+        (see ``PriorityScheduler._connect``): the attitude is one of the
+        idle hold candidates, held without a violation from the slew's end
+        through the activity, and reached by a slew whose path is clear. A
+        thruster dump called for where the Earth's limb or the Sun is about
+        to cross the attitude held is the usual case. With none found the
+        activity holds the attitude it has, as before.
+        """
+        if resumed:
+            return None
+        assert activity.obsid is not None
+        ctx = self._activity_model()
+        mode = activity.hold_mode
+        start = ctx.ceil_step(self.acs.handoff_ready_time(utime))
+        hold_begin = max(self._activity_hold_begin, start)
+        end = min(hold_begin + activity.duration_seconds, self.uend)
+        if ctx.first_hold_violation(attitude, hold_begin, end, mode) is None:
+            return None
+        origin = self.acs.predicted_attitude(start)
+        candidates = ctx.idle_hold_candidates(origin, start)
+        for _, candidate in zip(range(_SAFE_HOLD_CANDIDATES), candidates):
+            slew = ctx.slew(
+                origin, candidate, start, obstype=ObsType.IDLE, obsid=activity.obsid
+            )
+            arrival = ctx.ceil_step(float(slew.slewend))
+            begin = max(self._activity_hold_begin, arrival)
+            if (activity.fixed and begin > activity.begin) or (
+                activity.slides and begin > activity.latest_start
+            ):
+                continue
+            hold_end = min(begin + activity.duration_seconds, self.uend)
+            if (
+                ctx.first_slew_violation(slew, ACSMode.SLEWING) is None
+                and ctx.first_hold_violation(
+                    candidate, slew.slewend, begin, ACSMode.IDLE
+                )
+                is None
+                and ctx.first_hold_violation(candidate, begin, hold_end, mode) is None
+            ):
+                self.log.log_event(
+                    utime=utime,
+                    event_type="ACTIVITY",
+                    description=(
+                        f"Scheduled activity {activity.name} cannot hold the "
+                        "attitude it has; slewing to a safe attitude for it"
+                    ),
+                    obsid=activity.obsid,
+                    acs_mode=self.acs.acsmode,
+                )
+                return slew
+        self.log.log_event(
+            utime=utime,
+            event_type="ACTIVITY",
+            description=(
+                f"Scheduled activity {activity.name} cannot hold the attitude it "
+                "has and no safe attitude is reached in time; holding it as it is"
+            ),
+            obsid=activity.obsid,
+            acs_mode=self.acs.acsmode,
+        )
         return None
 
     def _activity_path_allowed(
@@ -1554,6 +1947,8 @@ class QueueDITL(DITLMixin, DITLStats):
             return None
         for activity in self._activities_left:
             if (
+                # Any attitude of its own needs the turn, a power-positive
+                # one as much as a fixed one.
                 activity.attitude.kind == "inherited"
                 or activity.begin <= utime
                 or self._dump_held_back(activity, utime)
@@ -1660,6 +2055,9 @@ class QueueDITL(DITLMixin, DITLStats):
         if level is None or tracker is None:
             return
         if any(a.desaturation for a in self._activities_left):
+            return
+        if self.acs.in_safe_mode:
+            # The thrusters do not fire in safe mode.
             return
         if self.acs.in_safe_mode:
             # The thrusters do not fire in safe mode.
@@ -2250,6 +2648,10 @@ class QueueDITL(DITLMixin, DITLStats):
     ) -> None:
         self._activity_continuation = continuation
         self._charge_waiting_activity = None
+        if self._activity_release_time(utime) > utime:
+            raise ActivitySchedulingError(
+                activity, "observation cleanup/handoff has not finished before ingress"
+            )
         # Delayed by a slew, an observation or the activity that was under
         # way at its start, the activity keeps its length from when it begins.
         delayed = (
@@ -2293,7 +2695,6 @@ class QueueDITL(DITLMixin, DITLStats):
         self.acs.end_science_observation(utime)
         self._activities_left = [a for a in self._activities_left if a is not activity]
         self._active_activity = activity
-        assert activity.obsid is not None
         self._activity_started = utime
         self._activity_attitude = attitude
         self._activity_waiting = None
@@ -2302,25 +2703,26 @@ class QueueDITL(DITLMixin, DITLStats):
         self._activity_safe_mode = utime if self.acs.in_safe_mode else None
         self._activity_left_pose = False
         explicit = activity.attitude.kind != "inherited"
-        if explicit and self.acs.in_safe_mode:
+        if self.acs.in_safe_mode:
             # Safe mode keeps the attitude it has: the ACS refuses any turn
             # but its own. The activity is held there, as one that holds the
             # attitude it finds, and is not recorded as flown at an attitude
             # the spacecraft never took.
-            self._activity_left_pose = True
-            self.log.log_event(
-                utime=utime,
-                event_type="ACTIVITY",
-                description=(
-                    f"Scheduled activity {activity.name} begins in safe mode: "
-                    "its requested attitude is not flown, and it holds the "
-                    "attitude safe mode has"
-                ),
-                obsid=activity.obsid,
-                acs_mode=self.acs.acsmode,
-            )
+            ingress = None
+            if explicit:
+                self._activity_left_pose = True
+                self.log.log_event(
+                    utime=utime,
+                    event_type="ACTIVITY",
+                    description=(
+                        f"Scheduled activity {activity.name} begins in safe mode: "
+                        "its requested attitude is not flown, and it holds the "
+                        "attitude safe mode has"
+                    ),
+                    obsid=activity.obsid,
+                    acs_mode=self.acs.acsmode,
+                )
         elif explicit:
-            ctx = self._activity_model()
             ingress = self._activity_ingress(
                 activity, utime, hold_start=hold_start, resumed=resumed
             )
@@ -2329,6 +2731,12 @@ class QueueDITL(DITLMixin, DITLStats):
                     activity,
                     "no safe ingress reaches the requested attitude in its start window for the full hold",
                 )
+        else:
+            ingress = self._safe_hold_ingress(
+                activity, utime, attitude, resumed=resumed
+            )
+        if ingress is not None:
+            ctx = self._activity_model()
             fixed = (
                 float(ingress.endra),
                 float(ingress.enddec),
@@ -2384,6 +2792,10 @@ class QueueDITL(DITLMixin, DITLStats):
             self.config, self._activity_attitude, begin=self._activity_started
         )
         entry.end = min(utime, self._activity_end)
+        entry.activity_resumed = self._activity_continuation
+        if self._activity_continuation:
+            entry.activity_requires_stationary = True
+        entry.activity_interruption = interruption
         interrupted = activity.desaturation and self._activity_safe_mode is not None
         if interrupted:
             # The thrusters do not fire in safe mode: the dump stops where
@@ -2392,10 +2804,6 @@ class QueueDITL(DITLMixin, DITLStats):
             entry.end = min(
                 entry.end, max(self._activity_safe_mode, self._activity_started)
             )
-        entry.activity_resumed = self._activity_continuation
-        if self._activity_continuation:
-            entry.activity_requires_stationary = True
-        entry.activity_interruption = interruption
         entry.activity_hold_begin = self._activity_hold_begin
         entry.activity_hold_end = self._activity_end
         if self._activity_slew is not None:
@@ -2428,9 +2836,9 @@ class QueueDITL(DITLMixin, DITLStats):
             acs_mode=self.acs.acsmode,
         )
         self._active_activity = None
+        self.acs.end_activity_hold()
         if activity.safe_hold:
             self.acs.end_safe_hold()
-        self.acs.end_activity_hold()
         if activity.desaturation:
             self.acs.end_desaturation()
             if entry.activity_finishes and not interrupted:
@@ -2446,12 +2854,19 @@ class QueueDITL(DITLMixin, DITLStats):
         if ppt is None:
             return None
         deadline = self._own_deadline(ppt)
-        group = self.merit_model.group(ppt)
-        if group is not None and group.window_deadline is not None:
+        # Its group's window deadline applies as its own does, to the first
+        # step of a sequence visit as to any other observation.
+        obsid = getattr(ppt, "obsid", None)
+        # A test double's observation has no obsid to look a group up by.
+        group = (
+            self.merit_model.groups.group_of(obsid)
+            if isinstance(obsid, int) and not isinstance(obsid, bool)
+            else None
+        )
+        group_deadline = group.bounds[1] if group is not None else None
+        if group_deadline is not None:
             deadline = (
-                group.window_deadline
-                if deadline is None
-                else min(deadline, group.window_deadline)
+                group_deadline if deadline is None else min(deadline, group_deadline)
             )
         return deadline
 
@@ -2462,13 +2877,14 @@ class QueueDITL(DITLMixin, DITLStats):
             and self._sequence.index == 0
             and ppt.obsid == self._sequence.parent.obsid
         ):
-            # The first step must still meet the visit's latest collection start.
+            # The first step is admitted in place of its parent. Its exact
+            # ingress must still meet the visit's latest collection start.
+            # Subsequent steps belong to the already admitted whole visit.
             return self._sequence.parent.current_deadline
         current = getattr(ppt, "current_deadline", None)
-        if isinstance(current, (int, float)):
-            return float(current)
-        deadline = getattr(ppt, "deadline", None)
-        return float(deadline) if isinstance(deadline, (int, float)) else None
+        if not isinstance(current, (int, float)):
+            current = getattr(ppt, "deadline", None)
+        return float(current) if isinstance(current, (int, float)) else None
 
     def _next_activity_begin(
         self, after: float, *, protected_visit: bool = False
@@ -2515,9 +2931,7 @@ class QueueDITL(DITLMixin, DITLStats):
         ppt = self.ppt
         if run is None or ppt is None:
             return True
-        context = SchedulingContext(
-            self.config, self.begin, self.end, step_size=self.step_size
-        )
+        context = self._activity_model()
         parent = run.parent
         sequence = run.sequence
         if (
@@ -2528,7 +2942,7 @@ class QueueDITL(DITLMixin, DITLStats):
         ):
             return False
         cursor = (
-            float(ppt.collection_begin)
+            float(ppt.collection_begin or slew.slewend)
             + sequence.steps[0].duration_seconds
             + self._ppt_timing(ppt).post_collection_seconds
         )
@@ -2556,16 +2970,21 @@ class QueueDITL(DITLMixin, DITLStats):
             )
             if cursor > context.uend:
                 return False
+            # A step whose pointing sets before it ends would be dropped when
+            # the visit reaches it, and the visit cut short. The planners place
+            # a visit only where every step is visible, so the visit is not
+            # started here either.
+            if not pointing.visible(float(following.slewend), cursor):
+                return False
             previous = pose
-        visit_end = context.ceil_step(cursor)
         activity_begin = self._next_activity_begin(
             float(slew.slewstart), protected_visit=True
         )
-        if activity_begin is not None and visit_end > activity_begin:
+        if activity_begin is not None and context.ceil_step(cursor) > activity_begin:
             return False
         return (
-            parent.forbids_eclipse() is not True
-            or parent.eclipse_violation(float(slew.slewend), visit_end) is None
+            parent.eclipse_violation(float(slew.slewend), context.ceil_step(cursor))
+            is None
         )
 
     def _begin_sequence(self, parent: Pointing, utime: float) -> Pointing:
@@ -2592,6 +3011,10 @@ class QueueDITL(DITLMixin, DITLStats):
             )
         finally:
             run.advancing = False
+        if complete and step.momentum_dump:
+            self._unload_stored_momentum(utime, run.parent.obsid)
+            # The wheels are empty: nothing called for before the dump stands.
+            self._dump_pending = False
         last = run.index + 1 == len(run.sequence.steps)
         if not complete or (run.ending and not last):
             self._cut_sequence(utime)
@@ -2622,7 +3045,7 @@ class QueueDITL(DITLMixin, DITLStats):
         if run is None:
             return
         self._sequence = None
-        run.parent.record_interruption(utime)
+        run.parent.record_interruption(utime, began=run.begun)
         self.log.log_event(
             utime=utime,
             event_type="OBSERVATION",
@@ -3201,6 +3624,9 @@ class QueueDITL(DITLMixin, DITLStats):
                 self.config.solar_panel,
                 observing_constraint_of(self.ppt, self.constraint),
                 drive_state=self.acs.solar_array_drive_state,
+                max_roll_from_optimum=(
+                    self.config.spacecraft_bus.attitude_control.max_roll_from_optimum_deg
+                ),
             )
             roll_offset_deg = (instrument_roll - nominal_roll + 180.0) % 360.0 - 180.0
         else:
@@ -3214,14 +3640,22 @@ class QueueDITL(DITLMixin, DITLStats):
             )
             roll_offset_deg = (roll - nominal_roll + 180.0) % 360.0 - 180.0
 
+        telescope_ra, telescope_dec = self._telescope_line_of_sight(
+            ra, dec, roll, self.ppt
+        )
         _q = attitude_to_quat(ra, dec, roll)
         momentum_sample = self._update_stored_momentum(utime, _pos, _q, index=ei)
         drive_angles = self._solar_array_drive_telemetry()
+        radiator_temperatures, node_temperatures, radiator_heat_w = (
+            self._thermal_telemetry(utime, mode, bus_power, payload_power)
+        )
         return Housekeeping(
             timestamp=datetime.fromtimestamp(utime, tz=timezone.utc),
             ra=ra,
             dec=dec,
             roll=roll,
+            telescope_ra=telescope_ra,
+            telescope_dec=telescope_dec,
             roll_offset_deg=roll_offset_deg,
             acs_mode=mode,
             collection_seconds=self._collection_seconds_for_step(utime, mode),
@@ -3243,6 +3677,15 @@ class QueueDITL(DITLMixin, DITLStats):
             sun_angle_deg=self._compute_sun_angle(utime, ra, dec, ephem_index=ei),
             earth_angle_deg=self._compute_earth_angle(utime, ra, dec, ephem_index=ei),
             moon_angle_deg=self._compute_moon_angle(utime, ra, dec, ephem_index=ei),
+            telescope_sun_angle_deg=self._compute_sun_angle(
+                utime, telescope_ra, telescope_dec, ephem_index=ei
+            ),
+            telescope_earth_angle_deg=self._compute_earth_angle(
+                utime, telescope_ra, telescope_dec, ephem_index=ei
+            ),
+            telescope_moon_angle_deg=self._compute_moon_angle(
+                utime, telescope_ra, telescope_dec, ephem_index=ei
+            ),
             for_solid_angle_sr=(
                 self.constraint.instantaneous_field_of_regard(utime=utime)
                 if self.calculate_field_of_regard
@@ -3263,7 +3706,9 @@ class QueueDITL(DITLMixin, DITLStats):
             telescope_hard_violations=self.acs.telescope_hard_violations,
             radiator_sun_exposure=self.acs.radiator_sun_exposure,
             radiator_earth_exposure=self.acs.radiator_earth_exposure,
-            radiator_heat_dissipation_w=self.acs.radiator_heat_dissipation_w,
+            radiator_heat_dissipation_w=radiator_heat_w,
+            radiator_temperatures_k=radiator_temperatures,
+            thermal_node_temperatures_k=node_temperatures,
             sun_body_vector=sun_body_vector,
             earth_body_vector=earth_body_vector,
             quat_w=float(_q[0]),
@@ -3429,7 +3874,12 @@ class QueueDITL(DITLMixin, DITLStats):
         preserve_collection_window: bool = False,
         preserve_begin: bool = False,
     ) -> None:
-        """Copy slew timing and physical attitude onto a plan entry."""
+        """Copy slew timing and physical attitude onto a plan entry.
+
+        Execution may shorten a predicted slew. Preserve the admitted science
+        bounds when syncing it: an early arrival must not enlarge collection,
+        while a late arrival can still reduce the science that fits.
+        """
         collection_begin, collection_end = entry.collection_begin, entry.collection_end
         if preserve_begin:
             entry.slewtime = ceil(float(slew.slewend) - float(entry.begin))
@@ -3439,6 +3889,8 @@ class QueueDITL(DITLMixin, DITLStats):
         entry.slew_rate_fraction = slew.rate_fraction
         entry.slewdist = float(slew.slewdist)
         entry.great_circle_deg = float(slew.great_circle_deg)
+        entry.sun_vector_change_deg = float(slew.sun_vector_change_deg)
+        entry.settle_seconds = float(slew.settle_seconds or 0.0)
         entry.slewpath = slew.slewpath
         if entry.uses_mounted_attitude():
             entry.spacecraft_attitude = (
@@ -3528,6 +3980,8 @@ class QueueDITL(DITLMixin, DITLStats):
             entry.slewtime = int(round(slew.slewtime))
             entry.slewdist = float(slew.slewdist)
             entry.great_circle_deg = float(slew.great_circle_deg)
+            entry.sun_vector_change_deg = float(slew.sun_vector_change_deg)
+            entry.settle_seconds = float(slew.settle_seconds or 0.0)
             entry.roll = float(slew.endroll)
 
     def _sync_slew_metadata(self, slew: Slew) -> None:
@@ -3563,7 +4017,10 @@ class QueueDITL(DITLMixin, DITLStats):
             if self._entry_matches_science_slew(entry, slew):
                 update_end = entry.end >= entry.begin + DAY_SECONDS
                 self._apply_slew_metadata(
-                    entry, slew, update_end=update_end, preserve_collection_window=True
+                    entry,
+                    slew,
+                    update_end=update_end,
+                    preserve_collection_window=True,
                 )
                 return
 
@@ -3584,7 +4041,8 @@ class QueueDITL(DITLMixin, DITLStats):
         self, utime: float, execution_time: float
     ) -> tuple[float, float, float]:
         """Predict the physical start, including tracking as well as target slews."""
-        state = self.acs.science_stop_state(utime)
+        stop = getattr(self.acs, "science_stop_state", None)
+        state = stop(utime) if callable(stop) else None
         if isinstance(state, AttitudeState) and state.utime <= execution_time:
             return state.attitude
         return self.acs.predicted_attitude(execution_time)
@@ -4010,6 +4468,7 @@ class QueueDITL(DITLMixin, DITLStats):
             self.emergency_charging.current_charging_ppt = None
             return
 
+        self._pause_activity_for_charging(utime)
         if self.ppt is not None and utime >= self.ppt.end:
             # Finished, not interrupted.
             if self._sequence is not None and self.ppt.step is not None:
@@ -4019,7 +4478,6 @@ class QueueDITL(DITLMixin, DITLStats):
                 self._terminate_ppt(
                     utime, reason="Time window elapsed, ending observation"
                 )
-        self._pause_activity_for_charging(utime)
         interrupted_ppt = self.ppt
         self.charging_ppt = charging_ppt
         if interrupted_ppt is not None and not interrupted_ppt.done:
@@ -4418,6 +4876,8 @@ class QueueDITL(DITLMixin, DITLStats):
         if slew is not None:
             entry.slewdist = float(slew.slewdist)
             entry.great_circle_deg = float(slew.great_circle_deg)
+            entry.sun_vector_change_deg = float(slew.sun_vector_change_deg)
+            entry.settle_seconds = float(slew.settle_seconds or 0.0)
             if slew.obstype == ObsType.IDLE:
                 entry.contact_ingress = "reposition"
         entry.obsid = gspass.obsid
@@ -4998,10 +5458,8 @@ class QueueDITL(DITLMixin, DITLStats):
             self._close_last_plan_entry(utime)
 
         if interrupted:
-            self.ppt.record_interruption(utime)
+            self.ppt.record_interruption(utime, began=float(self.ppt.begin))
             self._log_cut_visit(utime)
-        else:
-            self.ppt.end_visit_attempt()
         if mark_done:
             self.ppt.done = True
 
@@ -5019,7 +5477,8 @@ class QueueDITL(DITLMixin, DITLStats):
         request = self._request_of(self.ppt)
         if not request.visit_windows:
             return
-        # Keep the visit identity; the flown visit may pass the next window.
+        # Admission windows bound the start, so the flown visit can extend
+        # past the next window's opening. Keep the entry's visit identity.
         index = self.ppt.visit
         if index is None or request.visit_complete(index):
             return
@@ -5089,7 +5548,9 @@ class QueueDITL(DITLMixin, DITLStats):
         trajectory = executor._trajectory if executor is not None else None
         stop = self.acs.science_stop_state(now)
         if isinstance(stop, AttitudeState) and executor is not None:
-            # Check the brake that ends this observation before the replacement.
+            # Admission will end this observation before commanding the
+            # replacement. Check that brake and its rest pose, rather than
+            # the tracking/ingress trajectory it will replace.
             trajectory = AttitudeTrajectory.braking(
                 executor.predict(now), self.config.spacecraft_bus.attitude_control
             )
@@ -5286,7 +5747,11 @@ class QueueDITL(DITLMixin, DITLStats):
 
     def _science_deadline_inputs(self, current_time: float) -> _ScienceDeadlineInputs:
         """Calculate deadline inputs that are stable during one queue fetch."""
-        openings = getattr(self.queue, "request_openings", None)
+        # The queue computed these for the fetch under way; a queue without
+        # the saved copy, such as a test double's, computes them now.
+        openings = getattr(self.queue, "openings_at", None)
+        if not callable(openings):
+            openings = getattr(self.queue, "request_openings", None)
         requests = openings(current_time) if callable(openings) else None
         return _ScienceDeadlineInputs(
             simulation_end=self._simulation_end_deadline(),
@@ -5327,7 +5792,9 @@ class QueueDITL(DITLMixin, DITLStats):
             deadlines.append((activity_begin, "scheduled activity"))
 
         if candidate is not None and deadline_inputs.request_openings:
-            # End for a higher-ranked start, or a lower one it can wait for (not mid-sequence).
+            # The observation ends when a request ranked above it must start,
+            # or one ranked below it that it can wait for; a sequence visit
+            # under way is not cut for the latter, since a cut visit is void.
             visit_under_way = (
                 self._sequence is not None
                 and candidate.obsid == self._sequence.parent.obsid
@@ -5381,7 +5848,8 @@ class QueueDITL(DITLMixin, DITLStats):
 
     def _ppt_slew_execution_time(self, utime: float) -> float:
         """Return when a new slew can execute, waiting for an in-progress slew to finish."""
-        state = self.acs.science_stop_state(utime)
+        stop = getattr(self.acs, "science_stop_state", None)
+        state = stop(utime) if callable(stop) else None
         if isinstance(state, AttitudeState):
             return state.utime
         if self.acs.last_slew is not None and self.acs.last_slew.is_slewing(utime):
@@ -5524,6 +5992,7 @@ class QueueDITL(DITLMixin, DITLStats):
         if cached is not None:
             return cached
 
+        band = self.config.spacecraft_bus.attitude_control.max_roll_from_optimum_deg
         roll = (
             optimum_instrument_roll(
                 target.ra,
@@ -5534,6 +6003,7 @@ class QueueDITL(DITLMixin, DITLStats):
                 self.config.solar_panel,
                 constraint,
                 drive_state=self.acs.solar_array_drive_state,
+                max_roll_from_optimum=band,
             )
             if telescope is not None
             else optimum_body_roll(
@@ -5544,6 +6014,7 @@ class QueueDITL(DITLMixin, DITLStats):
                 self.config.solar_panel,
                 constraint,
                 drive_state=self.acs.solar_array_drive_state,
+                max_roll_from_optimum=band,
             )
         )
         self._ppt_optimum_roll_cache[key] = roll
@@ -5574,8 +6045,16 @@ class QueueDITL(DITLMixin, DITLStats):
             body_roll,
         )
         attitude_control = self.config.spacecraft_bus.attitude_control
+        sun_change = self._selection_sun_vector_change(
+            target,
+            execution_time,
+            (startra, startdec, startroll),
+            (endra, enddec, body_roll),
+        )
         slewtime = scheduled_slew_time(
             attitude_control.slew_time(slewdist, rotation_axis_body)
+            if sun_change is None
+            else attitude_control.slew_time(slewdist, rotation_axis_body, sun_change)
         )
         mounted_telescope = (
             issubclass(type(target), PlanEntry) and target.uses_mounted_attitude()
@@ -5588,6 +6067,24 @@ class QueueDITL(DITLMixin, DITLStats):
             if mounted_telescope
             else None,
         )
+
+    def _selection_sun_vector_change(
+        self,
+        target: Pointing,
+        execution_time: float,
+        start: tuple[float, float, float],
+        end: tuple[float, float, float],
+    ) -> float | None:
+        """How far the slew into a candidate moves the Sun in the body frame,
+        for the thermal settling table; None where ``settle_time`` applies:
+        without a table, or for a category that skips the thermal settle."""
+        attitude_control = self.config.spacecraft_bus.attitude_control
+        table = getattr(attitude_control, "thermal_settling", None)
+        if not isinstance(table, list) or not table:
+            return None
+        if self.config.observation_categories.skips_thermal_settling(int(target.obsid)):
+            return None
+        return sun_vector_change_deg(self.ephem, execution_time, start, end)
 
     def _point_moving_target(
         self,
@@ -5674,6 +6171,7 @@ class QueueDITL(DITLMixin, DITLStats):
 
         was_done = rejected_ppt.done
         rejected_ppt.done = True
+        self._forget_request_openings()
         self.ppt = None
 
         if self._temporary_rejected_ppts is not None:
@@ -5698,6 +6196,7 @@ class QueueDITL(DITLMixin, DITLStats):
                 ra, dec = pointing[:2]
         self._temporary_rejected_ppts = []
         self._retry_ppt_fetch_requested = False
+        self._forget_request_openings()
         try:
             while True:
                 self._retry_ppt_fetch_requested = False
@@ -5716,6 +6215,14 @@ class QueueDITL(DITLMixin, DITLStats):
                 rejected_ppt.done = was_done
             self._temporary_rejected_ppts = None
             self._retry_ppt_fetch_requested = False
+            self._forget_request_openings()
+
+    def _forget_request_openings(self) -> None:
+        """Have the queue compute its request openings afresh: a target's
+        state is about to change, or has."""
+        forget = getattr(self.queue, "forget_openings", None)
+        if callable(forget):
+            forget()
 
     def _recorder_room_gb(
         self, utime: float, ra: float, dec: float, roll: float
@@ -5816,48 +6323,60 @@ class QueueDITL(DITLMixin, DITLStats):
                 for p in passes
             ]
 
+        # What each contact adds and removes does not depend on what is
+        # added now, so it is worked out once: the housekeeping of the wait
+        # before the contact, what the ingress slew adds to that, the
+        # housekeeping during the contact, and what the contact downlinks.
+        changes: list[tuple[float, float, float, float]] = []
+        cursor = utime
+        for begin, end, gspass, downlink in contacts:
+            span = whole_steps(begin - cursor, step)
+            waiting = config.housekeeping_while_waiting(span)
+            slewing = 0.0
+            if gspass is not None:
+                ingress = min(
+                    span,
+                    whole_steps(
+                        self._pass_ingress_seconds(gspass, cursor, ra, dec, roll),
+                        step,
+                    ),
+                )
+                # The ingress is an upper bound: a PASS rate below the
+                # waiting rate is not credited with a saving over it.
+                slewing = max(
+                    0.0,
+                    max(
+                        config.housekeeping_generated(ingress, mode=mode)
+                        # Off a parked attitude it is flown in SLEWING.
+                        for mode in (ACSMode.PASS, ACSMode.SLEWING)
+                    )
+                    - config.housekeeping_while_waiting(ingress),
+                )
+            contact = whole_steps(end - begin, step)
+            during = config.housekeeping_while_waiting(contact)
+            if gspass is not None:
+                during = max(
+                    during,
+                    config.housekeeping_generated(contact, mode=ACSMode.PASS),
+                )
+            changes.append((waiting, slewing, during, downlink))
+            cursor = end
+        after_last = config.housekeeping_while_waiting(
+            whole_steps(self.uend - cursor, step)
+        )
+
         def highest(extra: float) -> float:
             """The most the recorder holds from now to the run's end with
             ``extra`` Gb added now."""
             volume = volume_now + extra
             worst = volume
-            cursor = utime
-            for begin, end, gspass, downlink in contacts:
-                span = whole_steps(begin - cursor, step)
-                volume += config.housekeeping_while_waiting(span)
-                if gspass is not None:
-                    ingress = min(
-                        span,
-                        whole_steps(
-                            self._pass_ingress_seconds(gspass, cursor, ra, dec, roll),
-                            step,
-                        ),
-                    )
-                    # The ingress is an upper bound: a PASS rate below the
-                    # waiting rate is not credited with a saving over it.
-                    volume += max(
-                        0.0,
-                        max(
-                            config.housekeeping_generated(ingress, mode=mode)
-                            # Off a parked attitude it is flown in SLEWING.
-                            for mode in (ACSMode.PASS, ACSMode.SLEWING)
-                        )
-                        - config.housekeeping_while_waiting(ingress),
-                    )
+            for waiting, slewing, during, downlink in changes:
+                volume += waiting
+                volume += slewing
                 worst = max(worst, volume)
-                contact = whole_steps(end - begin, step)
-                during = config.housekeeping_while_waiting(contact)
-                if gspass is not None:
-                    during = max(
-                        during,
-                        config.housekeeping_generated(contact, mode=ACSMode.PASS),
-                    )
                 volume += during
                 volume = max(0.0, volume - downlink)
-                cursor = end
-            volume += config.housekeeping_while_waiting(
-                whole_steps(self.uend - cursor, step)
-            )
+            volume += after_last
             return max(worst, volume)
 
         headroom = limit - RECORDER_ROOM_TOLERANCE_GB
@@ -6350,7 +6869,7 @@ class QueueDITL(DITLMixin, DITLStats):
                     utime=utime,
                     event_type="QUEUE",
                     obsid=self.ppt.obsid,
-                    description="Protected visit rejected: the whole visit does not fit the available observing window",
+                    description="Protected visit rejected: the whole visit does not fit before a required activity, eclipse or run boundary",
                     acs_mode=self.acs.acsmode,
                 )
                 self._retry_fetch_without_current_ppt(utime, ra, dec)

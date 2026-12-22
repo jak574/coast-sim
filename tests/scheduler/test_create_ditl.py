@@ -1,12 +1,20 @@
 """create_ditl builds the simulation a configuration's scheduler section selects."""
 
 import importlib.util
+import math
 from datetime import timedelta
 
 import pytest
 from rust_ephem import TLEEphemeris
+from rust_ephem.constraints import SunConstraint
 
-from conops import DITL, QueueDITL, RollingHorizonDITL, create_ditl
+from conops import (
+    DITL,
+    QueueDITL,
+    RollingHorizonDITL,
+    angular_separation,
+    create_ditl,
+)
 from conops.benchmark.reproducibility import execution_record
 from conops.common import ObsType
 from conops.config import (
@@ -52,28 +60,6 @@ def _run(ditl: QueueDITL | DITL | RollingHorizonDITL) -> None:
 
 
 class TestDispatch:
-    def test_frame_adapter_is_shared_but_request_history_is_owned(self) -> None:
-        from conops.config import Instrument, SpacecraftFrame
-
-        config, targets = _setup(SchedulerConfig())
-        config.spacecraft_bus.frame = SpacecraftFrame(
-            boresight=(0, 0, 1), sun_side=(1, 0, 0)
-        )
-        config.payload = Payload(instruments=[Instrument(name="Camera")])
-        target = targets[0]
-        target.instrument_name = "Camera"
-        mount = target.science_telescope()
-        assert mount is not None
-        run = create_ditl(config, [target], BEGIN, END)
-        assert isinstance(run, QueueDITL)
-        (queued,) = run.queue.targets
-        assert queued.science_telescope() is mount
-        assert queued.instrument_name == "Camera"
-        assert queued.config is run.config
-        queued.record_collection(T0 + 60, 60)
-        assert queued.collected_seconds == 60
-        assert target.collected_seconds == 0
-
     def test_execution_does_not_mutate_input_visit_history(self) -> None:
         config, _ = _setup(SchedulerConfig())
         target = Pointing(
@@ -276,6 +262,28 @@ class TestDispatch:
         assert all(t.collected_seconds == 0 for t in targets)
         assert all(t.exptime == 40 * MIN for t in targets)
 
+    def test_frame_adapter_is_shared_but_request_history_is_owned(self) -> None:
+        from conops.config import Instrument, SpacecraftFrame
+
+        config, targets = _setup(SchedulerConfig())
+        config.spacecraft_bus.frame = SpacecraftFrame(
+            boresight=(0, 0, 1), sun_side=(1, 0, 0)
+        )
+        config.payload = Payload(instruments=[Instrument(name="Camera")])
+        target = targets[0]
+        target.instrument_name = "Camera"
+        mount = target.science_telescope()
+        assert mount is not None
+        run = create_ditl(config, [target], BEGIN, END)
+        assert isinstance(run, QueueDITL)
+        (queued,) = run.queue.targets
+        assert queued.science_telescope() is mount
+        assert queued.instrument_name == "Camera"
+        assert queued.config is run.config
+        queued.record_collection(T0 + 60, 60)
+        assert queued.collected_seconds == 60
+        assert target.collected_seconds == 0
+
 
 class TestPlanned:
     @pytest.mark.parametrize(
@@ -373,6 +381,7 @@ class TestRolling:
                 max_iterations=20,
                 replanning=ReplanSettings(
                     horizon_seconds=5400,
+                    context_seconds=7200,
                     replan_interval_seconds=1800,
                     commit_lead_time_seconds=600,
                     rapid_replans=False,
@@ -385,6 +394,7 @@ class TestRolling:
 
         assert isinstance(ditl, RollingHorizonDITL)
         assert ditl.horizon == timedelta(minutes=90)
+        assert ditl.context == timedelta(minutes=120)
         assert ditl.replan_interval == timedelta(minutes=30)
         assert ditl.commit_lead_time == timedelta(minutes=10)
         assert not ditl.rapid_replans and not ditl.allow_interrupts
@@ -546,6 +556,121 @@ class TestResourceIsolation:
         assert records[0] == records[1]
         assert config.battery.battery_level == pytest.approx(0.8)
         assert config.recorder.current_volume_gb == 12.0
+
+
+@pytest.mark.parametrize(
+    "scheduler",
+    [SchedulerConfig(), SchedulerConfig(mode=SchedulerMode.PLANNED)],
+    ids=["dispatch", "planned"],
+)
+def test_an_instrument_behind_a_telescope_points_with_its_mounting(
+    scheduler: SchedulerConfig,
+) -> None:
+    """A plain instrument that observes through a telescope has the
+    telescope's boresight, 4 degrees from the spacecraft boresight here,
+    pointed at its target. The run executes that attitude, and the
+    telemetry gives the telescope's line of sight beside the spacecraft
+    boresight's."""
+    from conops.config import Instrument
+
+    config, targets = _setup(scheduler)
+    tilt = math.radians(4.0)
+    scope = Telescope(name="Scope", boresight=(math.cos(tilt), 0.0, math.sin(tilt)))
+    config.payload.instruments = [scope, Instrument(name="Camera", telescope="Scope")]
+    target = targets[0]
+    target.instrument_name = "Camera"
+
+    ditl = create_ditl(config, [target], BEGIN, END)
+
+    _run(ditl)
+    (entry,) = (e for e in ditl.plan.entries if e.obstype == ObsType.AT)
+    assert entry.instrument_name == "Camera"
+    assert entry.science_telescope() is scope
+    assert entry.uses_mounted_attitude()
+    collecting = [s for s in ditl.telemetry.housekeeping if s.collection_seconds]
+    assert collecting
+    for sample in collecting:
+        assert sample.ra is not None and sample.dec is not None
+        assert sample.telescope_ra is not None and sample.telescope_dec is not None
+        assert angular_separation(
+            sample.telescope_ra, sample.telescope_dec, target.ra, target.dec
+        ) == pytest.approx(0.0, abs=1e-3)
+        assert angular_separation(
+            sample.ra, sample.dec, target.ra, target.dec
+        ) == pytest.approx(4.0, abs=1e-3)
+        assert sample.sun_angle_deg is not None
+        assert sample.telescope_sun_angle_deg is not None
+        assert sample.telescope_sun_angle_deg != pytest.approx(
+            sample.sun_angle_deg, abs=1e-3
+        )
+
+
+def _sun_angles_observed(
+    scheduler: SchedulerConfig,
+    imaging: SunConstraint | None = None,
+    safety: SunConstraint | None = None,
+) -> tuple[float, float] | None:
+    """The Sun angles of the telescope's line of sight and of the spacecraft
+    boresight where one target is first observed through a telescope 4
+    degrees from the boresight, or None where it is not observed."""
+    from conops.config import Instrument
+
+    config, targets = _setup(scheduler)
+    tilt = math.radians(4.0)
+    config.payload.instruments = [
+        Telescope(name="Scope", boresight=(math.cos(tilt), math.sin(tilt), 0.0)),
+        Instrument(name="Camera", telescope="Scope"),
+    ]
+    config.constraint.sun_constraint = imaging
+    config.constraint.anti_sun_constraint = None
+    config.constraint.safety_constraint = safety
+    targets[0].instrument_name = "Camera"
+    ditl = create_ditl(config, targets[:1], BEGIN, END)
+    assert ditl.calc()
+    for sample in ditl.telemetry.housekeeping:
+        if sample.collection_seconds:
+            assert sample.telescope_sun_angle_deg is not None
+            assert sample.sun_angle_deg is not None
+            return sample.telescope_sun_angle_deg, sample.sun_angle_deg
+    return None
+
+
+@pytest.mark.parametrize(
+    "scheduler",
+    [SchedulerConfig(), SchedulerConfig(mode=SchedulerMode.PLANNED)],
+    ids=["dispatch", "planned"],
+)
+def test_a_sun_cone_is_about_the_axis_its_field_says(
+    scheduler: SchedulerConfig,
+) -> None:
+    """With the telescope 4 degrees from the spacecraft boresight, a Sun
+    cone between the two axes' Sun angles forbids the target as an imaging
+    constraint, which is about the telescope's line of sight, and allows it
+    as the safety constraint, which is about the spacecraft boresight."""
+    free = _sun_angles_observed(scheduler)
+    assert free is not None
+    telescope, boresight = free
+    assert boresight - telescope > 3.0
+    between = (telescope + boresight) / 2
+
+    assert (
+        _sun_angles_observed(scheduler, imaging=SunConstraint(min_angle=between))
+        is None
+    )
+    kept = _sun_angles_observed(scheduler, safety=SunConstraint(min_angle=between))
+    assert kept is not None
+    assert kept[1] >= between
+
+
+def test_without_a_mounted_telescope_the_line_of_sight_is_the_boresight() -> None:
+    config, targets = _setup(SchedulerConfig())
+
+    ditl = create_ditl(config, targets[:1], BEGIN, END)
+
+    _run(ditl)
+    for sample in ditl.telemetry.housekeeping:
+        assert (sample.telescope_ra, sample.telescope_dec) == (sample.ra, sample.dec)
+        assert sample.telescope_sun_angle_deg == sample.sun_angle_deg
 
 
 def test_registry_covers_every_scheduler_kind() -> None:

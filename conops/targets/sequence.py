@@ -14,7 +14,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 
 import numpy as np
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from ..config.acs import AttitudeControlSystem
 from ..config.observation_timing import ObservationTiming
@@ -65,6 +65,23 @@ class SequenceStep(BaseModel):
             "first step of a visit always pays it; later steps by default do not."
         ),
     )
+    momentum_dump: bool = Field(
+        default=False,
+        description=(
+            "Whether the step is a thruster momentum dump: the spacecraft "
+            "holds the step's pointing for the step's duration, and at its "
+            "end the wheels hold the residual fraction that "
+            "stored_momentum.thruster_dump configures. Such a step collects "
+            "no science, and unloads nothing where no thruster dump is "
+            "configured."
+        ),
+    )
+
+    @model_validator(mode="after")
+    def _a_dump_collects_no_science(self) -> SequenceStep:
+        if self.momentum_dump and self.science:
+            raise ValueError("a momentum_dump step needs science=False")
+        return self
 
 
 class ObservationSequence(BaseModel):

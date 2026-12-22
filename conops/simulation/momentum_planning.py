@@ -459,6 +459,7 @@ class MomentumObservationPlanner:
         # A geometry certificate to run-end then proves no escape is needed.
         if (
             not self.settings.gravity_gradient_enabled
+            and self.settings.linear_buildup_rate_n_m is None
             and planner is not None
             and planner.first_violation(initial.attitude, now) - planner.step > self.end
         ):

@@ -9,11 +9,13 @@ day on the best targets available that day, so targets observable for only part
 of the run, or due beyond its horizon, can miss their chance.
 """
 
+import importlib
 import math
 import time
 from collections import defaultdict
 from collections.abc import Collection, Iterable, Mapping, Sequence
 from datetime import datetime, timedelta
+from types import ModuleType
 from typing import Literal, NamedTuple
 
 import numpy as np
@@ -33,6 +35,9 @@ from ..targets.plan_entry import (
 )
 from .context import SchedulingContext
 from .recorder import contact_downlink_gb
+
+_OXMIP = "oxmip"
+"""The ``solver`` value that solves the allocation with oxmip."""
 
 
 class AllocatedTime(NamedTuple):
@@ -390,6 +395,163 @@ def _carries(
     return carries
 
 
+class _Program:
+    """The allocation's mixed-integer program, held apart from the solver that
+    solves it: variables with bounds, rows that bound a weighted sum of them,
+    and a solve with HiGHS (through OR-Tools) or with oxmip. A level's
+    solution is fixed by setting its variables' bounds before the next
+    level is solved."""
+
+    def __init__(self) -> None:
+        self.lower: list[float] = []
+        self.upper: list[float] = []
+        self.whole: list[bool] = []
+        self.rows: list[tuple[dict[int, float], float, float]] = []
+
+    @property
+    def count(self) -> int:
+        return len(self.lower)
+
+    def variable(self, lower: float, upper: float, *, whole: bool = False) -> int:
+        """Add a variable and return its index."""
+        self.lower.append(lower)
+        self.upper.append(upper)
+        self.whole.append(whole)
+        return len(self.lower) - 1
+
+    def at_most(self, terms: Mapping[int, float], limit: float) -> None:
+        """The weighted sum of ``terms`` is no more than ``limit``."""
+        self.rows.append((dict(terms), -math.inf, limit))
+
+    def at_least(self, terms: Mapping[int, float], limit: float) -> None:
+        """The weighted sum of ``terms`` is no less than ``limit``."""
+        self.rows.append((dict(terms), limit, math.inf))
+
+    def maximize(
+        self,
+        objective: Mapping[int, float],
+        solver: str,
+        time_limit: float,
+        start: Sequence[float],
+    ) -> tuple[str, list[float] | None, float]:
+        """Maximize ``objective`` from the solution ``start``.
+
+        Returns the status ("OPTIMAL", "FEASIBLE", or the solver's reason
+        for having no solution), the variables' values (None with no
+        solution) and the objective's value.
+        """
+        if solver == _OXMIP:
+            return self._with_oxmip(objective, time_limit, start)
+        return self._with_highs(objective, time_limit, start)
+
+    def _with_highs(
+        self, objective: Mapping[int, float], time_limit: float, start: Sequence[float]
+    ) -> tuple[str, list[float] | None, float]:
+        from ortools.math_opt.python import (
+            expressions,
+            model_parameters,
+            parameters,
+            solve,
+            variables,
+        )
+        from ortools.math_opt.python.model import Model
+        from ortools.math_opt.python.result import TerminationReason
+
+        model = Model(name="long-range allocation")
+        handles = [
+            model.add_integer_variable(lb=lower, ub=upper, name=f"v{n}")
+            if whole
+            else model.add_variable(lb=lower, ub=upper, name=f"v{n}")
+            for n, (lower, upper, whole) in enumerate(
+                zip(self.lower, self.upper, self.whole, strict=True)
+            )
+        ]
+        for terms, least, most in self.rows:
+            model.add_linear_constraint(
+                lb=least,
+                ub=most,
+                expr=expressions.fast_sum(
+                    [variables.LinearTerm(handles[n], c) for n, c in terms.items()]
+                ),
+            )
+        model.maximize(
+            expressions.fast_sum(
+                [variables.LinearTerm(handles[n], c) for n, c in objective.items()]
+            )
+        )
+        settings = parameters.SolveParameters(time_limit=timedelta(seconds=time_limit))
+        try:
+            outcome = solve.solve(
+                model,
+                parameters.SolverType.HIGHS,
+                params=settings,
+                model_params=model_parameters.ModelSolveParameters(
+                    solution_hints=[
+                        model_parameters.SolutionHint(
+                            variable_values=dict(zip(handles, start, strict=True))
+                        )
+                    ]
+                ),
+            )
+        except RuntimeError:
+            # HiGHS can reject a starting solution; solve without one.
+            outcome = solve.solve(model, parameters.SolverType.HIGHS, params=settings)
+        reason = outcome.termination.reason
+        if not outcome.has_primal_feasible_solution():
+            return reason.name, None, 0.0
+        values = outcome.variable_values()
+        return (
+            "OPTIMAL" if reason == TerminationReason.OPTIMAL else "FEASIBLE",
+            [float(values[handle]) for handle in handles],
+            float(outcome.objective_value()),
+        )
+
+    def _with_oxmip(
+        self, objective: Mapping[int, float], time_limit: float, start: Sequence[float]
+    ) -> tuple[str, list[float] | None, float]:
+        oxmip = _require_oxmip()
+        grb = oxmip.GRB
+        model = oxmip.Model("long-range allocation")
+        model.Params.OutputFlag = 0
+        model.Params.TimeLimit = time_limit
+        # One thread, so an allocation repeats: oxmip's search on several
+        # threads does not.
+        model.Params.Threads = 1
+        handles = [
+            model.addVar(
+                lb=max(lower, -grb.INFINITY),
+                ub=min(upper, grb.INFINITY),
+                obj=objective.get(n, 0.0),
+                vtype=grb.INTEGER if whole else grb.CONTINUOUS,
+            )
+            for n, (lower, upper, whole) in enumerate(
+                zip(self.lower, self.upper, self.whole, strict=True)
+            )
+        ]
+        model.ModelSense = grb.MAXIMIZE
+        for terms, least, most in self.rows:
+            expression = oxmip.LinExpr(
+                list(terms.values()), [handles[n] for n in terms]
+            )
+            if math.isinf(least):
+                model.addLConstr(expression, grb.LESS_EQUAL, most)
+            elif math.isinf(most):
+                model.addLConstr(expression, grb.GREATER_EQUAL, least)
+            else:
+                model.addRange(expression, least, most)
+        for handle, value in zip(handles, start, strict=True):
+            handle.Start = value
+        model.optimize()
+        if model.SolCount < 1:
+            status = "INFEASIBLE" if model.Status == grb.INFEASIBLE else "NO_SOLUTION"
+            return status, None, 0.0
+        return (
+            "OPTIMAL" if model.Status == grb.OPTIMAL else "FEASIBLE",
+            [float(x) for x in model.getAttr("X", handles)],
+            float(model.ObjVal),
+        )
+
+
 class LongRangeAllocator:
     """Allocate requests' remaining exposure to bins of a long run.
 
@@ -403,7 +565,9 @@ class LongRangeAllocator:
     :meth:`allocate` are allocated first and use the reserve before the rest.
 
     By default the allocation is solved as a mixed-integer program with HiGHS,
-    which comes with OR-Tools, the optional ``cpsat`` extra. It maximizes merit-weighted seconds in two
+    which comes with OR-Tools, the optional ``cpsat`` extra; ``solver="oxmip"``
+    solves the same program with the oxmip solver, on one thread, and needs
+    the ``oxmip`` Python package in place of OR-Tools. It maximizes merit-weighted seconds in two
     levels, unplanned requests first and then the rest, with the unplanned
     requests' allocation fixed while the rest are solved, subject to:
 
@@ -447,8 +611,8 @@ class LongRangeAllocator:
         efficiency: Fraction of each bin expected to hold science, in (0, 1].
         reserve: Fraction of that capacity held back for unplanned work, in
             [0, 1).
-        solver: "milp" (the default), which needs OR-Tools, or "greedy",
-            which does not.
+        solver: "milp" (the default), which needs OR-Tools, "oxmip", which
+            needs the oxmip Python package, or "greedy", which needs neither.
         time_limit: Seconds the MILP solver may search per allocation.
         passes: The run's predicted ground passes, for the data budget, where
             the caller has them; predicted once otherwise, which takes a
@@ -458,7 +622,8 @@ class LongRangeAllocator:
             configuration otherwise.
 
     Raises:
-        ImportError: If ``solver`` is "milp" and OR-Tools is not installed.
+        ImportError: If ``solver`` is "milp" and OR-Tools is not installed,
+            or "oxmip" and the oxmip package is not.
     """
 
     def __init__(
@@ -470,7 +635,7 @@ class LongRangeAllocator:
         bin_length: timedelta = timedelta(days=1),
         efficiency: float = 0.75,
         reserve: float = 0.1,
-        solver: Literal["milp", "greedy"] = "milp",
+        solver: Literal["milp", "oxmip", "greedy"] = "milp",
         time_limit: float = 10.0,
         passes: Sequence[Pass] | None = None,
         coverage: StationCoverage | None = None,
@@ -481,12 +646,14 @@ class LongRangeAllocator:
             raise ValueError("efficiency must be in (0, 1]")
         if not 0.0 <= reserve < 1.0:
             raise ValueError("reserve must be in [0, 1)")
-        if solver not in ("milp", "greedy"):
-            raise ValueError('solver must be "milp" or "greedy"')
+        if solver not in ("milp", _OXMIP, "greedy"):
+            raise ValueError('solver must be "milp", "oxmip" or "greedy"')
         if time_limit <= 0:
             raise ValueError("time_limit must be positive")
         if solver == "milp":
             _require_ortools()
+        if solver == _OXMIP:
+            _require_oxmip()
         config.recorder_views(refresh=True)
         self.config = config
         self.begin = begin
@@ -733,7 +900,8 @@ class LongRangeAllocator:
         budget: _Budget,
         caps: Mapping[str, float] | None = None,
     ) -> tuple[dict[int, dict[int, float]], list[_Demand]]:
-        """Solve the allocation as a MILP with HiGHS, level by level.
+        """Solve the allocation as a MILP, level by level, with HiGHS
+        (``solver="milp"``) or oxmip (``solver="oxmip"``).
 
         The levels are unplanned requests, then the rest. The unplanned
         requests' value is maximized first and their solution fixed, so they
@@ -747,29 +915,19 @@ class LongRangeAllocator:
         Returns the allocation of the levels solved, and the requests of the
         levels the solver found no solution for in time, if any.
         """
-        from ortools.math_opt.python import (
-            expressions,
-            model_parameters,
-            parameters,
-            solve,
-            variables,
-        )
-        from ortools.math_opt.python.model import Model
-        from ortools.math_opt.python.result import TerminationReason
-
-        model = Model(name="long-range allocation")
-        seconds: dict[tuple[int, int], variables.Variable] = {}
+        program = _Program()
+        seconds: dict[tuple[int, int], int] = {}
         previous = self._previous.seconds if self._previous is not None else {}
-        terms: dict[bool, list[variables.LinearTerm]] = {}
-        planned_in: dict[int, list[variables.Variable]] = {}
-        capped: dict[str, list[variables.Variable]] = {}
-        unplanned_in: dict[int, list[variables.Variable]] = {}
-        planned_by_level: dict[bool, dict[int, list[variables.Variable]]]
+        terms: dict[bool, dict[int, float]] = {}
+        planned_in: dict[int, list[int]] = {}
+        capped: dict[str, list[int]] = {}
+        unplanned_in: dict[int, list[int]] = {}
+        planned_by_level: dict[bool, dict[int, list[int]]]
         planned_by_level = {}
         # Each seconds variable's binary, and its stability variable with the
         # seconds kept from the previous allocation.
-        used_of: dict[tuple[int, int], variables.Variable] = {}
-        stays_of: dict[tuple[int, int], tuple[variables.Variable, float]] = {}
+        used_of: dict[tuple[int, int], int] = {}
+        stays_of: dict[tuple[int, int], tuple[int, float]] = {}
         level_of: dict[int, bool] = {}
         by_level: dict[bool, list[_Demand]] = {}
         limits: dict[int, tuple[float, float]] = {}
@@ -784,18 +942,18 @@ class LongRangeAllocator:
             if demand.spread and demand.visible:
                 even = max(demand.remaining / len(demand.visible), demand.ss_min)
             level = level_of[demand.obsid]
-            own: list[variables.Variable] = []
+            own: list[int] = []
             for k, seen in demand.visible.items():
                 most = min(remaining, float(int(seen)))
                 if even is not None:
                     most = min(most, float(int(even)))
                 if most < smallest:
                     continue
-                x = model.add_variable(lb=0.0, ub=most, name=f"x{demand.obsid}_{k}")
-                used = model.add_binary_variable(name=f"y{demand.obsid}_{k}")
+                x = program.variable(0.0, most)
+                used = program.variable(0.0, 1.0, whole=True)
                 # Nothing, or at least a minimum snapshot.
-                model.add_linear_constraint(x <= most * used)
-                model.add_linear_constraint(x >= smallest * used)
+                program.at_most({x: 1.0, used: -most}, 0.0)
+                program.at_least({x: 1.0, used: -smallest}, 0.0)
                 seconds[(demand.obsid, k)] = x
                 used_of[(demand.obsid, k)] = used
                 own.append(x)
@@ -806,38 +964,32 @@ class LongRangeAllocator:
                 if demand.deadline is not None:
                     # Earlier is slightly better for a request with a deadline.
                     rate *= 1.0 - 0.01 * k / last_bin
-                level_terms = terms.setdefault(level, [])
-                level_terms.append(variables.LinearTerm(x, rate))
+                level_terms = terms.setdefault(level, {})
+                level_terms[x] = rate
                 kept = float(previous.get(demand.obsid, {}).get(k, 0.0))
                 if kept >= smallest:
                     # Staying where the previous allocation put it is worth 1%,
                     # so allocating again moves only for a real gain.
-                    stays = model.add_variable(
-                        lb=0.0, ub=kept, name=f"s{demand.obsid}_{k}"
-                    )
-                    model.add_linear_constraint(stays <= x)
+                    stays = program.variable(0.0, kept)
+                    program.at_most({stays: 1.0, x: -1.0}, 0.0)
                     stays_of[(demand.obsid, k)] = (stays, kept)
-                    level_terms.append(variables.LinearTerm(stays, 0.01 * demand.value))
+                    level_terms[stays] = 0.01 * demand.value
             if own:
-                model.add_linear_constraint(expressions.fast_sum(own) <= remaining)
+                program.at_most(dict.fromkeys(own, 1.0), remaining)
                 for cap_key in demand.caps:
                     if cap_key in (caps or {}):
                         capped.setdefault(cap_key, []).extend(own)
         for name, capped_x in capped.items():
             # A category's time budget: its requests share what is left.
             assert caps is not None
-            model.add_linear_constraint(
-                expressions.fast_sum(capped_x) <= max(0.0, caps[name])
-            )
+            program.at_most(dict.fromkeys(capped_x, 1.0), max(0.0, caps[name]))
         for k in range(len(self.bins)):
             planned_x = planned_in.get(k, [])
             if planned_x:
-                model.add_linear_constraint(
-                    expressions.fast_sum(planned_x) <= capacity[k] - held[k]
-                )
+                program.at_most(dict.fromkeys(planned_x, 1.0), capacity[k] - held[k])
             every = planned_x + unplanned_in.get(k, [])
             if every:
-                model.add_linear_constraint(expressions.fast_sum(every) <= capacity[k])
+                program.at_most(dict.fromkeys(every, 1.0), capacity[k])
 
         # The data budget: what each bin carries on the recorder into the
         # next, its housekeeping and allocated science less its downlink, is
@@ -847,7 +999,7 @@ class LongRangeAllocator:
         # what it carries with no science, so the model stays feasible and
         # the science that fits elsewhere is still allocated.
         # Each recorder with a budget has its own chain.
-        carries: dict[str, list[variables.Variable]] = {}
+        carries: dict[str, list[int]] = {}
         for name, store in budget.stores.items():
             if not store.active:
                 continue
@@ -858,45 +1010,39 @@ class LongRangeAllocator:
                 [0.0] * len(self.bins),
                 store.downlink,
             )
-            generated_in: dict[int, list[variables.LinearTerm]] = {}
+            generated_in: dict[int, dict[int, float]] = {}
             for (obsid, k), x in seconds.items():
                 rate, fixed = store.rates.get(obsid, (0.0, 0.0))
                 if rate > 0.0:
-                    generated_in.setdefault(k, []).append(variables.LinearTerm(x, rate))
+                    generated_in.setdefault(k, {})[x] = rate
                 if fixed > 0.0:
-                    generated_in.setdefault(k, []).append(
-                        variables.LinearTerm(used_of[(obsid, k)], fixed)
-                    )
-            previous_carry: variables.Variable | float = store.start
+                    generated_in.setdefault(k, {})[used_of[(obsid, k)]] = fixed
+            previous_carry: int | None = None
             chain = carries[name] = []
             for k in range(len(self.bins)):
-                carry = model.add_variable(
-                    lb=0.0,
-                    ub=max(store.limit, unavoidable[k]),
-                    name=f"v{name}_{k}",
-                )
-                model.add_linear_constraint(
-                    carry
-                    >= previous_carry
-                    + store.housekeeping[k]
-                    - store.downlink[k]
-                    + expressions.fast_sum(generated_in.get(k, []))
-                )
+                carry = program.variable(0.0, max(store.limit, unavoidable[k]))
+                # carry >= the carry before + housekeeping - downlink + science
+                row = {x: -rate for x, rate in generated_in.get(k, {}).items()}
+                row[carry] = 1.0
+                constant = store.housekeeping[k] - store.downlink[k]
+                if previous_carry is None:
+                    constant += store.start
+                else:
+                    row[previous_carry] = -1.0
+                program.at_least(row, constant)
                 chain.append(carry)
                 previous_carry = carry
 
         levels = sorted(terms, reverse=True)
         statuses: list[str] = []
         solved: dict[tuple[int, int], float] | None = None
-        last_values: dict[variables.Variable, float] = {}
+        last_values: list[float] = []
         done: set[bool] = set()
         # Each load-balancing deviation, its goal and the seconds it sums.
-        deviations: list[
-            tuple[variables.Variable, float, list[variables.Variable]]
-        ] = []
+        deviations: list[tuple[int, float, list[int]]] = []
         deadline = time.monotonic() + self.time_limit
 
-        def start_for(level: bool) -> dict[variables.Variable, float]:
+        def start_for(level: bool) -> list[float]:
             """A feasible solution to start ``level`` from.
 
             The levels solved keep their solution exactly, so they still meet
@@ -919,11 +1065,11 @@ class LongRangeAllocator:
                     x = seconds.get((demand.obsid, k))
                     if x is None:
                         continue
-                    part = min(value, x.upper_bound, remaining - total)
+                    part = min(value, program.upper[x], remaining - total)
                     if part >= smallest:
                         own[(demand.obsid, k)] = part
                         total += part
-            values: dict[variables.Variable, float] = {}
+            values = [0.0] * program.count
             for key, x in seconds.items():
                 if level_of[key[0]] in done:
                     values[x] = last_values[x]
@@ -954,48 +1100,26 @@ class LongRangeAllocator:
                         store.downlink,
                     )
                     for carry, value in zip(chain, volumes, strict=True):
-                        values[carry] = min(value, carry.upper_bound)
+                        values[carry] = min(value, program.upper[carry])
             return values
 
         def run(
-            level: bool, objective: variables.LinearSum, stages_left: int
+            level: bool, objective: Mapping[int, float], stages_left: int
         ) -> float | None:
             """Maximize ``objective`` for ``level``; return its value."""
             nonlocal solved
-            model.maximize(objective)
             start = start_for(level)
             # Time the levels above did not use passes to the levels left.
             share = max(deadline - time.monotonic(), 0.0) / stages_left
-            settings = parameters.SolveParameters(
-                time_limit=timedelta(seconds=max(share, 0.1))
+            status, values, value = program.maximize(
+                objective, self.solver, max(share, 0.1), start
             )
-            try:
-                outcome = solve.solve(
-                    model,
-                    parameters.SolverType.HIGHS,
-                    params=settings,
-                    model_params=model_parameters.ModelSolveParameters(
-                        solution_hints=[
-                            model_parameters.SolutionHint(variable_values=start)
-                        ]
-                    ),
-                )
-            except RuntimeError:
-                # HiGHS can reject a starting solution; solve without one.
-                outcome = solve.solve(
-                    model, parameters.SolverType.HIGHS, params=settings
-                )
-            reason = outcome.termination.reason
-            optimal = reason == TerminationReason.OPTIMAL
-            statuses.append("OPTIMAL" if optimal else "FEASIBLE")
-            if not outcome.has_primal_feasible_solution():
-                statuses[-1] = reason.name
+            statuses.append(status)
+            if values is None:
                 return None
-            values = outcome.variable_values()
-            last_values.clear()
-            last_values.update(values)
+            last_values[:] = values
             solved = {key: values[x] for key, x in seconds.items()}
-            return outcome.objective_value()
+            return value
 
         # Spread the planned load over the run: the planned seconds in each
         # bin are kept as close as visibility allows to the fill their demand
@@ -1005,7 +1129,7 @@ class LongRangeAllocator:
         # better balance, and below the stability bonus, so allocating again
         # still stays put. It is too small to steer the solver by itself in a
         # large allocation, so the greedy start is balanced too.
-        balance: list[variables.LinearTerm] = []
+        balance: dict[int, float] = {}
         planned = by_level.get(False, [])
         planned_demand = sum(min(d.remaining, sum(d.visible.values())) for d in planned)
         rooms = sum(capacity[k] - held[k] for k in range(len(self.bins)))
@@ -1013,32 +1137,34 @@ class LongRangeAllocator:
         # Of the merits that are worth allocating: one a completion deficit
         # takes below zero would turn the penalty into a reward, unbounded.
         least = min(
-            (t.coefficient for t in terms.get(False, []) if t.coefficient > 0.0),
+            (rate for rate in terms.get(False, {}).values() if rate > 0.0),
             default=0.0,
         )
         for k, summed in planned_by_level.get(False, {}).items():
             goal = fill * (capacity[k] - held[k])
-            deviation = model.add_variable(lb=0.0, name=f"dev{k}")
-            load = expressions.fast_sum(summed)
-            model.add_linear_constraint(deviation >= load - goal)
-            model.add_linear_constraint(deviation >= goal - load)
-            balance.append(variables.LinearTerm(deviation, -1e-3 * least))
+            deviation = program.variable(0.0, math.inf)
+            # deviation >= load - goal, and deviation >= goal - load
+            program.at_least({**dict.fromkeys(summed, -1.0), deviation: 1.0}, -goal)
+            program.at_least({**dict.fromkeys(summed, 1.0), deviation: 1.0}, goal)
+            balance[deviation] = -1e-3 * least
             deviations.append((deviation, goal, list(summed)))
         for n, level in enumerate(levels):
-            tiebreak = [] if level else balance
-            objective = expressions.fast_sum([*terms[level], *tiebreak])
+            tiebreak = {} if level else balance
+            objective = {**terms[level], **tiebreak}
             if run(level, objective, len(levels) - n) is None:
                 break
             done.add(level)
             # Fix this level's allocation while the levels below are solved.
             # Holding only its value would let them rearrange it, but a dense
             # constraint over every seconds variable of a large level leaves
-            # HiGHS unable to solve the levels below.
+            # the solver unable to solve the levels below.
             for key, x in seconds.items():
                 if level_of[key[0]] == level:
-                    x.lower_bound = x.upper_bound = last_values[x]
+                    program.lower[x] = program.upper[x] = last_values[x]
                     used = used_of[key]
-                    used.lower_bound = used.upper_bound = round(last_values[used])
+                    program.lower[used] = program.upper[used] = float(
+                        round(last_values[used])
+                    )
         self.solver_status = (
             "OPTIMAL"
             if statuses and set(statuses) == {"OPTIMAL"}
@@ -1252,6 +1378,19 @@ class LongRangeAllocator:
             for k, part in self._shares(demand).items():
                 pressure[k] += part
         return pressure
+
+
+def _require_oxmip() -> ModuleType:
+    """The oxmip solver's Python package, or an ImportError that says where
+    it comes from."""
+    try:
+        return importlib.import_module("oxmip")
+    except ImportError as exc:
+        raise ImportError(
+            'The "oxmip" allocation solver needs the oxmip Python package, built '
+            "from the pyoxmip directory of an oxmip checkout; or use "
+            'solver="milp" or solver="greedy"'
+        ) from exc
 
 
 def _require_ortools() -> None:

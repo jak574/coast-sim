@@ -83,6 +83,25 @@ class ObservationCategory(ConfigModel):
             "where they differ from the payload's; None takes the payload's"
         ),
     )
+    skip_thermal_settling: bool = Field(
+        default=False,
+        description=(
+            "Whether a slew into one of the category's observations settles for "
+            "the ACS's settle_time rather than the thermal settling table's time "
+            "for its Sun-vector change: for a category that accepts degraded "
+            "data, such as a Target of Opportunity"
+        ),
+    )
+    slew_instrument_modes: dict[str, str] = Field(
+        default_factory=dict,
+        description=(
+            "The mode each named instrument is in during the slew into an "
+            "observation of this category, by instrument name: a detector kept "
+            "ready through the slews between a campaign's observations, for "
+            "instance. An instrument not named is in its mode called SLEWING "
+            "if it defines one, and IDLE otherwise"
+        ),
+    )
     antenna_repoints: Literal["allowed", "reported", "forbidden"] = Field(
         default="allowed",
         description=(
@@ -175,6 +194,12 @@ class ObservationCategories(ConfigModel):
             obsid_max=10000000,
             color=self.default_color,
         )
+
+    def skips_thermal_settling(self, obsid: int) -> bool:
+        """Whether a slew into an observation of ``obsid`` settles for the
+        ACS's settle_time rather than the thermal settling table's time (see
+        :attr:`ObservationCategory.skip_thermal_settling`)."""
+        return self.get_category(obsid).skip_thermal_settling
 
     def antenna_repoints(self, obsid: int) -> str:
         """What an antenna repoint during an observation of ``obsid`` means:

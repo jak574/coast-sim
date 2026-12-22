@@ -44,6 +44,8 @@ def _score_tolerances(reference_roll: float | None) -> tuple[float, float]:
 
 
 _ROLL_DEGREES = np.arange(360.0, dtype=np.float64)
+_ROLL_COSINES = np.cos(_ROLL_DEGREES * DTOR)
+_ROLL_SINES = np.sin(_ROLL_DEGREES * DTOR)
 
 _SUN_ON_AXIS = 1e-6
 """The length of the Sun's unit vector across the pointing axis below which
@@ -57,16 +59,11 @@ def _candidate_sun_vectors(
     """Return normalized pointing-frame Sun vectors for integer roll candidates."""
     sun = np.asarray(sun_at_zero_roll, dtype=np.float64)
     sun /= np.linalg.norm(sun)
-    angles = _ROLL_DEGREES * DTOR
-    cosine = np.cos(angles)
-    sine = np.sin(angles)
-    return np.column_stack(
-        (
-            np.full_like(_ROLL_DEGREES, sun[0]),
-            cosine * sun[1] + sine * sun[2],
-            -sine * sun[1] + cosine * sun[2],
-        )
-    )
+    candidates = np.empty((_ROLL_DEGREES.size, 3), dtype=np.float64)
+    candidates[:, 0] = sun[0]
+    candidates[:, 1] = _ROLL_COSINES * sun[1] + _ROLL_SINES * sun[2]
+    candidates[:, 2] = -_ROLL_SINES * sun[1] + _ROLL_COSINES * sun[2]
+    return candidates
 
 
 def _power_scores(
@@ -129,9 +126,10 @@ def _best_power_roll(
     finite_scores = scores[finite]
     rtol, atol = _score_tolerances(reference_roll)
     # Compare with the maximum, not adjacent scores: tolerance ties are not transitive.
-    tied = finite[
-        np.isclose(finite_scores, np.max(finite_scores), rtol=rtol, atol=atol)
-    ]
+    # np.isclose's criterion for finite values, without its checks for
+    # values that are not.
+    best = float(np.max(finite_scores))
+    tied = finite[np.abs(finite_scores - best) <= atol + rtol * abs(best)]
     if reference_roll is not None:
         distance = np.abs(
             (_ROLL_DEGREES[tied] - reference_roll + 180.0) % 360.0 - 180.0
@@ -154,6 +152,26 @@ def _validate_reachable_rolls(
     reference = reference_roll % 360.0
     delta = np.abs((_ROLL_DEGREES - reference + 180.0) % 360.0 - 180.0)
     return reference, delta <= max_roll_delta + 1e-9
+
+
+def _power_optimum_band(
+    scores: npt.NDArray[np.float64],
+    reference_roll: float | None,
+    max_roll_from_optimum: float | None,
+) -> npt.NDArray[np.bool_] | None:
+    """The rolls within ``max_roll_from_optimum`` degrees of the roll that is
+    best for power, or None when no limit is given. ``scores`` are the power
+    scores before any constraint has removed a candidate, so the band is
+    measured from the power-optimal roll itself and not from the best roll a
+    constraint leaves."""
+    if max_roll_from_optimum is None:
+        return None
+    if max_roll_from_optimum < 0.0:
+        raise ValueError("max_roll_from_optimum must be non-negative")
+    best = _best_power_roll(scores, reference_roll)
+    delta = np.abs((_ROLL_DEGREES - best + 180.0) % 360.0 - 180.0)
+    band: npt.NDArray[np.bool_] = delta <= max_roll_from_optimum + 1e-9
+    return band
 
 
 def _roll_valid_mask(
@@ -191,6 +209,35 @@ def _roll_valid_mask(
     return None if mask.all() else mask
 
 
+def _science_roll_filter(
+    constraint: Constraint | None, science_attitude: bool
+) -> Constraint | None:
+    """The constraint whose explicit science constraint the candidates must
+    be tested against roll by roll, or None when there is nothing to test."""
+    # A test double for the constraint has no science constraint to speak of.
+    if not science_attitude or not isinstance(constraint, Constraint):
+        return None
+    return constraint if constraint.science_constraint_roll_dependent else None
+
+
+def _first_science_clear_roll(
+    scores: npt.NDArray[np.float64],
+    reference_roll: float | None,
+    constraint: Constraint,
+    ra: float,
+    dec: float,
+    utime: float,
+) -> float:
+    """The best-power roll that keeps the explicit science constraint clear,
+    or the best-power roll when none does, and the attitude check reports
+    the constraint at it."""
+    for candidate in _power_score_order(scores, reference_roll):
+        roll = float(_ROLL_DEGREES[candidate])
+        if not constraint.in_explicit_science(ra, dec, utime, target_roll=roll):
+            return roll
+    return _best_power_roll(scores, reference_roll)
+
+
 def _sun_at_zero_roll(
     ra: float, dec: float, utime: float, ephem: rust_ephem.Ephemeris
 ) -> npt.NDArray[np.float64]:
@@ -212,8 +259,22 @@ def optimum_body_roll(
     max_roll_delta: float | None = None,
     drive_state: SolarArrayDriveState | None = None,
     science_attitude: bool = True,
+    max_roll_from_optimum: float | None = None,
 ) -> float:
-    """Return the power-optimal body roll, keeping a roll-dependent science constraint clear."""
+    """Return the power-optimal physical body roll at the current array state.
+
+    With ``max_roll_from_optimum``, a constraint moves the roll no further
+    than that many degrees from the power-optimal roll; where no roll that
+    close is clear, the power-optimal roll is returned and the attitude check
+    reports the constraint at it.
+
+    For a science attitude, a roll-dependent explicit science constraint (a
+    field-of-view polygon, as a stray-light patch beside the boresight is
+    written, or a boresight offset) is tested roll by roll in power order and
+    the first clear roll taken, or the power-optimal roll when none is clear.
+    A charging, safe or idle attitude (``science_attitude=False``) takes the
+    power-optimal roll.
+    """
     reference, reachable = _validate_reachable_rolls(reference_roll, max_roll_delta)
     sun_at_zero = _sun_at_zero_roll(ra, dec, utime, ephem)
     candidate_mask = _roll_valid_mask(ra, dec, utime, ephem, constraint)
@@ -224,14 +285,7 @@ def optimum_body_roll(
         if not candidate_mask.any():
             assert reference is not None
             return reference
-    # The constraint to test roll by roll; a test double has no science constraint.
-    science_filter = (
-        constraint
-        if science_attitude
-        and isinstance(constraint, Constraint)
-        and constraint.science_constraint_roll_dependent
-        else None
-    )
+    science_filter = _science_roll_filter(constraint, science_attitude)
 
     if (
         (solar_panel is None or not solar_panel.panels)
@@ -249,14 +303,18 @@ def optimum_body_roll(
     scores = _power_scores(
         _candidate_sun_vectors(sun_at_zero), solar_panel, drive_state
     )
+    power_scores = scores if reachable is None else np.where(reachable, scores, -np.inf)
+    band = _power_optimum_band(power_scores, reference, max_roll_from_optimum)
+    if band is not None:
+        candidate_mask = band if candidate_mask is None else candidate_mask & band
+        if not candidate_mask.any():
+            return _best_power_roll(power_scores, reference)
     if candidate_mask is not None:
         scores = np.where(candidate_mask, scores, -np.inf)
     if science_filter is not None:
-        # The best-power roll that keeps the science constraint clear.
-        for candidate in _power_score_order(scores, reference):
-            roll = float(_ROLL_DEGREES[candidate])
-            if not science_filter.in_explicit_science(ra, dec, utime, target_roll=roll):
-                return roll
+        return _first_science_clear_roll(
+            scores, reference, science_filter, ra, dec, utime
+        )
     return _best_power_roll(scores, reference)
 
 
@@ -272,11 +330,17 @@ def optimum_instrument_roll(
     max_roll_delta: float | None = None,
     drive_state: SolarArrayDriveState | None = None,
     science_attitude: bool = True,
+    max_roll_from_optimum: float | None = None,
 ) -> float:
     """Optimize reference-frame roll while scoring physical body panels.
 
     Engineering guidance uses ``science_attitude=False`` and checks the
     resulting body pose against its operating mode's constraints.
+
+    With ``max_roll_from_optimum``, a constraint moves the roll no further
+    than that many degrees from the power-optimal roll; where no roll that
+    close is clear, the power-optimal roll is returned and the attitude check
+    reports the constraint at it.
     """
     if telescope.mounting.is_identity:
         return optimum_body_roll(
@@ -290,6 +354,7 @@ def optimum_instrument_roll(
             max_roll_delta,
             drive_state,
             science_attitude=science_attitude,
+            max_roll_from_optimum=max_roll_from_optimum,
         )
 
     reference, reachable = _validate_reachable_rolls(reference_roll, max_roll_delta)
@@ -309,6 +374,9 @@ def optimum_instrument_roll(
         if not reachable.any():
             assert reference is not None
             return reference
+    band = _power_optimum_band(scores, reference, max_roll_from_optimum)
+    if band is not None:
+        scores = np.where(band, scores, -np.inf)
 
     if not science_attitude:
         if (
@@ -371,6 +439,7 @@ def optimum_roll(
     max_roll_delta: float | None = None,
     telescope: Telescope | None = None,
     drive_state: SolarArrayDriveState | None = None,
+    max_roll_from_optimum: float | None = None,
 ) -> float:
     """Compatibility wrapper selecting body- or instrument-frame optimization."""
     if telescope is not None:
@@ -385,6 +454,7 @@ def optimum_roll(
             reference_roll,
             max_roll_delta,
             drive_state,
+            max_roll_from_optimum=max_roll_from_optimum,
         )
     return optimum_body_roll(
         ra,
@@ -396,6 +466,7 @@ def optimum_roll(
         reference_roll,
         max_roll_delta,
         drive_state,
+        max_roll_from_optimum=max_roll_from_optimum,
     )
 
 

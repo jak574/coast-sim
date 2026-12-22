@@ -10,7 +10,12 @@ import rust_ephem
 from pydantic import BaseModel, ConfigDict
 
 from conops.common.enums import ACSMode, ObsType
-from conops.common.vector import attitude_to_quat, quaternion_attitude_delta
+from conops.common.vector import (
+    attitude_to_quat,
+    body_vector_to_eci,
+    quaternion_attitude_delta,
+    vec2radec,
+)
 from conops.config.groundstation import GroundStation, effective_downlink_rate_mbps
 
 from ..common.ephemeris import orbit_at, position_vectors, velocity_vectors
@@ -24,6 +29,12 @@ from ..config import (
 )
 from ..config.data_storage import DataStorage, RecorderSummary, RecorderView
 from ..config.observation_timing import ObservationTiming, timing_for
+from ..config.radiator import (
+    BUS_SUBSYSTEM,
+    PAYLOAD_SUBSYSTEM,
+    RadiatorConfiguration,
+)
+from ..config.thermal import ThermalNetwork
 from ..schedulers.recorder import contact_downlink_gb
 from ..simulation.acs import ACS
 from ..simulation.attitude import slew_angular_velocity
@@ -38,11 +49,11 @@ from ..simulation.momentum import (
 from ..simulation.momentum_budget import MomentumBudget, MomentumLimitError
 from ..simulation.passes import Pass, PassTimes
 from ..simulation.slew import Slew
+from ..simulation.thermal_network import ThermalNetworkModel
 from ..targets import AttitudeTimeseriesSchema, Plan, PlanEntry
 from ..targets.plan_entry import extra_data_gb, instrument_modes_of
 from ..targets.too import TOORequest
 from .ditl_log import DITLLog
-from .plan_validator import PlanExecutionValidator
 from .telemetry import SolarArrayDriveAngle, Telemetry
 
 ATTITUDE_RATE_NUMERICAL_TOLERANCE_DEG = 1e-9
@@ -109,6 +120,32 @@ class AttitudeRateContinuityError(RuntimeError):
 
 
 class DITLMixin:
+    def _telescope_line_of_sight(
+        self, ra: float, dec: float, roll: float, target: object | None
+    ) -> tuple[float, float]:
+        """Where the telescope looks, as RA and Dec in degrees, with the
+        spacecraft at the body attitude ``ra``, ``dec``, ``roll``.
+
+        The telescope is the one ``target`` is observed through, or the
+        payload's one telescope where the target has none or there is no
+        target. With no telescope, or one along the spacecraft boresight,
+        the line of sight is the spacecraft boresight's.
+        """
+        payload = getattr(getattr(self, "config", None), "payload", None)
+        resolve = getattr(target, "science_telescope", None)
+        telescope = resolve() if callable(resolve) else None
+        if telescope is None:
+            fallback = getattr(payload, "telescope_for_target", None)
+            telescope = fallback(None) if callable(fallback) else None
+        mounting = getattr(telescope, "mounting", None)
+        if mounting is None or mounting.is_identity:
+            return ra, dec
+        sky = body_vector_to_eci(ra, dec, roll, mounting.boresight_body)
+        if sky is None:
+            return ra, dec
+        line = vec2radec(sky)
+        return float(np.degrees(line[0])), float(np.degrees(line[1]))
+
     def _instrument_modes_telemetry(
         self, mode: ACSMode | int, utime: float | None = None
     ) -> dict[str, str] | None:
@@ -161,12 +198,23 @@ class DITLMixin:
                 return dict(modes) if isinstance(modes, dict) else None
             return None
         ppt = getattr(self, "ppt", None)
+        if acs_mode is ACSMode.SLEWING:
+            # The slew into an observation: its category's or group's modes.
+            slewing = getattr(ppt, "slew_instrument_modes", None)
+            resolved = slewing() if callable(slewing) else None
+            return resolved if isinstance(resolved, dict) else None
         if acs_mode is not ACSMode.SCIENCE or ppt is None:
             return None
         by_time = getattr(ppt, "instrument_modes_at", None)
         if utime is not None and callable(by_time):
             resolved = by_time(utime)
-            return resolved if isinstance(resolved, dict) else None
+            if not isinstance(resolved, dict):
+                return None
+            # A scheduled activity taken beside the observation has its
+            # instrument in its own mode.
+            beside = getattr(ppt, "parallel_modes_at", None)
+            extra = beside(utime) if callable(beside) else None
+            return {**resolved, **extra} if isinstance(extra, dict) else resolved
         modes = getattr(ppt, "effective_instrument_modes", None)
         # A test double's observation names no modes.
         resolved = modes() if callable(modes) else None
@@ -214,7 +262,7 @@ class DITLMixin:
     calculate_field_of_regard: bool
     _stored_momentum_tracker: StoredMomentumTracker | None
     too_register: list[TOORequest]
-    _plan_validator: Callable[[], PlanExecutionValidator]
+    _thermal_network: ThermalNetworkModel | None
 
     def __init__(
         self,
@@ -312,6 +360,7 @@ class DITLMixin:
         # Initialize common subsystems (can be overridden by subclasses)
         self._init_subsystems()
         self._stored_momentum_tracker = self._build_stored_momentum_tracker()
+        self._reset_thermal_network()
 
     def submit_too(
         self,
@@ -511,6 +560,61 @@ class DITLMixin:
     def _antenna_repoints(self, target: PlanEntry) -> str:
         """The category setting for antenna repoints during ``target``."""
         return self.config.observation_categories.antenna_repoints(int(target.obsid))
+
+    def _reset_thermal_network(self) -> None:
+        """Start the run's thermal node temperatures from the configured
+        values."""
+        bus = self.config.spacecraft_bus
+        radiators = getattr(bus, "radiators", None)
+        network = getattr(bus, "thermal", None)
+        if not isinstance(radiators, RadiatorConfiguration) or not isinstance(
+            network, ThermalNetwork
+        ):
+            self._thermal_network = None
+            return
+        self._thermal_network = ThermalNetworkModel.for_spacecraft(
+            radiators.radiators,
+            network,
+            power_sources=[
+                BUS_SUBSYSTEM,
+                PAYLOAD_SUBSYSTEM,
+                *(instrument.name for instrument in self.config.payload.instruments),
+            ],
+        )
+
+    def _thermal_telemetry(
+        self,
+        utime: float,
+        mode: ACSMode,
+        bus_power_w: float | None,
+        payload_power_w: float | None,
+    ) -> tuple[dict[str, float] | None, dict[str, float] | None, float]:
+        """Advance the thermal nodes to this step and return the radiator
+        temperatures, the interior node temperatures and the total radiator
+        heat flow to record.
+
+        Without a thermal node there are no temperatures, and the heat flow
+        is the one the ACS computed at the fixed radiator temperatures.
+        """
+        model = self._thermal_network
+        if model is None:
+            return None, None, self.acs.radiator_heat_dissipation_w
+        exposures = self.acs.radiator_exposures
+        power_w = self.config.payload.power_by_instrument(
+            mode,
+            in_eclipse=self.acs.in_eclipse,
+            instrument_modes=self._instrument_modes_now(mode, utime),
+        )
+        # The whole bus and the whole payload take these names, whatever an
+        # instrument is called.
+        power_w[BUS_SUBSYSTEM] = bus_power_w or 0.0
+        power_w[PAYLOAD_SUBSYSTEM] = payload_power_w or 0.0
+        model.advance(utime, exposures, power_w)
+        return (
+            model.radiator_temperatures_k or None,
+            model.node_temperatures_k or None,
+            model.heat_dissipation_w(exposures),
+        )
 
     def _build_stored_momentum_tracker(self) -> StoredMomentumTracker | None:
         attitude_control = self.config.spacecraft_bus.attitude_control
@@ -757,7 +861,7 @@ class DITLMixin:
             forecast.start_from_eci(start_eci_n_m_s)
         else:
             forecast.start_from_eci((0.0, 0.0, 0.0))
-        samples: npt.NDArray[np.floating] = np.arange(begin, end, self.step_size)
+        samples = np.arange(begin, end, self.step_size)
         if len(samples) == 0 or samples[-1] < end:
             samples = np.append(samples, end)
         slew_sample = getattr(self, "_momentum_slew_sample_s", 0.0)

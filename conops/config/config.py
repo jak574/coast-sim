@@ -1,14 +1,17 @@
 from __future__ import annotations
 
+import warnings
 from collections.abc import Mapping
 from functools import cached_property
 
+import numpy as np
 import yaml
 from pydantic import Field, SerializeAsAny, field_validator, model_validator
 from rust_ephem.constraints import ConstraintConfig
 
 from ..common.enums import ACSMode
-from ..requirements.base import Requirement, parse_requirement
+from ..requirements.base import KIND_KEY, Requirement, parse_requirement
+from ..requirements.slew import SlewTimeRequirement
 from ._base import ConfigModel
 from .battery import Battery
 from .constraint import AttitudeConstraintScope, Constraint, DefaultConstraint
@@ -116,6 +119,24 @@ def housekeeping_while_waiting(config: object, duration_seconds: float) -> float
     return max(float(generated(duration_seconds, mode=mode)) for mode in WAITING_MODES)
 
 
+_SUN_CONSTRAINT_TYPE = "sun"
+"""The ``type`` of a rust_ephem Sun constraint node."""
+
+_BODY_BORESIGHT = (1.0, 0.0, 0.0)
+"""The spacecraft boresight in the canonical body frame."""
+
+_BORESIGHT_ALIGNED_TOLERANCE = 1e-9
+"""How far a telescope's boresight may lie from the spacecraft's and still
+count as along it."""
+
+
+class SunConeOnBothAxesWarning(UserWarning):
+    """A telescope is mounted off the spacecraft boresight and the Sun is
+    kept both from the telescope's line of sight (``sun_constraint`` or
+    ``anti_sun_constraint``) and from the spacecraft boresight (a Sun cone
+    in ``safety_constraint``)."""
+
+
 class MissionConfig(ConfigModel):
     """
     Configuration class for the spacecraft and its subsystems.
@@ -211,6 +232,35 @@ class MissionConfig(ConfigModel):
         ),
     )
 
+    @model_validator(mode="before")
+    @classmethod
+    def _move_slew_requirements_from_the_acs(cls, data: object) -> object:
+        """Read a file written when the slew classes were configured as
+        ``spacecraft_bus.attitude_control.slew_requirements``: the classes
+        become a slew time requirement."""
+        if not isinstance(data, Mapping):
+            return data
+        bus = data.get("spacecraft_bus")
+        if not isinstance(bus, Mapping):
+            return data
+        acs = bus.get("attitude_control")
+        if not isinstance(acs, Mapping) or "slew_requirements" not in acs:
+            return data
+        classes = acs["slew_requirements"]
+        moved = dict(data)
+        moved["spacecraft_bus"] = {
+            **bus,
+            "attitude_control": {
+                key: value for key, value in acs.items() if key != "slew_requirements"
+            },
+        }
+        if classes:
+            moved["requirements"] = [
+                *(data.get("requirements") or []),
+                {KIND_KEY: SlewTimeRequirement.kind, "classes": classes},
+            ]
+        return moved
+
     @field_validator("requirements", mode="before")
     @classmethod
     def _requirements_by_kind(cls, value: object) -> object:
@@ -304,6 +354,57 @@ class MissionConfig(ConfigModel):
         return self
 
     @model_validator(mode="after")
+    def _warn_of_a_sun_cone_on_both_axes(self) -> MissionConfig:
+        """Warn where a telescope is mounted off the spacecraft boresight and
+        the Sun is kept from both axes: from the telescope's line of sight
+        by ``sun_constraint`` or ``anti_sun_constraint``, and from the
+        spacecraft boresight by a Sun cone in ``safety_constraint``. The two
+        cones then limit the sky together, which is seldom what one keep-out
+        written in both places means (see :class:`SunConeOnBothAxesWarning`)."""
+        constraint = getattr(self, "constraint", None)
+        instruments = getattr(getattr(self, "payload", None), "instruments", None)
+        # A test double's configuration has no constraint or payload.
+        if not isinstance(constraint, Constraint) or not isinstance(instruments, list):
+            return self
+        # A stand-in made to a constraint's specification has no fields set.
+        safety = getattr(constraint, "safety_constraint", None)
+        on_line_of_sight = (
+            getattr(constraint, "sun_constraint", None) is not None
+            or getattr(constraint, "anti_sun_constraint", None) is not None
+        )
+        if safety is None or not on_line_of_sight:
+            return self
+        if not Constraint._tree_contains(
+            safety, lambda node: getattr(node, "type", None) == _SUN_CONSTRAINT_TYPE
+        ):
+            return self
+        frame = getattr(getattr(self, "spacecraft_bus", None), "frame", None)
+        boresight = (
+            frame.boresight if isinstance(frame, SpacecraftFrame) else _BODY_BORESIGHT
+        )
+        offset = [
+            instrument.name
+            for instrument in instruments
+            if isinstance(instrument, Telescope)
+            and not np.allclose(
+                instrument.mounting.boresight_body,
+                boresight,
+                atol=_BORESIGHT_ALIGNED_TOLERANCE,
+            )
+        ]
+        if offset:
+            warnings.warn(
+                f"telescope {offset[0]!r} is mounted off the spacecraft boresight, "
+                "and the Sun is kept from both axes: sun_constraint and "
+                "anti_sun_constraint are about the telescope's line of sight, a "
+                "Sun cone in safety_constraint is about the spacecraft boresight. "
+                "Put a keep-out that is about one axis in that field alone",
+                SunConeOnBothAxesWarning,
+                stacklevel=2,
+            )
+        return self
+
+    @model_validator(mode="after")
     def _panels_see_the_given_eclipses(self) -> MissionConfig:
         """The solar panels take the intervals the constraint gives as
         eclipse, read as the constraint's list stands."""
@@ -366,12 +467,45 @@ class MissionConfig(ConfigModel):
                     check(step.instrument_modes)
         return self
 
+    @model_validator(mode="after")
+    def _slew_modes_name_known_modes(self) -> MissionConfig:
+        """The slew modes of every category and group name instruments the
+        payload has, in modes they define."""
+        check = getattr(getattr(self, "payload", None), "check_instrument_modes", None)
+        # A test double's payload checks nothing.
+        if not callable(check):
+            return self
+        categories = getattr(self, "observation_categories", None)
+        groups = getattr(self, "observation_groups", None)
+        for owner in (
+            *(
+                categories.categories
+                if isinstance(categories, ObservationCategories)
+                else ()
+            ),
+            *(groups.groups if isinstance(groups, ObservationGroups) else ()),
+        ):
+            check(owner.slew_instrument_modes)
+        return self
+
     def science_in_eclipse_for(self, obsid: int) -> bool:
         """The category override, or the mission's eclipse observing default."""
         override = self.observation_categories.get_category(
             int(obsid)
         ).science_in_eclipse
         return self.constraint.science_in_eclipse if override is None else override
+
+    def slew_instrument_modes_for(self, obsid: int) -> dict[str, str]:
+        """The mode each named instrument is in during the slew into the
+        observation ``obsid``: its category's, with its group's in place of
+        them for the instruments the group names."""
+        modes = dict(
+            self.observation_categories.get_category(int(obsid)).slew_instrument_modes
+        )
+        group = self.observation_groups.group_of(int(obsid))
+        if group is not None:
+            modes.update(group.slew_instrument_modes)
+        return modes
 
     def observation_timing_for(self, obsid: int) -> ObservationTiming:
         """The setup, cleanup and handoff budgets of the observation ``obsid``:
