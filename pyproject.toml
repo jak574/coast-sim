@@ -91,8 +91,9 @@ requires = ["setuptools", "setuptools_scm"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools.packages.find]
-# orbit_visualizer lives in its own repo (orbit-visualizer) — exclude it here
-exclude = ["orbit_visualizer*", "stubs*"]
+# Only the conops package is installed; naming it keeps the build from
+# searching large untracked directories such as out/ and .venv
+include = ["conops*"]
 
 [tool.setuptools.package-data]
 "conops" = ["data/*.csv"]
