@@ -5,6 +5,7 @@ from .emergency_charging import EmergencyCharging
 from .geomagnetic import TiltedDipoleField
 from .momentum import (
     GravityGradientTorque,
+    LinearBuildup,
     MagnetorquerUnloading,
     MomentumSample,
     OrbitSample,
@@ -41,6 +42,7 @@ __all__ = [
     "Pass",
     "PassTimes",
     "GravityGradientTorque",
+    "LinearBuildup",
     "MagnetorquerUnloading",
     "MomentumSample",
     "OrbitSample",

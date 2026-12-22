@@ -77,6 +77,20 @@ The sources are listed below, each with the setting that turns it on.
   dipole of its own, and the geomagnetic field exerts the torque
   :math:`m \times B` on it. For a dipole of a few A m² in low Earth orbit, this
   torque is of the order of solar radiation pressure.
+* *Linear build-up* (``linear_buildup_rate_n_m``). This is a simplified model for
+  studies that need a known dump cadence without a spacecraft mass and surface
+  model. It applies a torque of the configured size along the momentum already
+  stored, so the norm of the stored momentum grows at that rate, in N m s per
+  second, at every attitude and orbit position. With ``capacity_n_m_s`` and
+  ``thruster_dump`` set, the wheels reach the dump level after
+  ``planning_level × capacity_n_m_s / linear_buildup_rate_n_m`` seconds of
+  build-up, so a rate of ``planning_level × capacity_n_m_s / 43200`` calls for a
+  dump every 12 hours. Dispatch begins a dump when the level is reached. A planner
+  may place a dump earlier where that suits the plan, so the dumps in a plan are
+  at most about that far apart. With
+  per-wheel limits (``wheels`` and no ``capacity_n_m_s``) the load checked
+  against the capacity depends on the momentum's direction in the body, and the
+  interval is then at least this long.
 * *Magnetorquer unloading* (``magnetorquer_max_dipole_a_m2``,
   ``magnetorquer_time_constant_s``). This is a negative source, because it removes
   momentum. The torquers command the dipole that would remove the stored momentum
@@ -183,6 +197,8 @@ The settings below are under ``spacecraft_bus.attitude_control.stored_momentum``
 * ``atmosphere`` (:class:`~conops.config.AtmosphereConfig`) holds ``model``
   (``table`` or ``msis``), ``f107``, ``f107a`` and ``ap`` (150, 150 and 4 by
   default), and ``density_scale``.
+* ``linear_buildup_rate_n_m`` (float or None) is the rate of the linear build-up
+  model, in N m. None, the default, turns it off.
 * ``geomagnetic_field`` is ``dipole`` or ``igrf``. The default is ``dipole``.
 * ``magnetorquer_max_dipole_a_m2`` (float or None) and
   ``magnetorquer_time_constant_s`` (default 1800) describe the torquers. Set the
@@ -266,6 +282,20 @@ A minimal configuration that tracks gravity gradient and drag with thruster dump
          capacity_n_m_s: 4.0
          planning_level: 0.8
          thruster_dump: {duration_seconds: 180, residual_fraction: 0.05}
+
+A configuration that uses only the linear build-up model and calls for a dump
+every 12 hours (0.8 × 4.0 N m s at 7.407e-5 N m takes 43200 s):
+
+.. code-block:: yaml
+
+   spacecraft_bus:
+     inertia_tensor_body_kg_m2: [[1000, 0, 0], [0, 1200, 0], [0, 0, 800]]
+     attitude_control:
+       stored_momentum:
+         linear_buildup_rate_n_m: 7.407e-5
+         capacity_n_m_s: 4.0
+         planning_level: 0.8
+         thruster_dump: {duration_seconds: 180}
 
 Wheels
 ------

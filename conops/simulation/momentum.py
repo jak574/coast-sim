@@ -472,6 +472,28 @@ class AerodynamicDragTorque:
         )
 
 
+class LinearBuildup:
+    """A simplified build-up model: a torque of constant size along the
+    stored momentum, so that the momentum's norm grows at that rate
+    whatever the orbit and attitude. With nothing stored, the torque is
+    along the inertial x axis."""
+
+    name = "linear_buildup"
+
+    def __init__(self, rate_n_m: float) -> None:
+        self.rate_n_m = float(rate_n_m)
+
+    def torque_body_n_m(self, sample: OrbitSample) -> npt.NDArray[np.float64]:
+        stored = sample.stored_momentum_body_n_m_s
+        norm = 0.0 if stored is None else float(np.linalg.norm(stored))
+        if stored is None or norm == 0.0:
+            return self.rate_n_m * sample.to_body((1.0, 0.0, 0.0))
+        return np.asarray(self.rate_n_m * stored / norm, dtype=np.float64)
+
+    def torque_bound_n_m(self, orbit: OrbitTables) -> float:
+        return self.rate_n_m
+
+
 class MagnetorquerUnloading:
     """Magnetorquers unloading the wheels against the geomagnetic field.
 
@@ -1014,7 +1036,7 @@ def build_torque_sources(config: MissionConfig) -> list[TorqueSource]:
     """The torque sources a configuration's stored-momentum tracking enables,
     in the order they are reported: gravity gradient, solar radiation
     pressure and aerodynamic drag on the configured or placeholder surfaces,
-    the residual dipole and the magnetorquers' unloading, the last two in
+    the linear build-up, the residual dipole and the magnetorquers' unloading, the last two in
     the configured geomagnetic field. Empty where tracking is off."""
     from ..config.surfaces import guess_surfaces
 
@@ -1046,6 +1068,8 @@ def build_torque_sources(config: MissionConfig) -> list[TorqueSource]:
                 surfaces, atmosphere_from_config(momentum_config.atmosphere)
             )
         )
+    if momentum_config.linear_buildup_rate_n_m is not None:
+        sources.append(LinearBuildup(momentum_config.linear_buildup_rate_n_m))
     field = field_from_name(momentum_config.geomagnetic_field)
     if momentum_config.residual_dipole_body_a_m2 is not None:
         sources.append(

@@ -831,6 +831,7 @@ sample, with each source's torque by name. The sources are:
 * the atmosphere on the spacecraft's surfaces (``aerodynamic_drag_enabled``), in the
   atmosphere that ``atmosphere`` selects, which is either the built-in table or
   NRLMSIS through the optional ``pymsis``;
+* a simplified build-up at a constant rate (``linear_buildup_rate_n_m``);
 * the spacecraft's residual dipole (``residual_dipole_body_a_m2``);
 * the magnetorquers' unloading (``magnetorquer_max_dipole_a_m2``,
   ``magnetorquer_time_constant_s``).
