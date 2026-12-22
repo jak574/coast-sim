@@ -467,12 +467,45 @@ class MissionConfig(ConfigModel):
                     check(step.instrument_modes)
         return self
 
+    @model_validator(mode="after")
+    def _slew_modes_name_known_modes(self) -> MissionConfig:
+        """The slew modes of every category and group name instruments the
+        payload has, in modes they define."""
+        check = getattr(getattr(self, "payload", None), "check_instrument_modes", None)
+        # A test double's payload checks nothing.
+        if not callable(check):
+            return self
+        categories = getattr(self, "observation_categories", None)
+        groups = getattr(self, "observation_groups", None)
+        for owner in (
+            *(
+                categories.categories
+                if isinstance(categories, ObservationCategories)
+                else ()
+            ),
+            *(groups.groups if isinstance(groups, ObservationGroups) else ()),
+        ):
+            check(owner.slew_instrument_modes)
+        return self
+
     def science_in_eclipse_for(self, obsid: int) -> bool:
         """The category override, or the mission's eclipse observing default."""
         override = self.observation_categories.get_category(
             int(obsid)
         ).science_in_eclipse
         return self.constraint.science_in_eclipse if override is None else override
+
+    def slew_instrument_modes_for(self, obsid: int) -> dict[str, str]:
+        """The mode each named instrument is in during the slew into the
+        observation ``obsid``: its category's, with its group's in place of
+        them for the instruments the group names."""
+        modes = dict(
+            self.observation_categories.get_category(int(obsid)).slew_instrument_modes
+        )
+        group = self.observation_groups.group_of(int(obsid))
+        if group is not None:
+            modes.update(group.slew_instrument_modes)
+        return modes
 
     def observation_timing_for(self, obsid: int) -> ObservationTiming:
         """The setup, cleanup and handoff budgets of the observation ``obsid``:

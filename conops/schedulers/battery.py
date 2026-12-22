@@ -509,6 +509,7 @@ class BatteryLedger(ConsumableLedger[Additions, Addition]):
             track is not None,
             getattr(entry, "contact_ingress", None),
             tuple(sorted(entry.effective_instrument_modes().items())),
+            tuple(sorted((entry.slew_instrument_modes() or {}).items())),
         )
         if key in self._addition_cache:
             return self._addition_cache[key]
@@ -570,6 +571,8 @@ class BatteryLedger(ConsumableLedger[Additions, Addition]):
         holds = mode is ACSMode.SCIENCE or obstype == ObsType.ACTIVITY
         modes = entry.effective_instrument_modes() if holds else None
         by_time = getattr(entry, "instrument_modes_at", None)
+        # The instruments' modes along the slew into an observation.
+        slew_modes = entry.slew_instrument_modes() if mode is ACSMode.SCIENCE else None
 
         def modes_at(utime: float) -> Modes:
             if not holds:
@@ -600,7 +603,11 @@ class BatteryLedger(ConsumableLedger[Additions, Addition]):
             return (
                 step_mode,
                 attitude_at(utime),
-                modes_at(utime) if arrival <= utime < end else None,
+                modes_at(utime)
+                if arrival <= utime < end
+                else slew_modes
+                if utime < arrival
+                else None,
             )
 
         addition = self._addition_over(begin, braking, held_at)
@@ -633,6 +640,7 @@ class BatteryLedger(ConsumableLedger[Additions, Addition]):
                     float(step.dec),
                     float(step.roll),
                     tuple(sorted(step.effective_instrument_modes().items())),
+                    tuple(sorted((step.slew_instrument_modes() or {}).items())),
                 )
                 for step in steps
             ),
@@ -651,16 +659,21 @@ class BatteryLedger(ConsumableLedger[Additions, Addition]):
                     slew.attitude if slew is not None else None,
                     step.target_body_attitude(),
                     step.instrument_modes_at,
+                    step.slew_instrument_modes(),
                 )
             )
 
         def held_at(utime: float) -> tuple[ACSMode, Attitude | None, Modes]:
-            for span_begin, arrival, span_end, path, own, modes_at in spans:
+            for span_begin, arrival, span_end, path, own, modes_at, slewing in spans:
                 if span_begin <= utime < arrival:
                     if path is None:
-                        return ACSMode.SLEWING, None, None
+                        return ACSMode.SLEWING, None, slewing
                     ra, dec, roll = path(utime)
-                    return ACSMode.SLEWING, (float(ra), float(dec), float(roll)), None
+                    return (
+                        ACSMode.SLEWING,
+                        (float(ra), float(dec), float(roll)),
+                        slewing,
+                    )
                 if arrival <= utime < span_end:
                     return ACSMode.SCIENCE, own, modes_at(utime)
             return ACSMode.SLEWING, None, None

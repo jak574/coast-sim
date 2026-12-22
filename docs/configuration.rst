@@ -2618,6 +2618,11 @@ Each :class:`~conops.config.ObservationCategory` also has:
   `Science in eclipse`_)
 * ``interruptible`` (bool, default ``True``): Whether a Target of Opportunity may cut
   short the category's observations (see :doc:`target_of_opportunity`)
+* ``slew_instrument_modes`` (mapping of instrument name to mode name, default empty):
+  The mode each named instrument is in during the slew into one of the category's
+  observations. An instrument that is not named is in its mode called
+  ``SLEWING`` if it defines one, and in ``IDLE`` otherwise (see the instrument modes
+  under :doc:`planning`)
 * ``skip_thermal_settling`` (bool, default ``False``): When ``True``, a slew into one
   of the category's observations settles for the ACS's ``settle_time``. Otherwise it
   settles for the time the thermal settling table gives for the slew's Sun-vector
@@ -2683,6 +2688,11 @@ one redshift bin, or of one field, are examples. Each
   collect together over a run, counting what they had collected before it. Dispatch,
   the planners and the allocator apply it beside the budgets of the targets'
   categories
+* ``slew_instrument_modes`` (mapping of instrument name to mode name, default empty):
+  The mode each named instrument is in during the slew into one of the group's
+  observations, in place of the mode their category names for that instrument. An instrument that is not named is in its mode called
+  ``SLEWING`` if it defines one, and in ``IDLE`` otherwise (see the instrument modes
+  under :doc:`planning`)
 * ``prefer_contiguous`` (bool, default ``True``): Whether the group's targets are
   preferred one after another. The preference acts in two places:
 

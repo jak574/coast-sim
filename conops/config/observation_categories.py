@@ -92,6 +92,16 @@ class ObservationCategory(ConfigModel):
             "data, such as a Target of Opportunity"
         ),
     )
+    slew_instrument_modes: dict[str, str] = Field(
+        default_factory=dict,
+        description=(
+            "The mode each named instrument is in during the slew into an "
+            "observation of this category, by instrument name: a detector kept "
+            "ready through the slews between a campaign's observations, for "
+            "instance. An instrument not named is in its mode called SLEWING "
+            "if it defines one, and IDLE otherwise"
+        ),
+    )
     antenna_repoints: Literal["allowed", "reported", "forbidden"] = Field(
         default="allowed",
         description=(

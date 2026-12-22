@@ -288,6 +288,18 @@ or given to a scheduler, and it is checked as using every instrument with modes.
 The plan records the modes on each entry. A Target of Opportunity names its modes
 with the ``instrument_modes`` argument of ``submit_too``.
 
+During the slew into an observation, an instrument with modes is in its mode called
+``SLEWING`` if it defines one, and in ``IDLE`` otherwise. An observation category or
+an observation group can name a different mode for some instruments with
+``slew_instrument_modes``, such as ``{"camera": "READY"}`` for a detector that stays
+ready through the slews between the observations of one campaign. The setting
+applies to the slew into each observation of that category or group, the slews
+between the steps of a sequence included. Where an observation's category and its
+group both name a mode for the same instrument, the group's is used. Both DITLs
+draw the payload's power in these modes during the slew, and the battery ledger the
+planners keep counts the same power. The modes are checked against the payload when
+the configuration is loaded.
+
 Roll
 ^^^^
 

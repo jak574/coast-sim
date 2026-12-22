@@ -62,6 +62,16 @@ class ObservationGroup(ConfigModel):
             "on with the group once it has placed one of its targets"
         ),
     )
+    slew_instrument_modes: dict[str, str] = Field(
+        default_factory=dict,
+        description=(
+            "The mode each named instrument is in during the slew into an "
+            "observation of this group, by instrument name: a detector kept "
+            "ready through the slews between a campaign's observations, for "
+            "instance. An instrument not named is in its mode called SLEWING "
+            "if it defines one, and IDLE otherwise. A group's entry for an instrument replaces its members' category's"
+        ),
+    )
 
     consecutive: bool = Field(
         default=False,

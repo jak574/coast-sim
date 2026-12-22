@@ -928,6 +928,18 @@ class PlanEntry(BaseModel):
                 modes.update(stretch.instrument_modes)
         return modes
 
+    def slew_instrument_modes(self) -> dict[str, str] | None:
+        """The mode each named instrument is in during the slew into this
+        observation, from its category and group (see
+        :meth:`~conops.config.MissionConfig.slew_instrument_modes_for`);
+        None where none is named."""
+        if self.config is None or self.obstype not in self._STATIC_TARGET_OBSTYPES:
+            return None
+        lookup = getattr(self.config, "slew_instrument_modes_for", None)
+        # A test double's configuration names none.
+        modes = lookup(int(self.obsid)) if callable(lookup) else None
+        return dict(modes) if isinstance(modes, dict) and modes else None
+
     def effective_instrument_modes(self) -> dict[str, str]:
         """The mode each instrument is in during this entry, by name: as
         named; else, for a science observation, every instrument with modes

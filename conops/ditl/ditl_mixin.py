@@ -198,6 +198,11 @@ class DITLMixin:
                 return dict(modes) if isinstance(modes, dict) else None
             return None
         ppt = getattr(self, "ppt", None)
+        if acs_mode is ACSMode.SLEWING:
+            # The slew into an observation: its category's or group's modes.
+            slewing = getattr(ppt, "slew_instrument_modes", None)
+            resolved = slewing() if callable(slewing) else None
+            return resolved if isinstance(resolved, dict) else None
         if acs_mode is not ACSMode.SCIENCE or ppt is None:
             return None
         by_time = getattr(ppt, "instrument_modes_at", None)
