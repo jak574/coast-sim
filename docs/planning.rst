@@ -1342,6 +1342,12 @@ observation and its last. The dump goes before the group or after it (see
 consecutive, and ``create_ditl`` raises an error for a planned or rolling run with
 such a group, because the planners do not read it.
 
+A member whose observation category has ``thruster_dumps_at_pointing`` set to
+false takes no dump at its pointing, including a dump at the capacity that an
+earlier dump can prevent. Dispatch then takes that dump before the slew to the
+pointing, where necessary before an earlier member of the group at the same
+pointing (see :doc:`momentum`, Dispatch).
+
 The group ends early at a member that can no longer be observed. The members after
 it are then not observed, because they follow it in the order. Members that are not
 among the run's targets are ignored when the order is applied.

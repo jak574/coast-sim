@@ -153,6 +153,13 @@ def create_ditl(
                 "dispatch setting: the planners place their dumps from a forecast "
                 "and do not read it"
             )
+    for category in config.observation_categories.categories:
+        if not category.thruster_dumps_at_pointing:
+            raise ValueError(
+                f"category {category.name!r} sets thruster_dumps_at_pointing to "
+                "false, a dispatch setting: the planners place their dumps from "
+                "a forecast and do not read it"
+            )
     scheduler = scheduler_class(settings.kind)
     options = settings.scheduler_options()
     if start_plan is not None and settings.mode is SchedulerMode.PLANNED:

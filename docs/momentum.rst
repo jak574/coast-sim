@@ -544,6 +544,59 @@ before that observation and does not wait for the group's last one.
 The setting is for dispatch, and ``create_ditl`` raises an error for a planned or
 rolling run with such a group.
 
+An observation category (see :doc:`configuration`) with
+``thruster_dumps_at_pointing`` set to false takes no thruster dump at the pointing
+of its observations. The setting applies to a dump that holds the attitude the
+spacecraft has when the dump begins, which is the default
+``thruster_dump.attitude``. Such a dump is at the pointing of a target when it
+begins during an observation of the target, counted from the start of the slew to
+it, or while the boresight is within 0.001° of the target's right ascension and
+declination. Dispatch tests the boresight against every queued target of the
+category, so the rule covers the time before an observation that follows another
+at the same pointing, and the time after an observation until the spacecraft
+slews away. A step of an observation sequence that points away from its target is
+at the target's pointing only while the visit is under way.
+
+While the spacecraft is at such a pointing, dispatch begins no dump below the
+capacity. A dump called for at the planning level waits, and the next observation
+is selected while it waits, so the dump follows that observation unless its
+category also has the setting. ``inside_interruptible`` begins no dump inside an
+observation of the category, and ``before_observation`` and ``before_every_slew``
+place no dump before a slew that starts at the pointing. An observation admitted
+from the pointing begins without a dump where its forecast stays under the
+capacity. Where its forecast reaches the capacity, a plain observation is
+shortened to its minimum snapshot as described above, if that fits within the
+capacity, and the dump follows it.
+
+No dump can be taken between the slew to the pointing and the slew away from it,
+so dispatch looks ahead when it admits an observation from an attitude at which a
+dump may be taken. The time it looks over begins with the observation selected,
+where its own category has the setting. It continues through the members of the
+observation's consecutive group (see :doc:`planning`) that follow it, for as long
+as no dump can go between one member and the next: either the earlier member's
+category has the setting, or the later member's category has it and the two
+members have the same pointing. It ends with the last of these observations whose
+category has the setting. Dispatch forecasts the momentum over that time as it
+does for a group with ``momentum_dumps_inside`` set to false: the forecast holds
+the selected observation's attitude, counts the time the following members still
+take, and leaves out the slews and the waits between members. Where the forecast
+reaches the capacity, and the same forecast started from what a dump would leave
+in the wheels does not, dispatch takes the dump before the slew to the selected
+observation. A group with ``momentum_dumps_inside`` set to false does not hold
+this dump back.
+
+Where a dump before the slew does not keep the forecast under the capacity,
+dispatch logs that and admits the observation as it does without the setting. A
+dump that is then taken at the pointing, before an observation or at the capacity
+(see `At the capacity`_), is logged with the target whose pointing it is. The same
+happens when the spacecraft stays at the pointing after the observation with
+nothing else to observe until the wheels are full. The setting does not change
+where a dump with a fixed firing attitude is taken, and it does not apply to the
+``momentum_dump`` steps of an observation sequence or to a scheduled desaturation
+activity. With ``enforce_capacity`` on, observations are admitted by the capacity
+enforcement and the look-ahead is not made. The setting is for dispatch, and
+``create_ditl`` raises an error for a planned or rolling run with such a category.
+
 At the capacity
 ^^^^^^^^^^^^^^^
 
