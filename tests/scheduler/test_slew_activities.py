@@ -9,6 +9,7 @@ from pydantic import ValidationError
 
 from conops import QueueDITL, create_ditl
 from conops.common import ACSMode
+from conops.common.enums import SlewAlgorithm
 from conops.config import (
     MissionConfig,
     SchedulerConfig,
@@ -369,3 +370,20 @@ def test_an_activity_leaving_a_pointing_is_taken_in_the_dump_that_flies_the_slew
     assert end - begin == 2 * MIN
     assert [mode for _, mode in _lamp_steps(ditl)] == ["DESAT", "DESAT"]
     assert ditl.untaken_activities == []
+
+
+def test_a_slew_that_passes_its_waypoint_hosts_the_activity() -> None:
+    """A two-leg slew flown without a stop at its waypoint
+    (``stop_at_slew_waypoint``) is one slew: an activity tied to it is taken
+    from its first step, and the run's plan matches what was executed."""
+    config = _config()
+    control = config.spacecraft_bus.attitude_control
+    control.slew_algorithm = SlewAlgorithm.SUN_LINE_TWO_LEG
+    control.stop_at_slew_waypoint = False
+    ditl = _run(_darks(duration_seconds=2 * MIN), config=config)
+    stretches = _stretches(ditl)
+    assert [host for host, _, _, _ in stretches] == ["Deep field", "Faint two"]
+    for host, begin, end, done in stretches:
+        slew_begin, stopped, _ = _slew(ditl, host)
+        assert done and begin == slew_begin and end == begin + 2 * MIN <= stopped
+    assert ditl.validate_plan_matches_execution() == []
