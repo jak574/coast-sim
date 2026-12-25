@@ -1590,6 +1590,35 @@ A request that must start at its opening, slack or not, says so with
 ``protect_opening`` (``queue.add(..., protect_opening=True)``). Dispatch then keeps
 time for it from its opening, as it does for a request with no slack.
 
+Dispatch selects a request when its window opens, so its collection begins one slew
+and its setup after the opening. A request that has to be collecting when its window
+opens says so with ``collect_at_opening``
+(``queue.add(..., collect_at_opening=True)``). The opening is the request's
+``earliest_start``, the start of its visit window, or its group's ``window_start``
+where that is later. Dispatch then does the following:
+
+* It keeps time for the request from its opening less the slew allowance and the
+  request's setup. The slew allowance is the longest slew the ACS configuration
+  allows plus one dispatch step, the same allowance used for a request with a
+  deadline. The observation before the request ends by that time. Until the
+  request's setup would have to begin, a candidate that gives way to the request
+  under the rules above is passed over.
+* It selects the request on the last step from which the slew, estimated from the
+  attitude the spacecraft then holds, and the setup finish by the opening. The
+  estimate is the one dispatch ranks candidates with. The spacecraft is idle between
+  the end of the observation before and that step, which is the difference between
+  the slew allowance and the slew that is flown.
+* The request arrives up to one step before the opening and waits there. Its
+  collection begins at the opening, and the plan entry's ``collection_begin`` is the
+  opening.
+* The request must be visible when it is selected, as every dispatch candidate must.
+* A request whose lead has already passed when dispatch first considers it is selected
+  at once and collects when it is ready.
+
+A request with ``collect_at_opening`` can set its ``deadline`` equal to its opening.
+The planners place a request's collection at its opening already, so the setting
+changes nothing in a planned or rolling run.
+
 The ranking is by base merit, with any allocation bonus. A request's dynamic terms
 are not known before it opens. Targets of opportunity join the queue when they are
 submitted, so nothing is shortened ahead of them.
