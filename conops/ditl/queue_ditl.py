@@ -2604,9 +2604,11 @@ class QueueDITL(DITLMixin, DITLStats):
         takes none and has the same pointing. It ends with the last such
         observation. The stored momentum is forecast over it from the
         wheels as they are, at the attitude of the observation selected and
-        held there after it, for the time the following members still take:
-        the slews between members and any wait between them are not
-        counted. The dump goes first where that forecast reaches the
+        held there after it, for the time the following members still take.
+        A member that takes no antenna repoint (``antenna_repoints:
+        forbidden``) is counted from the first time with no repoint that is
+        long enough for it. The slews between members and any other wait
+        between them are not counted. The dump goes first where that forecast reaches the
         capacity and the same forecast from the wheels as the dump leaves
         them does not."""
         capacity = self.config.spacecraft_bus.attitude_control.stored_momentum.total_capacity_n_m_s
@@ -2625,7 +2627,18 @@ class QueueDITL(DITLMixin, DITLStats):
         seconds = getattr(self.queue, "_member_seconds", None)
         if len(stretch) > 1:
             assert callable(seconds)  # the queue gave the group's members
-            end += sum(float(seconds(target)) for target in stretch[1:])
+            for target in stretch[1:]:
+                takes = float(seconds(target))
+                forbidden = getattr(self.queue, "_repoints_forbidden", None)
+                if (
+                    self.coverage is not None
+                    and callable(forbidden)
+                    and forbidden(target)
+                ):
+                    # The member waits for a time with no antenna repoint
+                    # that is long enough for it.
+                    end = self.coverage.first_repoint_free(end, takes)
+                end += takes
         begin = self._momentum_forecast_begin(utime)
         state = self._momentum_forecast_state(attitude_at(begin))
 
