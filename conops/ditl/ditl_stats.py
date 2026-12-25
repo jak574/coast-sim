@@ -317,7 +317,9 @@ class DITLStats:
         """Each visit of the run against its plan: the window it was taken
         in and when, its science against what was planned, the slew into it
         and its roll. ``targets``, or the run's own requests, give the
-        windows; a window of theirs with no visit is a ``missed`` row.
+        windows; a window of theirs with no visit is a ``missed`` row,
+        unless the target is visited in any one of its windows
+        (``any_visit_window``) and a whole visit was taken in another.
         A visit with less science than planned, less a step, is ``cut``.
 
         Every attempt is a row, so a visit cut short and taken again within
@@ -375,6 +377,11 @@ class DITLStats:
                 )
             )
         for target in requests:
+            if getattr(target, "any_visit_window", False) is True and any(
+                key[0] == int(target.obsid) for key in taken
+            ):
+                # Visited in one of its windows: the others are not missed.
+                continue
             for index, window in enumerate(target.visit_windows):
                 obsid = int(target.obsid)
                 if (obsid, index) in taken:

@@ -951,7 +951,8 @@ Every saved entry has a ``kind`` field that names its class:
 
 ``Plan.load``, ``Program.load`` and ``TargetList`` read each entry as the class its
 ``kind`` names. A plan saved after a run therefore reloads with the same entry classes,
-and with the request fields those classes hold: ``visit_windows``, ``sequence``,
+and with the request fields those classes hold: ``visit_windows``,
+``any_visit_window``, ``sequence``,
 ``earliest_start``, ``deadline``, ``roll_offset_deg``, ``protect_opening``,
 ``collect_at_opening``, ``visits``
 and a moving target's ``body``. A plan that is used as a start plan needs these fields.

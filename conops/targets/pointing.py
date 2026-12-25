@@ -112,6 +112,17 @@ class Pointing(PlanEntry):
             "for a target observed whenever it ranks highest"
         ),
     )
+    any_visit_window: bool = Field(
+        default=False,
+        exclude_if=lambda v: v is False,
+        description=(
+            "Whether the target is visited once, in any one of its "
+            "visit_windows: once a whole visit has been collected in one "
+            "window, the other windows are dropped. False: one visit in "
+            "every window. Dispatch honors it; the planning schedulers "
+            "refuse a target that sets it"
+        ),
+    )
     visit_series: VisitSeries | None = Field(
         default=None,
         exclude_if=lambda v: v is None,
@@ -238,6 +249,11 @@ class Pointing(PlanEntry):
         whole: a plain pointing's snapshot is its ``ss_max``, and its
         exposure is its visits' science unless given."""
         windows = self.visit_windows
+        if self.any_visit_window and (not windows or self.visit_series is not None):
+            raise ValueError(
+                "any_visit_window needs visit_windows to choose from, and "
+                "cannot be set with visit_series"
+            )
         if not windows:
             return self
         if self.earliest_start is not None or self.deadline is not None:
@@ -251,7 +267,7 @@ class Pointing(PlanEntry):
                 raise ValueError("visit windows must not overlap")
         if ordered != windows:
             self.visit_windows = ordered
-        self.visits = len(ordered)
+        self.visits = 1 if self.any_visit_window else len(ordered)
         if self.sequence is None:
             self.ss_min = self.ss_max
         if self.exptime is None:
@@ -264,6 +280,8 @@ class Pointing(PlanEntry):
         the visits of its series while the later windows are not yet set."""
         if self.visit_series is not None:
             return max(self.visit_series.count, len(self.visit_windows))
+        if self.any_visit_window:
+            return 1
         return len(self.visit_windows)
 
     def open_series(self, utime: float) -> None:
@@ -423,7 +441,10 @@ class Pointing(PlanEntry):
         """The next visit window to observe in: the first not yet visited
         whose deadline is at or after ``utime``, and after the window of a
         visit that ended at ``after_end``, if given. None without windows
-        or when none is left."""
+        or when none is left, and, for a target visited in any one of its
+        windows, once one has been visited."""
+        if self.any_visit_window and self._visits_done:
+            return None
         last = (
             self.visit_index_at(after_end - self.per_visit_seconds)
             if after_end is not None
