@@ -637,8 +637,13 @@ class RollingHorizonDITL(DITL):
     def _activate_toos(self, utime: float) -> list[TOORequest]:
         """Add newly submitted ToOs to the target pool and return them."""
         activated = []
+        # A ToO whose trigger holds at the attitude now is submitted now.
+        ra, dec, _ = self.acs.predicted_attitude(utime)
+        self._release_triggered_toos(utime, ra, dec)
         for too in self.too_register:
-            if id(too) in self._too_targets or too.submit_time > utime:
+            if id(too) in self._too_targets or too.pending_trigger:
+                continue
+            if too.submit_time > utime:
                 continue
             target = too.target_for(self.config)
             assert isinstance(target, Pointing)

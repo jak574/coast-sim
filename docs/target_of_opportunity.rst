@@ -54,6 +54,10 @@ Attributes
 * ``deadline`` (float or None): Latest Unix time at which science collection may begin. The deadline drives the urgency term of the merit (``config.targets.urgency_weight``). The TOO cannot be selected after the deadline
 * ``interrupt`` (bool): Whether the TOO may cut short the observation in progress. Default is True. If False, the TOO waits in the queue for that observation to end
 * ``executed`` (bool): Whether this TOO has been dispatched. Set to True once it becomes the current observation
+* ``trigger`` (:class:`~conops.targets.SunAngleTrigger` or None): A condition on the run that submits the TOO, in place of a ``submit_time`` (see `TOOs triggered by the Sun angle`_)
+* ``deadline_after_trigger_seconds`` (float or None): For a TOO with a trigger, the deadline as a number of seconds after the time the trigger submits the TOO
+* ``earliest_start_after_trigger_seconds`` (float or None): For a TOO with a trigger, the request's earliest start as a number of seconds after the time the trigger submits the TOO
+* ``released`` (bool): Whether the trigger has submitted the TOO
 
 Submitting TOOs
 ---------------
@@ -120,6 +124,59 @@ A TOO can be scheduled to become active at a future time by passing ``submit_tim
 
 Work out these times from the ``begin`` time passed to ``QueueDITL``. The ``ditl.ustart`` attribute is zero until ``calc()`` runs, so it cannot be used to place a TOO before the run.
 
+TOOs triggered by the Sun angle
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+A TOO can be submitted when the run reaches a stated attitude relative to the Sun, for a case where the time at which that happens is not known before the run. The ``trigger`` of a ``TOORequest`` is a :class:`~conops.targets.SunAngleTrigger`. Its condition is on the angle between the spacecraft boresight and the Sun, which is the angle the telemetry records as ``sun_angle_deg``:
+
+* ``min_sun_angle_deg`` and ``max_sun_angle_deg`` (float): The range of angles that submits the TOO, in degrees. Both ends are included
+* ``not_before`` (optional): The earliest time at which the trigger can submit the TOO, as a Unix timestamp, a ``datetime`` or an ISO string
+
+.. code-block:: python
+
+   from conops.targets import SunAngleTrigger, TOORequest
+
+   ditl.submit_too(
+       TOORequest(
+           obsid=1000004,
+           ra=110.0,
+           dec=20.0,
+           merit=10000.0,
+           exptime=1800,
+           name="Triggered",
+           # Submitted at the first step, two hours or more into the run, at
+           # which the boresight is between 100 and 105 degrees from the Sun.
+           trigger=SunAngleTrigger(
+               min_sun_angle_deg=100.0,
+               max_sun_angle_deg=105.0,
+               not_before=begin + timedelta(hours=2),
+           ),
+           # Collection must begin within an hour of that step.
+           deadline_after_trigger_seconds=3600,
+       )
+   )
+
+At each step the simulation computes the angle from the attitude at the start of the step. It does so in every ACS mode, so the attitude during a slew counts in the same way as the attitude held during an observation. At the first step at which the angle is within the range, and the time is at or after ``not_before``, the TOO is submitted: its ``submit_time`` is set to the time of that step, ``released`` is set, and the log records the angle. From that step the TOO is handled as a TOO with that ``submit_time``. It joins the queue at that step and can interrupt the observation in progress under the rules described below. A TOO whose condition is never met is never submitted.
+
+A TOO with a trigger does not set ``submit_time``, and the trigger's ``not_before`` takes its place. The deadline can be given relative to the trigger with ``deadline_after_trigger_seconds``, which sets ``deadline`` to that many seconds after the time the trigger submits the TOO. An absolute ``deadline`` can be given in its place, and the two cannot be combined. A visit that follows the trigger by a set time gives ``earliest_start_after_trigger_seconds``, which sets the request's ``earliest_start`` to that many seconds after the time the trigger submits the TOO. Several TOOs with the same trigger are submitted at the same step, so a first visit and its later visits can be written as separate TOOs that share a trigger.
+
+In a program file the trigger is a mapping inside the TOO:
+
+.. code-block:: json
+
+   {
+     "request": {"kind": "pointing", "name": "triggered", "ra": 110.0, "dec": 20.0,
+                 "obsid": 90001, "merit": 1000.0, "ss_min": 600.0, "ss_max": 1200.0,
+                 "exptime": 1200.0},
+     "trigger": {"min_sun_angle_deg": 100.0, "max_sun_angle_deg": 105.0,
+                 "not_before": "2025-11-01T02:00:00+00:00"},
+     "deadline_after_trigger_seconds": 3600.0
+   }
+
+A program saved after a run writes ``released`` and the ``submit_time`` that the trigger set, so the TOO loads again as one submitted at that time.
+
+Triggers are evaluated in dispatch (``QueueDITL``) and in rolling replanning (:class:`~conops.ditl.RollingHorizonDITL`). In rolling replanning the TOO joins the target pool at the step at which its trigger holds, and it can start a rapid replan in the same way as a TOO with a ``submit_time``. The plans built before that step do not include the TOO, because the time of the trigger depends on the attitudes the run goes through. A planned run takes no TOOs, with or without a trigger, and ``create_ditl`` raises an error for one.
+
 How TOO Interrupts Work
 -----------------------
 
@@ -130,7 +187,7 @@ Checking for candidates
 
 At each step the simulation does the following:
 
-1. It adds every TOO whose ``submit_time`` has passed to the queue, with its own merit and deadline. Each TOO is added only once.
+1. It adds every TOO whose ``submit_time`` has passed to the queue, with its own merit and deadline. Each TOO is added only once. A TOO with a trigger is added once the trigger has submitted it.
 2. It marks a TOO as executed if that TOO is already the current observation or has collected science.
 3. If an observation is in progress, a pending TOO becomes a candidate to interrupt it when all of the following hold:
 
@@ -317,6 +374,10 @@ API Reference
    :members:
    :undoc-members:
    :show-inheritance:
+   :no-index:
+
+.. autoclass:: conops.targets.SunAngleTrigger
+   :members:
    :no-index:
 
 .. automethod:: conops.ditl.QueueDITL.submit_too
