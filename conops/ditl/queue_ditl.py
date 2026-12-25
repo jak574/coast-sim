@@ -3,7 +3,7 @@ from collections.abc import Callable, Mapping, Sequence
 from copy import copy, deepcopy
 from datetime import datetime, timezone
 from math import ceil, floor
-from typing import Literal, NamedTuple, Protocol, TypedDict
+from typing import Literal, NamedTuple, Protocol, TypedDict, cast
 
 import numpy as np
 import numpy.typing as npt
@@ -69,7 +69,12 @@ from ..targets import (
     TargetSlewEstimate,
     assign_obsids,
 )
-from ..targets.activity import uses_instrument, visit_seconds
+from ..targets.activity import (
+    ACTIVITY_OBSID,
+    CHARGE_OBSID,
+    uses_instrument,
+    visit_seconds,
+)
 from ..targets.merit import MeritBreakdown, MeritModel
 from ..targets.plan_entry import (
     ActivityInterruption,
@@ -357,6 +362,21 @@ class QueueDITL(DITLMixin, DITLStats):
         """When each observation's slew stopped moving and how far it moved
         the Sun's direction in the body frame, in degrees."""
         self._parallel_host: object | None = None
+        self._repeating: dict[int, tuple[ScheduledActivity, float]] = {
+            a.obsid: (a, a.begin)
+            for a in self.activities
+            if a.obsid is not None and a.repeat_interval_seconds is not None
+        }
+        """Each repeating activity that waits to be held or taken
+        (``ScheduledActivity.repeat_interval_seconds``), by its obsid: the
+        activity as it was given, which its repeats copy, and the start the
+        next repeat is counted from where no part of this one is held."""
+        self._repeat_from: dict[int, float] = {}
+        """The earliest a repeat may be taken beside an observation, by its
+        obsid: the shortest interval after the repeat before it began."""
+        self._exclusion_starts: dict[int, list[tuple[float, float]]] = {}
+        """The request starts each activity with exclusions keeps clear of,
+        by its obsid, as ``(start, seconds before it)``."""
         self._dump_stretches: list[ParallelActivity] = []
         """The stretches of parallel activities taken during the thruster
         dump under way, recorded on its plan entry when it ends."""
@@ -1370,6 +1390,14 @@ class QueueDITL(DITLMixin, DITLStats):
                 continue
             if not self._settled_for(activity, utime):
                 continue
+            if utime < self._repeat_from.get(activity.obsid, utime):
+                continue
+            if activity.exclusions and self._kept_from_now(
+                activity,
+                host if host is not None else span.host if span else None,
+                utime,
+            ):
+                continue
             if activity.skippable:
                 since, until = self._instrument_unused(name, utime)
                 if activity.model_copy(update={"begin": utime}).skipped_in(
@@ -1438,6 +1466,172 @@ class QueueDITL(DITLMixin, DITLStats):
             modes=ppt.slew_instrument_modes() or {},
             stretches=ppt.parallel_activities,
         )
+
+    def _clear_of_requests(
+        self, activity: ScheduledActivity, utime: float
+    ) -> ScheduledActivity:
+        """``activity`` with its start moved clear of the request starts its
+        exclusions name (``ScheduledActivity.exclusions``). The starts are
+        those of the requests queued now that have an ``earliest_start``."""
+        if not activity.exclusions or activity.obsid is None:
+            return activity
+        starts: list[tuple[float, float]] = []
+        for target in self.queue.targets:
+            start = getattr(target, "earliest_start", None)
+            if not isinstance(start, (int, float)) or isinstance(start, bool):
+                continue
+            category = self.merit_model.category(target).name
+            starts.extend(
+                (float(start), exclusion.before_seconds)
+                for exclusion in activity.exclusions
+                if exclusion.before_seconds
+                and exclusion.applies_to(target.name, category)
+            )
+        self._exclusion_starts[activity.obsid] = starts
+        if activity.parallel_only:
+            # No block to move: each part is checked as it is taken.
+            return activity
+        moved = activity.clear_of(starts)
+        if (moved.begin, moved.slide_seconds) == (
+            activity.begin,
+            activity.slide_seconds,
+        ):
+            return activity
+        if activity.obsid in self._repeating:
+            self._repeating[activity.obsid] = (
+                self._repeating[activity.obsid][0],
+                moved.begin,
+            )
+        late = moved.begin > activity.latest_start
+        self.log.log_event(
+            utime=utime,
+            event_type="ACTIVITY",
+            description=(
+                f"Scheduled activity {activity.name} kept clear of requests: "
+                f"it may begin from {unixtime2date(moved.begin)} to "
+                f"{unixtime2date(moved.latest_start)}"
+                + (
+                    f", after its latest start of "
+                    f"{unixtime2date(activity.latest_start)}"
+                    if late
+                    else ""
+                )
+            ),
+            obsid=activity.obsid,
+            acs_mode=self.acs.acsmode,
+        )
+        return moved
+
+    def _kept_from_now(
+        self,
+        activity: ScheduledActivity,
+        host: Pointing | ScheduledActivity | None,
+        utime: float,
+    ) -> bool:
+        """Whether the exclusions of a parallel ``activity`` keep it from
+        being taken for the step from ``utime``: the step is within the
+        time before a request's start that it keeps clear of, or ``host``
+        is an observation it is not taken inside."""
+        assert activity.obsid is not None
+        if activity.kept_from(
+            self._exclusion_starts.get(activity.obsid, []),
+            utime,
+            utime + self.step_size,
+        ):
+            return True
+        if host is None or isinstance(host, ScheduledActivity):
+            return False
+        # A step of a sequence visit belongs to the visit's request.
+        run = self._sequence
+        name = (
+            run.parent.name
+            if run is not None and run.parent.obsid == host.obsid
+            else host.name
+        )
+        category = self.merit_model.category(host).name
+        return any(
+            exclusion.inside and exclusion.applies_to(name, category)
+            for exclusion in activity.exclusions
+        )
+
+    def _make_repeats(self, utime: float) -> None:
+        """Make the next repeat of each repeating activity that no longer
+        waits (``ScheduledActivity.repeat_interval_seconds``): it has begun
+        as a block, was taken whole beside observations, or was skipped or
+        left undone. The repeat's start is the shortest interval after this
+        one began, and it may slide to the longest. This one began where
+        its first part was taken beside an observation or, with none, where
+        its block's hold began; one of which no part was held is counted
+        from its start."""
+        if not self._repeating:
+            return
+        waiting = {a.obsid for a in (*self._activities_left, *self._parallel_only_left)}
+        for obsid, (given, start) in list(self._repeating.items()):
+            if obsid in waiting:
+                continue
+            del self._repeating[obsid]
+            assert given.repeat_interval_seconds is not None
+            shortest, longest = given.repeat_interval_seconds
+            begin = self._activity_began(obsid, start) + shortest
+            # A repeat that would have ended before the run is not made.
+            while begin + (longest - shortest) + given.duration_seconds <= self.ustart:
+                begin += shortest
+            if begin >= self.uend:
+                continue
+            new = 1 + max(
+                ACTIVITY_OBSID - 1,
+                *(
+                    a.obsid
+                    for a in self.activities
+                    if a.obsid is not None and ACTIVITY_OBSID <= a.obsid < CHARGE_OBSID
+                ),
+            )
+            repeat = given.model_copy(
+                update={
+                    "begin": begin,
+                    "slide_seconds": longest - shortest,
+                    "obsid": new,
+                }
+            )
+            self.activities = sorted([*self.activities, repeat], key=lambda a: a.begin)
+            if repeat.parallel:
+                self._parallel_whole[new] = repeat
+            self._repeating[new] = (given, begin)
+            self._repeat_from[new] = begin
+            placed = self._clear_of_requests(repeat, utime)
+            if placed.parallel_only:
+                self._parallel_only_left.append(placed)
+            else:
+                self._activities_left = sorted(
+                    [*self._activities_left, placed], key=lambda a: a.begin
+                )
+            self.log.log_event(
+                utime=utime,
+                event_type="ACTIVITY",
+                description=(
+                    f"Scheduled activity {given.name} repeats: it may begin "
+                    f"from {unixtime2date(placed.begin)} to "
+                    f"{unixtime2date(placed.latest_start)}"
+                ),
+                obsid=new,
+                acs_mode=self.acs.acsmode,
+            )
+
+    def _activity_began(self, obsid: int, start: float) -> float:
+        """When the activity ``obsid`` began: where its first part was taken
+        beside an observation, else where its block's hold began, else
+        ``start``, for one of which no part was held."""
+        for record in self.parallel_activities:
+            if record["obsid"] == obsid:
+                return cast(float, record["begin"])
+        active = self._active_activity
+        if active is not None and active.obsid == obsid:
+            return self._activity_hold_begin
+        for entry in self.plan.entries:
+            if entry_obstype(entry) == ObsType.ACTIVITY and int(entry.obsid) == obsid:
+                hold = entry.activity_hold_begin
+                return float(entry.begin if hold is None else hold)
+        return start
 
     def _drop_untaken_activities(self, utime: float) -> None:
         """Stop offering each parallel-only activity whose time has ended,
@@ -1574,6 +1768,7 @@ class QueueDITL(DITLMixin, DITLStats):
         full length. Returns whether the spacecraft's state changed."""
         changed = False
         self._skip_unused_activities(utime)
+        self._make_repeats(utime)
         active = self._active_activity
         fault_safe = self.acs.in_safe_mode
         if active is not None and fault_safe:
@@ -4803,6 +4998,12 @@ class QueueDITL(DITLMixin, DITLStats):
     def _setup_simulation_timing(self) -> bool:
         """Set up timing aspect of simulation."""
         self.ustart = self.begin.timestamp()
+        self._activities_left = [
+            self._clear_of_requests(a, self.ustart) for a in self._activities_left
+        ]
+        self._parallel_only_left = [
+            self._clear_of_requests(a, self.ustart) for a in self._parallel_only_left
+        ]
         self._activities_left = [
             a
             for a in self._activities_left
