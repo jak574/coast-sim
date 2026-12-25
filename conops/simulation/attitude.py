@@ -14,7 +14,7 @@ import numpy as np
 import numpy.typing as npt
 from pydantic import BaseModel, ConfigDict
 
-from ..common.motion import RestToRestMotion
+from ..common.motion import RestToRestMotion, WaypointBlend
 from ..common.numerics import MIN_SAMPLES, REST_RATE_DEG_S, ROUNDOFF
 from ..common.quaternion_curve import QuaternionHermite
 from ..common.vector import (
@@ -249,7 +249,53 @@ class _MotionLeg(BaseModel):
         )
 
 
-_Leg = _SpinLeg | _TrackingLeg | _MotionLeg
+class _BlendedLeg(BaseModel):
+    """Two rotations of a slew flown without a stop at the waypoint between
+    them (see :class:`~conops.common.motion.WaypointBlend`)."""
+
+    model_config = ConfigDict(frozen=True, arbitrary_types_allowed=True)
+
+    start: float
+    end: float
+    q0: Quaternion
+    waypoint: Quaternion
+    q1: Quaternion
+    first_axis: Attitude
+    second_axis: Attitude
+    blend: WaypointBlend
+
+    @property
+    def angle(self) -> float:
+        return self.blend.first.angle + self.blend.second.angle
+
+    @property
+    def knots(self) -> tuple[float, ...]:
+        """The times at which the angular acceleration changes."""
+        return tuple(
+            min(self.end, self.start + elapsed) for elapsed in self.blend.knots
+        )
+
+    def state(self, utime: float) -> AttitudeState:
+        if utime <= self.start:
+            return AttitudeState(utime=utime, quaternion=self.q0)
+        if utime >= self.end:
+            return AttitudeState(utime=utime, quaternion=self.q1)
+        q, rate = self.blend.state(
+            np.asarray(self.q0),
+            np.asarray(self.waypoint),
+            np.asarray(self.q1),
+            self.first_axis,
+            self.second_axis,
+            utime - self.start,
+        )
+        return AttitudeState(
+            utime=utime,
+            quaternion=(float(q[0]), float(q[1]), float(q[2]), float(q[3])),
+            angular_velocity_body=_vector(rate),
+        )
+
+
+_Leg = _SpinLeg | _TrackingLeg | _MotionLeg | _BlendedLeg
 
 
 class AttitudeTrajectory(BaseModel):
@@ -277,6 +323,8 @@ class AttitudeTrajectory(BaseModel):
                         leg.start + (leg.motion.duration - leg.motion.ramp) / leg.scale,
                     )
                 )
+            elif isinstance(leg, _BlendedLeg):
+                times.extend(leg.knots)
         return tuple(sorted(set(times)))
 
     @classmethod
@@ -290,12 +338,32 @@ class AttitudeTrajectory(BaseModel):
             points = slew.quaternion_waypoints()
         except ValueError as exc:
             raise AttitudeExecutionError(str(exc)) from exc
-        legs = []
+        legs: list[_MotionLeg | _BlendedLeg] = []
         start = float(slew.slewstart)
         if initial_state is not None:
             if initial_state.utime != start:
                 raise AttitudeExecutionError("Initial state must be at slew start")
             points[0] = initial_state.quaternion
+        blend = slew.waypoint_blend(limits)
+        if isinstance(blend, WaypointBlend):
+            end = start + blend.duration
+            # Never end the motion before its physical duration has passed.
+            if end - start < blend.duration:
+                end = nextafter(end, inf)
+            legs.append(
+                _BlendedLeg(
+                    start=start,
+                    end=end,
+                    q0=points[0],
+                    waypoint=points[1],
+                    q1=points[2],
+                    first_axis=_quaternion_delta(points[0], points[1])[1],
+                    second_axis=_quaternion_delta(points[1], points[2])[1],
+                    blend=blend,
+                )
+            )
+            start = end
+            points = []
         for first, last in zip(points, points[1:]):
             leg = _MotionLeg.between(start, first, last, limits)
             legs.append(leg)
