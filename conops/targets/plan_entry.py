@@ -322,10 +322,10 @@ class PlanEntry(BaseModel):
         description=(
             "The stretches of scheduled activities taken beside this "
             "observation (ScheduledActivity.parallel_lead_seconds), during "
-            "the slew into it or during this thruster dump "
+            "the slew into it, during its setup or during this thruster dump "
             "(ScheduledActivity.parallel_during), in time order: over each, "
             "the instrument named is in the activity's mode in place of the "
-            "observation's, the slew's or the dump's"
+            "observation's, the slew's, the setup step's or the dump's"
         ),
     )
     activity_interruption: ActivityInterruption | None = Field(

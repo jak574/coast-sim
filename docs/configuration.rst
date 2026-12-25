@@ -578,7 +578,8 @@ The :class:`~conops.config.AttitudeControlSystem` defines slew performance and p
 
   - ``QUATERNION`` (default): Full 3-DOF SLERP coupling pointing and roll changes
   - ``CONSTRAINT_AVOIDING``: Routes around any configured constraints (Sun, Earth, Moon, etc.)
-  - ``SUN_LINE_TWO_LEG``: Flies the slew as two rotations with a stop between them.
+  - ``SUN_LINE_TWO_LEG``: Flies the slew as two rotations, with a stop between them
+    unless ``stop_at_slew_waypoint`` is False.
     The first leg is one rotation that moves the Sun's direction in the body frame
     (the frame fixed to the spacecraft) to where it is at the end attitude. The
     second leg is the rotation that remains, which is about the line from the
@@ -596,9 +597,40 @@ The :class:`~conops.config.AttitudeControlSystem` defines slew performance and p
     Each leg is timed from rest to rest with the configured rate and acceleration. The
     spacecraft stops at the waypoint between the legs and starts the second leg at
     once. The slew time is the sum of the two legs and one settle after the second
-    leg. A waypoint that is passed without stopping is not modeled. The slew distance
-    recorded on a plan entry is the sum of the two legs, which is longer than the
-    single rotation between the same attitudes.
+    leg. The slew distance recorded on a plan entry is the sum of the two legs, which
+    is longer than the single rotation between the same attitudes.
+
+    With ``stop_at_slew_waypoint`` set to False the spacecraft does not come to rest
+    at the waypoint. The two legs turn about different body axes, so the angular
+    velocity (the rate and the axis of the spacecraft's rotation) has to change from
+    that of the first leg to that of the second. The change is made over a blend: a
+    period in which the rate about the first leg's axis falls linearly to zero while
+    the rate about the line to the Sun rises linearly from zero. The blend lasts as
+    long as the configured acceleration needs to make that change of angular velocity,
+    measured against ``slew_acceleration_body`` when it is set. The line to the Sun
+    moves in the body frame while the first leg is still turning, which adds to the
+    angular acceleration, and the blend is lengthened by an upper bound on that
+    addition. With per-axis limits, the rate about the line to the Sun during the
+    blend is held to the smallest value in ``max_slew_rate_body`` for the same reason.
+    Each leg ramps from rest at the start of the slew and to rest at its end as it does
+    with the stop. Where both legs are long enough to reach their full rate, the slew
+    is shorter than the slew that stops by half of the time each leg takes to ramp
+    between rest and that rate. A leg that is too short for its ramp and its share of
+    the blend lowers the rates at which both legs enter and leave the blend. A slew
+    for which no blend within the limits is shorter than stopping is flown with the
+    stop, so the setting never lengthens a slew.
+
+    During the blend the attitude is the first leg's rotation as far as it has turned,
+    followed by the rotation about the line to the Sun as far as that has turned. A
+    rotation about the line to the Sun does not move the Sun in the body frame, so the
+    Sun's direction in the body frame follows the same path as it does on the first leg
+    of the slew that stops. The angle between the boresight and the Sun therefore
+    changes in one direction only from the start of the slew to the end of the blend,
+    and the Sun's direction in the body frame is constant from the end of the blend to
+    the end of the slew. The difference inside the blend is that the rotation about
+    the line to the Sun starts before the Sun's direction has reached its final value.
+    The attitude is continuous through the blend and the slew ends at the target
+    attitude. The ``slewpath`` samples kept for plotting remain the two legs.
 
     A slew that needs only one of the legs is identical to the ``QUATERNION`` slew.
     The path uses the Sun's direction at the ephemeris step in which the slew starts.
@@ -609,12 +641,17 @@ The :class:`~conops.config.AttitudeControlSystem` defines slew performance and p
     The attitude executed during the slew, the attitude telemetry, the slew estimate
     that ``QueueDITL`` makes at target selection, the planners' shared slew model
     (:class:`~conops.schedulers.context.SchedulingContext`) and the CP-SAT slew table
-    all follow the two legs. The time reserved before a ground-station pass and the
-    idle-safety reserve allow for two rotations of 180 degrees. The estimates that
+    all follow the two legs, and the blend when the waypoint is passed without
+    stopping. The body rates from which the momentum of the reaction wheels is
+    estimated along a slew are those of the same profile. The time reserved before a
+    ground-station pass and the idle-safety reserve allow for two rotations of 180
+    degrees, each from rest to rest, which is at least as long as any blended slew.
+    The estimates that
     do not have both rolls still assume a single rotation: the queue's own estimate
     when it is used without ``QueueDITL``, the sequential planner's estimate, and
     the arrival time used to point at a moving target.
 
+* ``stop_at_slew_waypoint`` (bool, default True): Whether a ``SUN_LINE_TWO_LEG`` slew comes to rest at the waypoint between its two legs. With False, the second leg starts before the first has stopped, as described under ``SUN_LINE_TWO_LEG`` above. The other slew algorithms cannot pass a waypoint without stopping, and a configuration that sets False with one of them is rejected.
 * ``slew_constraint`` (ConstraintConfig | None): Optional rust-ephem constraint for slew path planning. When it is set and ``slew_algorithm`` is ``CONSTRAINT_AVOIDING``, this constraint is used in place of the spacecraft's general pointing constraint, so that slewing and science pointing can have different safety margins.
 * ``gsp_tracking_phase_step_deg`` (float, default 5): The increment, in degrees, of the search over roll phase for a ground-station pass's tracking attitude. A smaller value tries more candidate tracking attitudes and takes more computing time.
 
@@ -2697,6 +2734,11 @@ Each :class:`~conops.config.ObservationCategory` also has:
   `Science in eclipse`_)
 * ``interruptible`` (bool, default ``True``): Whether a Target of Opportunity may cut
   short the category's observations (see :doc:`target_of_opportunity`)
+* ``thruster_dumps_at_pointing`` (bool, default ``True``): Whether dispatch may
+  take a thruster dump while the spacecraft is at the pointing of one of the
+  category's observations. With ``False``, a dump that the capacity would force
+  there is taken before the slew to that pointing. The setting is applied in
+  dispatch mode only (see :doc:`momentum`)
 * ``slew_instrument_modes`` (mapping of instrument name to mode name, default empty):
   The mode each named instrument is in during the slew into one of the category's
   observations. An instrument that is not named is in its mode called

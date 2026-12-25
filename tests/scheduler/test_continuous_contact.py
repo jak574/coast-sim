@@ -1210,6 +1210,21 @@ class TestRepointPauses:
         for entry in entries:
             assert entry.exposure <= 20 * MIN
 
+    def test_an_entry_wholly_inside_a_pause_needs_no_collection(
+        self, paused_dispatch: QueueDITL
+    ) -> None:
+        """A step of a sequence keeps its length, so a pause can cover all
+        of a short one. The plan check then expects no collection in it."""
+        ditl = paused_dispatch
+        assert ditl.validate_plan_matches_execution() == []
+        entry = next(e for e in _science(ditl.plan) if e.collection_pauses)
+        window = (entry.collection_begin, entry.collection_end)
+        entry.collection_begin, entry.collection_end = entry.collection_pauses[0]
+        try:
+            assert ditl.validate_plan_matches_execution() == []
+        finally:
+            entry.collection_begin, entry.collection_end = window
+
     def test_the_plan_file_keeps_the_pauses(self, paused_dispatch: QueueDITL) -> None:
         entry = next(e for e in _science(paused_dispatch.plan) if e.collection_pauses)
         dumped = entry.model_dump(mode="json")

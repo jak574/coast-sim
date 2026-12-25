@@ -104,8 +104,8 @@ class SlewAlgorithm(str, Enum):
         back to QUATERNION when no constraint violation is detected on the
         direct arc.
 
-    SUN_LINE_TWO_LEG: Two rest-to-rest rotations with a stop between them.
-        The first moves the Sun's direction in the body frame to where it
+    SUN_LINE_TWO_LEG: Two rotations, with a stop between them unless the
+        ACS configuration has the slew pass the waypoint.  The first moves the Sun's direction in the body frame to where it
         is at the end attitude, with the angle between the boresight and
         the Sun changing in one direction only.  The second is a rotation
         about the line to the Sun.  A slew that needs only one of the two

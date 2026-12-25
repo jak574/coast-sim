@@ -42,7 +42,8 @@ class SunAngleTrigger(BaseModel):
     """A condition on the run that submits a Target of Opportunity when it
     first holds: the angle between the spacecraft boresight and the Sun,
     which the telemetry records as ``sun_angle_deg``, is within a range,
-    at or after an optional earliest time."""
+    at or after an optional earliest time and no later than an optional
+    latest time."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
@@ -67,12 +68,22 @@ class SunAngleTrigger(BaseModel):
         ),
     )
 
-    @field_validator("not_before", mode="before")
+    not_after: float | None = Field(
+        default=None,
+        exclude_if=lambda v: v is None,
+        description=(
+            "The latest time the ToO may be released, in Unix seconds, a "
+            "datetime or an ISO string: a ToO whose trigger has not held by "
+            "then is never submitted. None for any time in the run"
+        ),
+    )
+
+    @field_validator("not_before", "not_after", mode="before")
     @classmethod
     def _coerce_time(cls, v: float | int | str | datetime | None) -> float | None:
         return None if v is None else unixtime_from(v)
 
-    @field_serializer("not_before", when_used="json")
+    @field_serializer("not_before", "not_after", when_used="json")
     def _serialize_time(self, v: float | None) -> str | None:
         if v is None:
             return None
@@ -84,6 +95,12 @@ class SunAngleTrigger(BaseModel):
             raise ValueError(
                 "max_sun_angle_deg must not be less than min_sun_angle_deg"
             )
+        if (
+            self.not_before is not None
+            and self.not_after is not None
+            and self.not_after <= self.not_before
+        ):
+            raise ValueError("not_after must be later than not_before")
         return self
 
     def holds(self, utime: float, sun_angle_deg: float) -> bool:
@@ -91,7 +108,13 @@ class SunAngleTrigger(BaseModel):
         ``sun_angle_deg`` from the Sun."""
         if self.not_before is not None and utime < self.not_before:
             return False
+        if self.expired(utime):
+            return False
         return self.min_sun_angle_deg <= sun_angle_deg <= self.max_sun_angle_deg
+
+    def expired(self, utime: float) -> bool:
+        """Whether ``utime`` is after the latest time the condition can hold."""
+        return self.not_after is not None and utime > self.not_after
 
 
 class TOORequest(BaseModel):
@@ -160,6 +183,9 @@ class TOORequest(BaseModel):
     )
     executed: bool = Field(default=False, exclude=True)
     """Run state: whether the ToO has been taken up. Not written to a file."""
+    trigger_expired: bool = Field(default=False, exclude=True)
+    """Run state: whether the trigger's latest time passed in a run without
+    the trigger having submitted the ToO. Not written to a file."""
     released: bool = Field(
         default=False,
         exclude_if=lambda v: v is False,

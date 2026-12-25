@@ -808,8 +808,9 @@ a parallel-only activity, because the run that follows such a plan takes nothing
 beside its observations.
 
 A parallel activity is taken only while an observation collects, so the time the
-spacecraft spends slewing, waiting to settle and firing thrusters is not used for
-it. ``parallel_during`` names which of those times the activity may also use::
+spacecraft spends slewing, waiting to settle, setting up an observation and firing
+thrusters is not used for it. ``parallel_during`` names which of those times the
+activity may also use::
 
     ScheduledActivity(
         name="Dark frames",
@@ -822,22 +823,38 @@ it. ``parallel_during`` names which of those times the activity may also use::
     )
 
 ``"slew"`` is the time the spacecraft turns toward an observation, ``"settle"`` is
-the settling wait that ends that slew (``PlanEntry.settle_seconds``), and
-``"dump"`` is the time a thruster dump activity fires. Dispatch takes the activity
-in those times under the same conditions as beside an observation: from
-``parallel_lead_seconds`` before its start, and only where the slew or the dump
-does not put ``for_instrument`` in an observing mode. For the time taken,
-``for_instrument`` is in the activity's mode in place of the mode it would have
-had (see ``slew_instrument_modes`` for the modes during a slew), the payload draws
-that mode's power, and the activity's share of its data goes on the recorder. A
-stretch taken in a slew or its settling wait is recorded on the plan entry of the
-observation slewed to, and a stretch taken in a dump on the dump's plan entry, in
-``PlanEntry.parallel_activities``. An activity that may be taken in both the slew
-and the settling wait continues from one into the other. Only the slew into an
-observation counts; a slew to a charging attitude, to a ground contact or to an
-activity's own attitude is not used. An activity with ``settled_seconds`` cannot
-name ``"slew"`` or ``"settle"``, and for ``"dump"`` the settled condition applies
-as it does beside an observation.
+the settling wait that ends that slew (``PlanEntry.settle_seconds``), ``"setup"``
+is the observation's setup time, from the end of the settling wait until
+collection begins, and ``"dump"`` is the time a thruster dump activity fires.
+Dispatch takes the activity in those times under the same conditions as beside an
+observation: from ``parallel_lead_seconds`` before its start, and only where the
+slew, the setup or the dump does not put ``for_instrument`` in an observing mode.
+For the time taken, ``for_instrument`` is in the activity's mode in place of the
+mode it would have had (see ``slew_instrument_modes`` for the modes during a
+slew), the payload draws that mode's power, and the activity's share of its data
+goes on the recorder. A stretch taken in a slew, its settling wait or the setup is
+recorded on the plan entry of the observation slewed to, and a stretch taken in a
+dump on the dump's plan entry, in ``PlanEntry.parallel_activities``. An activity
+that may be taken in both the slew and the settling wait continues from one into
+the other. Only the slew into an observation counts; a slew to a charging
+attitude, to a ground contact or to an activity's own attitude is not used. An
+activity with ``settled_seconds`` cannot name ``"slew"`` or ``"settle"``, and for
+``"setup"`` and ``"dump"`` the settled condition applies as it does beside an
+observation.
+
+The setup time is the observation's ``setup_seconds`` (see
+:class:`~conops.config.ObservationTiming`), which may be given as
+``setup_steps``, for example a guide-star acquisition before collection begins.
+The modes that decide whether the activity is taken are those of the setup step
+under way: the modes the step names, or the observation's own modes where the
+step names none or the setup is not given as steps. An activity is therefore
+taken in an acquisition step that names only the guiding instrument, and is not
+taken in a step that puts ``for_instrument`` in an observing mode. A stretch ends
+where such a step begins. Dispatch looks for a stretch at each simulation step,
+so a stretch begins at the first simulation step inside the setup time, and an
+activity that names both ``"settle"`` and ``"setup"`` has two stretches with up
+to one simulation step between them. Cleanup steps are not among the times an
+activity may name.
 
 A thruster dump that is a step of an observation sequence (``momentum_dump``) is a
 step of the observation, so a parallel activity is taken beside it without
@@ -847,6 +864,75 @@ step of the observation, so a parallel activity is taken beside it without
 activity beside collecting observations as before. The power of a stretch is drawn
 when the stretch is taken, and the battery ledger the planners keep does not count
 it, as it does not count a stretch taken beside an observation.
+
+Activities tied to a slew
+^^^^^^^^^^^^^^^^^^^^^^^^^
+
+A calibration can belong to a slew and have no time of its own, such as a set of
+dark frames taken while the spacecraft turns away from each observation of one
+category, or a calibration taken on the way to a named target. ``during_slew``
+ties an activity to such slews, and the activity then needs no ``begin``::
+
+    ScheduledActivity(
+        name="Dark frames",
+        duration_seconds=300,
+        instrument_modes={"Spectrograph": "dark"},
+        data_gb=0.5,
+        for_instrument="Spectrograph",
+        during_slew=ActivitySlew(category="Deep", side="leaving"),
+    )
+
+An :class:`~conops.targets.activity.ActivitySlew` names one request (``request``,
+the request's name) or one observation category (``category``), and a ``side``.
+With ``side="into"`` the activity is taken in each slew that brings the spacecraft
+to an observation of that request or category. With ``side="leaving"`` it is taken
+in the slew into the next observation that dispatch makes after an observation of
+that request or category. Where a ground contact, a charging hold or the block of
+another activity came between the two observations, the slew used is still the one
+into the next observation. As with ``parallel_during``, a slew to a charging
+attitude, to a ground contact or to an activity's own attitude is not used. A step
+of a sequence visit counts as an observation of the visit's request, and a slew
+between two observations of the same request is not used. The roll between two
+steps of a visit and the return to a request whose observation was interrupted are
+such slews.
+
+A thruster dump can fly the slew that leaves an observation. This happens where
+the observation's category takes no dump at its pointing
+(``thruster_dumps_at_pointing``) and the next observation needs a dump first: the
+dump slews to the next observation's attitude and fires there (see :doc:`momentum`,
+Dispatch), and only the settling wait is left of the slew into that observation.
+An activity with ``side="leaving"`` is then taken while that dump fires, for the
+activity's full duration or until the firing ends.
+
+Dispatch takes the activity once in each matching slew, starting at the simulation
+step at which the slew begins. For the time taken, ``for_instrument`` is in the
+activity's mode, which must be one of its internal modes
+(``InstrumentMode.internal``), the payload draws that mode's power, and the
+activity's share of its data goes on the recorder. The stretch is recorded on the
+plan entry of the observation slewed to (``PlanEntry.parallel_activities``) and in
+``parallel_activities`` on the run. The activity is not taken in a slew whose own
+modes (``slew_instrument_modes``) put ``for_instrument`` in an observing mode. No
+block is held for the activity, and no observation is delayed, ended or passed
+over for it.
+
+The slew keeps its length whatever the activity's duration. Where the slew is
+shorter than the activity, the activity is taken until the spacecraft stops moving
+and the rest is left undone for that slew: the data stored is the share of
+``data_gb`` for the time taken, ``untaken_activities`` on the run lists what was
+left, and the log has an entry for it. An activity that sets
+``parallel_during=("settle",)`` runs on through the settling wait that ends the
+slew. Each matching slew starts the activity again at its full duration. Activities
+tied to the same slew are taken one after the other, because dispatch takes one
+parallel activity at a time.
+
+Where ``begin`` is given, slews that begin before it are not used. An activity with
+``during_slew`` cannot set ``parallel_lead_seconds``, ``parallel_only``, ``fixed``,
+``slide_seconds``, ``repeat_interval_seconds``, ``exclusions``,
+``skip_if_unused_seconds`` or ``settled_seconds``, and ``"settle"`` is the only
+time ``parallel_during`` can add to the slew.
+
+``during_slew`` is applied by dispatch. The planners and a rolling planned run
+raise ``ValueError`` when given an activity that sets it.
 
 Sliding and fixed activities
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -960,6 +1046,10 @@ or a dump, where the step would fall within the same times. With ``inside=True``
 a parallel activity is also not taken beside an observation of the named request
 or category, or in the slew into it. ``inside`` has no effect on a block, which
 waits for the observation under way whatever its category.
+
+Where dispatch chooses the start of the request, the rule is given on the request
+instead: ``wait_after`` holds the request until a stated time after the activity
+last ended (see `A wait after an activity or another observation`_).
 
 A ``fixed`` activity cannot have exclusions.
 
@@ -1244,7 +1334,8 @@ A group with ``consecutive`` set is observed as one run of requests:
   observation and its last.
 * Ground contacts, charging, thruster dumps and other scheduled activities may fall
   between two of the group's observations, and between two snapshots of one member.
-  Time in which the next member is not visible is left idle.
+  Time in which the next member is not visible, or cannot begin for another
+  reason such as a thruster dump it needs first, is left idle.
 * A member that is an observation sequence is still observed one whole visit at a
   time, with nothing inside the visit.
 
@@ -1258,6 +1349,12 @@ observation and its last. The dump goes before the group or after it (see
 :doc:`momentum`, Dispatch). The setting is rejected on a group that is not
 consecutive, and ``create_ditl`` raises an error for a planned or rolling run with
 such a group, because the planners do not read it.
+
+A member whose observation category has ``thruster_dumps_at_pointing`` set to
+false takes no dump at its pointing, including a dump at the capacity that an
+earlier dump can prevent. Dispatch then takes that dump before the slew to the
+pointing, where necessary before an earlier member of the group at the same
+pointing (see :doc:`momentum`, Dispatch).
 
 The group ends early at a member that can no longer be observed. The members after
 it are then not observed, because they follow it in the order. Members that are not
@@ -1401,6 +1498,75 @@ A member of a consecutive group that names a request outside its group can stop
 dispatch from selecting any target: once the group is under way it holds back the
 outside request, and the member waits for that request. The order inside a
 consecutive group is given by the group's ``members``.
+
+A wait after an activity or another observation
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+A request can be kept from starting soon after something that would affect its data,
+such as a faint exposure that must not come within hours of a lamp calibration or of
+a bright star on the same detector. ``wait_after`` on a
+:class:`~conops.targets.Pointing` is a list of
+:class:`~conops.targets.pointing.WaitAfter` entries. Each entry gives ``seconds`` and
+names what the request waits after: a scheduled activity by its name (``activity``),
+another request by its observation ID (``request``), or every request of an
+observation category (``category``).
+
+.. code-block:: python
+
+   from conops.targets import Pointing, WaitAfter
+
+   faint = Pointing(
+       config=config, obsid=100, name="faint field", ra=40, dec=-10,
+       merit=60, ss_max=4 * 3600,
+       wait_after=[
+           WaitAfter(activity="Lamp calibration", seconds=4 * 3600),
+           WaitAfter(category="Standard stars", seconds=2 * 3600),
+       ],
+   )
+
+Dispatch does not select the request until the stated seconds have passed since what
+the entry names last ended. For an activity, the end counted is the end of a block's
+hold or of a stretch taken beside an observation (``parallel_lead_seconds``), and
+the repeats of an activity count because they have its name. For a request or a
+category, the end counted is the time an observation of it stopped collecting,
+whether it finished or was cut short. A request with several entries waits until
+every one of them has passed. Other targets are selected by merit in the meantime,
+and dispatch logs the targets it holds back for this reason, with the time the wait
+ends and the entry that sets it. A Target of Opportunity with ``wait_after`` does not
+interrupt the observation under way before its wait has passed.
+
+The wait counts from ends that have already happened in the run, so an activity or a
+request that comes later holds nothing back: the faint request above can be observed
+shortly before a lamp block that is scheduled after it. ``exclusions`` on the
+activity (see `Keeping an activity clear of requests`_) keeps a block away from a
+request whose ``earliest_start`` is given.
+
+The request's own ``earliest_start``, ``deadline`` and visit windows apply as usual.
+Dispatch selects a request with ``collect_at_opening`` a slew and its setup before
+its opening, and for such a request the wait has to have passed by the opening, which
+is when it begins collecting. Dispatch keeps time for a request with
+``protect_opening``, ``collect_at_opening`` or a deadline while it waits, as it does
+without ``wait_after``. If the wait has not passed when the request would be
+selected, the request stays held until it has: a request with ``collect_at_opening``
+or ``protect_opening`` then begins after its opening, and a request whose deadline
+or visit window passes during the wait is not observed in that window. Dispatch does
+not shorten or move an observation or an activity block that has already been taken
+to prevent this.
+
+A parallel activity is taken one step at a time, so dispatch can leave steps of it
+untaken for a request that waits after it. Dispatch takes no step of the activity
+beside an observation of such a request, or in the slew into one. For a request with
+``protect_opening`` or ``collect_at_opening``, dispatch also takes no step of the
+activity that would end less than the wait before the request's opening. It takes
+none after the opening either until the request has used its exposure or can no
+longer be observed. The log has an entry the first time a step of an activity is
+left untaken for a request's opening. What is left of a parallel activity at its
+start is held as a block unless the activity is ``parallel_only``, and a block is
+held at its time whatever waits after it, so a block inside that time delays the
+request as described above.
+
+``wait_after`` is honored by dispatch only. A planning scheduler raises an error
+when it is given a target that sets it, in a planned run and in rolling replanning.
 
 Time budgets
 ^^^^^^^^^^^^
@@ -1894,18 +2060,34 @@ where that is later. Dispatch then does the following:
 * It keeps time for the request from its opening less the slew allowance and the
   request's setup. The slew allowance is the longest slew the ACS configuration
   allows plus one dispatch step, the same allowance used for a request with a
-  deadline. The observation before the request ends by that time. Until the
-  request's setup would have to begin, a candidate that gives way to the request
-  under the rules above is passed over.
+  deadline. From that time until the request's setup would have to begin, a
+  candidate that gives way to the request under the rules above is selected only
+  where its minimum snapshot ends in time for the request.
+* An observation that gives way to the request ends on the last dispatch step from
+  which the request can still be collecting at its opening. Dispatch estimates the
+  slew from that observation's own attitude to the request with the estimator it
+  ranks candidates with, and adds one dispatch step and the request's setup. Where
+  the spacecraft has thrusters it also adds the length of one dump and two steps,
+  because a dump called for at the momentum planning level begins when the
+  observation ends (see :doc:`momentum`). The observation never ends earlier than
+  the slew allowance requires. It ends at that earlier time where dispatch has no
+  estimate, which is the case for a moving target, and where a dump is fired at a
+  fixed attitude, because the slew to the request would then start from the firing
+  attitude.
 * It selects the request on the last step from which the slew, estimated from the
-  attitude the spacecraft then holds, and the setup finish by the opening. The
-  estimate is the one dispatch ranks candidates with. The spacecraft is idle between
-  the end of the observation before and that step, which is the difference between
-  the slew allowance and the slew that is flown.
+  attitude the spacecraft then holds, and the setup finish by the opening. Between
+  the end of the observation before and that step the spacecraft is idle for less
+  than two steps where the estimate is used, and for the difference between the
+  slew allowance and the slew that is flown where it is not.
 * The request arrives up to one step before the opening and waits there. Its
   collection begins at the opening, and the plan entry's ``collection_begin`` is the
   opening.
-* The request must be visible when it is selected, as every dispatch candidate must.
+* The request has to be visible from the time its setup begins and through its
+  observation from the opening. It does not have to be visible when it is selected
+  or while the spacecraft slews to it, and the slew is not delayed until it is. The
+  slew is still checked against the attitude constraints that apply to slewing. A
+  request that is not visible when its setup would begin is selected when it
+  becomes visible, and collects when it is ready.
 * A request whose lead has already passed when dispatch first considers it is selected
   at once and collects when it is ready.
 

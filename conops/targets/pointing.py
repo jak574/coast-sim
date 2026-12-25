@@ -2,6 +2,8 @@ from datetime import datetime, timezone
 from typing import Literal
 
 from pydantic import (
+    BaseModel,
+    ConfigDict,
     Field,
     PrivateAttr,
     computed_field,
@@ -23,6 +25,62 @@ from .visits import VisitSeries, VisitWindow
 # How long the first window of a visit series stays open where neither its
 # deadline nor the target's visibility bounds it.
 _SERIES_OPEN_SECONDS = 10 * 365.25 * 86400.0
+
+
+class WaitAfter(BaseModel):
+    """A time a request waits after something else has ended: a scheduled
+    activity, an observation of another request, or an observation of any
+    request of an observation category."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    activity: str | None = Field(
+        default=None,
+        description=(
+            "The name of the scheduled activity waited after: a block of it "
+            "and a stretch of it taken beside an observation both count"
+        ),
+    )
+    request: int | None = Field(
+        default=None, description="The observation ID of the request waited after"
+    )
+    category: str | None = Field(
+        default=None,
+        description="The observation category whose requests are waited after",
+    )
+    seconds: float = Field(
+        gt=0.0,
+        allow_inf_nan=False,
+        description=(
+            "How long after the last end of the named activity, or of the "
+            "last collection of the named request or category, the wait lasts"
+        ),
+    )
+
+    @model_validator(mode="after")
+    def _names_one_thing(self) -> "WaitAfter":
+        given = [
+            v for v in (self.activity, self.request, self.category) if v is not None
+        ]
+        if len(given) != 1:
+            raise ValueError("give exactly one of activity, request and category")
+        return self
+
+    @property
+    def key(self) -> tuple[str, str | int]:
+        """What the wait counts from, as the dispatch queue records ends."""
+        if self.activity is not None:
+            return "activity", self.activity
+        if self.request is not None:
+            return "request", int(self.request)
+        assert self.category is not None
+        return "category", self.category
+
+    @property
+    def what(self) -> str:
+        """The thing waited after, for an event log."""
+        kind, name = self.key
+        return f"{kind} {name!r}" if isinstance(name, str) else f"{kind} {name}"
 
 
 class Pointing(PlanEntry):
@@ -82,8 +140,11 @@ class Pointing(PlanEntry):
             "opens: the opening is its earliest start, its visit window's "
             "start or its group's. Dispatch selects the target one slew and "
             "its setup before the opening, and ends the observation before it "
-            "the longest slew the ACS can take, a step and the setup before "
-            "the opening. False: dispatch selects the target when its window "
+            "the slew it estimates from that observation's attitude, a step "
+            "and the setup before the opening, or the longest slew the ACS can "
+            "take where it has no estimate. The target has to be visible from "
+            "the time its setup begins. False: dispatch selects the target "
+            "when its window "
             "opens, and collection begins a slew and the setup later. The "
             "planners begin collection at the opening with either value"
         ),
@@ -99,6 +160,19 @@ class Pointing(PlanEntry):
             "is never observed, or is not in the run, keeps this one from "
             "being observed. The planning schedulers refuse a target that "
             "sets it"
+        ),
+    )
+    wait_after: list[WaitAfter] = Field(
+        default_factory=list,
+        exclude_if=lambda v: not v,
+        description=(
+            "Waits before this request: dispatch does not select it until "
+            "each wait's seconds have passed since the last end of the "
+            "activity, request or category the wait names. A request that "
+            "collects at its opening may be selected earlier, where its "
+            "collection would still begin after every wait. Something named "
+            "that has not ended in the run holds nothing back. The planning "
+            "schedulers refuse a target that sets it"
         ),
     )
     sequence: ObservationSequence | None = Field(
@@ -739,6 +813,8 @@ class Pointing(PlanEntry):
     def _follows_other_requests(self) -> "Pointing":
         if int(self.obsid) in self.observe_after:
             raise ValueError("observe_after names the request's own obsid")
+        if any(wait.request == int(self.obsid) for wait in self.wait_after):
+            raise ValueError("wait_after names the request's own obsid")
         return self
 
     @property
