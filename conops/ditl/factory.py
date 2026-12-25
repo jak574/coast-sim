@@ -138,11 +138,13 @@ def create_ditl(
         return queue_ditl
 
     dump = config.spacecraft_bus.attitude_control.stored_momentum.thruster_dump
-    if dump is not None and (dump.before_observation or dump.inside_interruptible):
+    if dump is not None and (
+        dump.before_observation or dump.inside_interruptible or dump.before_every_slew
+    ):
         raise ValueError(
-            "thruster_dump.before_observation and thruster_dump.inside_interruptible "
-            "are dispatch settings: the planners place their dumps from a forecast "
-            "and do not read them"
+            "thruster_dump.before_observation, thruster_dump.inside_interruptible "
+            "and thruster_dump.before_every_slew are dispatch settings: the "
+            "planners place their dumps from a forecast and do not read them"
         )
     for group in config.observation_groups.groups:
         if not group.momentum_dumps_inside:

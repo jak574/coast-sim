@@ -33,6 +33,7 @@ from ..config import (
     DAY_SECONDS,
     AttitudeConstraintScope,
     MissionConfig,
+    ThrusterDumpConfig,
 )
 from ..config.acs import AttitudeControlSystem, scheduled_slew_time
 from ..config.constraint import (
@@ -340,6 +341,11 @@ class QueueDITL(DITLMixin, DITLStats):
         self._activity_waiting: ScheduledActivity | None = None
         """The activity due now that waits for the slew under way to end."""
         self._desaturations = 0
+        self._slew_dump_taken = False
+        """Whether a dump has ended since the last slew to an observation
+        was commanded (see ``thruster_dump.before_every_slew``)."""
+        self._slewed_to: Pointing | None = None
+        """The target of the last slew to an observation."""
         self._resume_after_dump: Pointing | None = None
         """The observation a dump interrupted (see
         ``thruster_dump.inside_interruptible``), offered alone at the next
@@ -913,6 +919,8 @@ class QueueDITL(DITLMixin, DITLStats):
         self.ppt = target
         self._momentum_recovery = commitment.momentum_recovery
         self._sequence = replacement_run
+        self._slewed_to = self._observed_request()
+        self._slew_dump_taken = False
         self.acs.slew_dists.append(commitment.slew.slewdist)
         self.acs.enqueue_command(
             ACSCommand(
@@ -2592,6 +2600,37 @@ class QueueDITL(DITLMixin, DITLStats):
             )
         return self._dump_first(utime, reason)
 
+    def _observed_request(self) -> Pointing:
+        """The queue's target the observation selected is of: a visit's own
+        target for one of its steps."""
+        ppt = self.ppt
+        assert ppt is not None
+        return self._request_of(
+            self._sequence.parent if self._sequence is not None else ppt
+        )
+
+    def _dump_before_slew(self, utime: float) -> bool:
+        """Call for a dump before the slew to the observation just selected
+        where ``thruster_dump.before_every_slew`` asks for one: the
+        observation is of another target than the last slew's, and no dump
+        has ended since that slew. A consecutive group that takes no dump
+        inside gets none between its observations. Returns True where the
+        dump is called for and the observation does not begin now."""
+        dump = self.config.spacecraft_bus.attitude_control.stored_momentum.thruster_dump
+        # A test double's configuration sets nothing.
+        if (
+            not isinstance(dump, ThrusterDumpConfig)
+            or not dump.before_every_slew
+            or self._slew_dump_taken
+            or self._observed_request() is self._slewed_to
+            or self._group_deferring_dumps(utime) is not None
+        ):
+            return False
+        self._dump_first(
+            utime, f"Thruster dump before the slew to {self._observed_request().obsid}"
+        )
+        return True
+
     def _dump_first(self, utime: float, reason: str) -> bool:
         """Call for a dump before the observation just selected, which does
         not begin now, and log ``reason``. Returns False."""
@@ -3147,6 +3186,7 @@ class QueueDITL(DITLMixin, DITLStats):
                 self._unload_stored_momentum(utime, activity.obsid)
                 # The wheels are empty: nothing called for before the dump stands.
                 self._dump_pending = False
+                self._slew_dump_taken = True
 
     def _ppt_deadline(self, target: Pointing | None = None) -> float | None:
         """The latest time the observation may begin collecting: its visit
@@ -6743,6 +6783,8 @@ class QueueDITL(DITLMixin, DITLStats):
     def _command_ppt_slew(self, utime: float, slew: Slew) -> None:
         """Command the slew to the observation just admitted as ``ppt``."""
         assert self.ppt is not None
+        self._slewed_to = self._observed_request()
+        self._slew_dump_taken = False
         self.acs.slew_dists.append(slew.slewdist)
         self.log.log_event(
             utime=utime,
@@ -7138,6 +7180,9 @@ class QueueDITL(DITLMixin, DITLStats):
             request = self._observation_request(self.ppt, utime, recorder_room)
             if request is None:
                 self._retry_fetch_without_current_ppt(utime, ra, dec)
+                return None
+            # A preview of an admission commands nothing, and calls for no dump.
+            if enqueue_slew and self._dump_before_slew(utime):
                 return None
             if (
                 self.config.spacecraft_bus.attitude_control.stored_momentum.capacity_enabled
