@@ -2609,10 +2609,14 @@ Each :class:`~conops.config.ObservationCategory` also has:
 * ``observation_timing`` (:class:`~conops.config.ObservationTiming`, optional): The
   category's own setup, cleanup and handoff budgets, where they differ from
   ``payload.observation_timing`` (see `Observation Timing Budgets`_)
-* ``antenna_repoints`` (``allowed``, ``reported`` or ``forbidden``, default ``allowed``):
-  How an antenna repoint during one of the category's observations is treated.
-  ``forbidden`` keeps the category's snapshots between repoints (see
-  :doc:`communications`)
+* ``antenna_repoints`` (``allowed``, ``reported``, ``forbidden`` or ``pauses``,
+  default ``allowed``): How an antenna repoint during one of the category's
+  observations is treated. ``forbidden`` keeps the category's snapshots between
+  repoints. ``pauses`` stops collection for each repoint and is applied in dispatch
+  mode only (see :doc:`communications`)
+* ``repoint_reacquisition_seconds`` (float, default 0): With ``antenna_repoints:
+  pauses``, the seconds after the antenna stops moving before the observation
+  collects again
 * ``science_in_eclipse`` (bool or ``None``, default ``None``): Override the
   mission's eclipse observing policy, or inherit it with ``None`` (see
   `Science in eclipse`_)

@@ -1298,6 +1298,28 @@ between repoints, as it places them between constraint violations. Dispatch star
 such an observation only when its minimum snapshot fits before the next repoint, and
 ends the observation at that repoint.
 
+A target whose category sets ``antenna_repoints: pauses`` is observed through the
+repoints in dispatch mode. Each repoint that overlaps the observation's collection
+window pauses it from the repoint's start until the category's
+``repoint_reacquisition_seconds`` after the antenna stops. When dispatch admits the
+observation it adds the paused time to the observation's length, so the observation
+still collects the exposure asked of it where its deadline, its visibility and the
+next required activity leave room, and collects less where they do not. The pauses
+are written to the plan entry as ``collection_pauses``, a list of ``(begin, end)``
+Unix times, and the entry's ``exposure`` leaves them out. No exposure is credited,
+no science data is generated and the housekeeping record's ``collection_seconds`` is
+zero while a pause lasts. The spacecraft stays in ``SCIENCE`` and the instruments
+stay in the observation's modes. Each such repoint is logged as an ``ANTENNA`` event
+that names the observation, and it is counted in the statistics with the reported
+repoints. A step of an observation sequence keeps its duration: the paused time is
+taken from what the step collects, and the visit goes on to its next step. A plan
+entry that carries ``collection_pauses`` executes with the same pauses when the plan
+is run by :class:`~conops.ditl.DITL`.
+
+``PriorityScheduler`` and the schedulers derived from it raise a ``ValueError`` for a
+configuration with a category that sets ``pauses``, because they do not place the
+pauses in the observations they plan.
+
 The recorder in dispatch
 ^^^^^^^^^^^^^^^^^^^^^^^^
 

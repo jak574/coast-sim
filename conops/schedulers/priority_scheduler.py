@@ -584,6 +584,16 @@ class PriorityScheduler:
         # Revalidate reused configurations before building an ephemeris.
         config.recorder_views(refresh=True)
         self.config = config
+        if any(
+            category.antenna_repoints == "pauses"
+            for category in config.observation_categories.categories
+        ):
+            raise ValueError(
+                "antenna_repoints 'pauses' is not planned: the planners do not "
+                "place the pauses in an observation. Run the configuration in "
+                "dispatch mode, or set the category to 'allowed', 'reported' "
+                "or 'forbidden'"
+            )
         self.targets = list(targets)
         self._targets_by_obsid: dict[int, Pointing] = {
             int(target.obsid): target for target in self.targets
