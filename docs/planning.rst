@@ -2052,18 +2052,34 @@ where that is later. Dispatch then does the following:
 * It keeps time for the request from its opening less the slew allowance and the
   request's setup. The slew allowance is the longest slew the ACS configuration
   allows plus one dispatch step, the same allowance used for a request with a
-  deadline. The observation before the request ends by that time. Until the
-  request's setup would have to begin, a candidate that gives way to the request
-  under the rules above is passed over.
+  deadline. From that time until the request's setup would have to begin, a
+  candidate that gives way to the request under the rules above is selected only
+  where its minimum snapshot ends in time for the request.
+* An observation that gives way to the request ends on the last dispatch step from
+  which the request can still be collecting at its opening. Dispatch estimates the
+  slew from that observation's own attitude to the request with the estimator it
+  ranks candidates with, and adds one dispatch step and the request's setup. Where
+  the spacecraft has thrusters it also adds the length of one dump and two steps,
+  because a dump called for at the momentum planning level begins when the
+  observation ends (see :doc:`momentum`). The observation never ends earlier than
+  the slew allowance requires. It ends at that earlier time where dispatch has no
+  estimate, which is the case for a moving target, and where a dump is fired at a
+  fixed attitude, because the slew to the request would then start from the firing
+  attitude.
 * It selects the request on the last step from which the slew, estimated from the
-  attitude the spacecraft then holds, and the setup finish by the opening. The
-  estimate is the one dispatch ranks candidates with. The spacecraft is idle between
-  the end of the observation before and that step, which is the difference between
-  the slew allowance and the slew that is flown.
+  attitude the spacecraft then holds, and the setup finish by the opening. Between
+  the end of the observation before and that step the spacecraft is idle for less
+  than two steps where the estimate is used, and for the difference between the
+  slew allowance and the slew that is flown where it is not.
 * The request arrives up to one step before the opening and waits there. Its
   collection begins at the opening, and the plan entry's ``collection_begin`` is the
   opening.
-* The request must be visible when it is selected, as every dispatch candidate must.
+* The request has to be visible from the time its setup begins and through its
+  observation from the opening. It does not have to be visible when it is selected
+  or while the spacecraft slews to it, and the slew is not delayed until it is. The
+  slew is still checked against the attitude constraints that apply to slewing. A
+  request that is not visible when its setup would begin is selected when it
+  becomes visible, and collects when it is ready.
 * A request whose lead has already passed when dispatch first considers it is selected
   at once and collects when it is ready.
 

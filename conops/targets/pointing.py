@@ -140,8 +140,11 @@ class Pointing(PlanEntry):
             "opens: the opening is its earliest start, its visit window's "
             "start or its group's. Dispatch selects the target one slew and "
             "its setup before the opening, and ends the observation before it "
-            "the longest slew the ACS can take, a step and the setup before "
-            "the opening. False: dispatch selects the target when its window "
+            "the slew it estimates from that observation's attitude, a step "
+            "and the setup before the opening, or the longest slew the ACS can "
+            "take where it has no estimate. The target has to be visible from "
+            "the time its setup begins. False: dispatch selects the target "
+            "when its window "
             "opens, and collection begins a slew and the setup later. The "
             "planners begin collection at the opening with either value"
         ),

@@ -451,6 +451,8 @@ class QueueDITL(DITLMixin, DITLStats):
                 ephem=self.ephem,
             )
         self.queue.coverage = self.coverage
+        if hasattr(self.queue, "slew_seconds_between"):
+            self.queue.slew_seconds_between = self._slew_seconds_between
 
         if allocator is not None:
             if not isinstance(self.queue, Queue):
@@ -3985,6 +3987,18 @@ class QueueDITL(DITLMixin, DITLStats):
             )
         return deadline
 
+    def _visibility_needed_from(
+        self, ppt: Pointing, utime: float, ready: float
+    ) -> float:
+        """From when ``ppt`` has to be visible where it would otherwise have
+        to be from ``ready``: a request that collects at its opening has to
+        be visible from the time its setup begins, where that is later, and
+        not while the spacecraft slews to it."""
+        opening = self._collection_opening(ppt, utime)
+        if opening is None:
+            return ready
+        return max(ready, opening - self._ppt_timing(ppt).setup_seconds)
+
     def _collection_opening(self, ppt: Pointing, utime: float) -> float | None:
         """When ``ppt`` begins collecting at the earliest where its request
         collects at its opening (:attr:`Pointing.collect_at_opening`); None
@@ -6967,7 +6981,12 @@ class QueueDITL(DITLMixin, DITLStats):
             if cut is not None:
                 deadlines.append((cut[0], f"request {cut[1]} must start"))
 
-        visibility_end = self._current_ppt_visibility_deadline(slew_end, target=target)
+        visibility_end = self._current_ppt_visibility_deadline(
+            self._visibility_needed_from(candidate, current_time, slew_end)
+            if candidate is not None
+            else slew_end,
+            target=target,
+        )
         if visibility_end is not None:
             deadlines.append((visibility_end, "visibility window"))
 
@@ -7182,9 +7201,38 @@ class QueueDITL(DITLMixin, DITLStats):
     def _estimate_ppt_slew(self, target: Pointing, utime: float) -> TargetSlewEstimate:
         """Estimate slew distance and time to a candidate target, for queue scoring."""
         execution_time = self._ppt_slew_execution_time(utime)
-        startra, startdec, startroll = self._expected_slew_start_attitude(
-            utime, execution_time
+        return self._estimate_slew_from(
+            self._expected_slew_start_attitude(utime, execution_time),
+            target,
+            execution_time,
         )
+
+    def _slew_seconds_between(
+        self, origin: Pointing, target: Pointing, utime: float
+    ) -> float | None:
+        """Estimate the seconds of the slew from the attitude ``origin`` is
+        observed at to ``target``, begun near ``utime``, as
+        :meth:`_estimate_ppt_slew` estimates a slew from the attitude the
+        spacecraft has. None where either target moves, since the estimate
+        would take the target's pointing to another time."""
+        if (
+            getattr(origin, "moves", False) is True
+            or getattr(target, "moves", False) is True
+        ):
+            return None
+        roll = getattr(origin, "roll", None)
+        if not isinstance(roll, (int, float)) or roll < 0.0:
+            # No roll has been chosen for it yet.
+            roll = self._ppt_optimum_roll(origin, utime)
+        start = self._target_body_attitude(origin, float(roll))
+        return self._estimate_slew_from(start, target, utime).slewtime
+
+    def _estimate_slew_from(
+        self, start: tuple[float, float, float], target: Pointing, execution_time: float
+    ) -> TargetSlewEstimate:
+        """Estimate the slew to ``target`` from the attitude ``start``,
+        begun at ``execution_time``."""
+        startra, startdec, startroll = start
         if getattr(target, "moves", False) is True:
             target.point_at(execution_time)
         endroll = self._ppt_optimum_roll(target, execution_time)
@@ -7697,7 +7745,9 @@ class QueueDITL(DITLMixin, DITLStats):
             )
 
         # Wait for target visibility if constrained
-        if visstart and visstart > execution_time:
+        if visstart and visstart > self._visibility_needed_from(
+            target, utime, execution_time
+        ):
             self.log.log_event(
                 utime=utime,
                 event_type="SLEW",
