@@ -496,7 +496,10 @@ class RollingHorizonDITL(DITL):
             host_mode = host_modes.get(name)
             if host_mode is not None and payload.observes_in(name, host_mode):
                 continue
-            if not self._activity_block_ahead(obsid, utime):
+            if activity.parallel_only:
+                if utime >= activity.parallel_until:
+                    continue
+            elif not self._activity_block_ahead(obsid, utime):
                 continue
             if not self._settled_for(activity, utime):
                 continue
@@ -576,7 +579,9 @@ class RollingHorizonDITL(DITL):
         if left <= taken:
             record["completed"] = True
             self._parallel_complete.add(activity.obsid)
-            self._parallel_taken = True
+            # A parallel-only activity has no block for a new plan to leave out.
+            if not activity.parallel_only:
+                self._parallel_taken = True
             self.log.log_event(
                 utime=end,
                 event_type="ACTIVITY",
@@ -1140,8 +1145,8 @@ class RollingHorizonDITL(DITL):
                 # being in use. It is not offered again, since it could no
                 # longer be reserved.
                 continue
-            if activity.obsid in self._parallel_complete:
-                continue  # Taken whole beside observations.
+            if activity.obsid in self._parallel_complete or activity.parallel_only:
+                continue  # Taken whole beside observations, or only there.
             begin = max(start, activity.begin)
             # A queued request still needs its full duration, even if overdue.
             duration = activity.duration_seconds

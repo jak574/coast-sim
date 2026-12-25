@@ -225,3 +225,111 @@ class TestAPlannedRun:
     def test_the_mode_must_be_internal(self) -> None:
         with pytest.raises(ValueError, match="internal"):
             _rolling(_calibration(instrument_modes={SPECTROGRAPH: "sky_flat"}))
+
+
+def _whole_observation(
+    activity: ScheduledActivity, *, hours: int = HOURS
+) -> tuple[QueueDITL, list[str]]:
+    """A three-hour observation that is taken whole or not at all, ranked
+    above a half-hour one, with ``activity``. Returns the run and the names
+    of the observations in the order they were made."""
+    config = _config()
+    long = make_target(config, 1, *PATCH[1], merit=90, minutes=180)
+    short = make_target(config, 2, *PATCH[2], merit=40, minutes=30)
+    for target in (long, short):
+        target.instrument_modes = {IMAGER: "SCIENCE"}
+    ditl = create_ditl(
+        config,
+        [long, short],
+        BEGIN,
+        BEGIN + timedelta(hours=hours),
+        activities=[activity],
+    )
+    assert isinstance(ditl, QueueDITL)
+    ditl.step_size = 60
+    assert ditl.calc()
+    return ditl, [e.name for e in ditl.plan if e.obstype.name == "AT"]
+
+
+class TestParallelOnly:
+    """An activity that is taken only beside observations holds no block,
+    so an observation that cannot be cut is not passed over for it."""
+
+    def test_needs_the_parallel_rule(self) -> None:
+        with pytest.raises(ValidationError, match="parallel_only"):
+            ScheduledActivity(
+                name="x", begin=T0, duration_seconds=600, parallel_only=True
+            )
+
+    @pytest.mark.parametrize("block_hours", [2.0, 3.0])
+    def test_a_block_time_inside_a_whole_observation_passes_it_over(
+        self, block_hours: float
+    ) -> None:
+        """Without parallel_only the block time still limits what starts
+        before it: the observation ranked first is not the first made."""
+        _, order = _whole_observation(_calibration(begin=T0 + block_hours * HOUR))
+        assert order[0] == "T2"
+
+    @pytest.mark.parametrize("block_hours", [2.0, 3.0])
+    def test_parallel_only_does_not_pass_the_observation_over(
+        self, block_hours: float
+    ) -> None:
+        ditl, order = _whole_observation(
+            _calibration(begin=T0 + block_hours * HOUR, parallel_only=True)
+        )
+        assert order == ["T1", "T2"]
+        assert _blocks(ditl.plan) == []
+        assert _taken(ditl) == pytest.approx(20 * MIN)
+        assert ditl.parallel_activities[0]["host_name"] == "T1"
+        assert ditl.parallel_activities[-1]["completed"] is True
+        assert ditl.untaken_activities == []
+
+    def test_never_held_as_a_block_and_what_is_left_is_recorded(self) -> None:
+        """Its own instrument observes throughout, so none of it is taken."""
+        ditl = _dispatch(_calibration(parallel_only=True), instrument=SPECTROGRAPH)
+        assert _blocks(ditl.plan) == []
+        assert _taken(ditl) == 0.0
+        (left,) = ditl.untaken_activities
+        assert left.duration_seconds == 20 * MIN
+        assert not [e for e in ditl.plan if e.obstype.name == "ACTIVITY"]
+
+    def test_not_taken_after_its_block_would_have_ended(self) -> None:
+        """Due at the run's start with no lead to speak of: the observation
+        is still settling when the twenty minutes begin, and the part not
+        taken by their end is left undone."""
+        ditl = _dispatch(
+            _calibration(
+                begin=T0, parallel_lead_seconds=MIN, parallel_only=True, data_gb=2.0
+            )
+        )
+        taken = _taken(ditl)
+        assert 0.0 < taken < 20 * MIN
+        assert max(float(r["end"]) for r in ditl.parallel_activities) <= (  # type: ignore[arg-type]
+            T0 + 20 * MIN
+        )
+        (left,) = ditl.untaken_activities
+        assert left.duration_seconds == pytest.approx(20 * MIN - taken)
+        assert left.data_gb == pytest.approx(2.0 * (1 - taken / (20 * MIN)))
+
+    def test_a_rolling_run_takes_it_and_plans_no_block(self) -> None:
+        ditl = _rolling(_calibration(parallel_only=True))
+        assert _blocks(ditl.plan) == []
+        assert _taken(ditl) == pytest.approx(20 * MIN)
+        assert ditl.parallel_activities[-1]["completed"] is True
+
+    def test_a_plan_built_ahead_refuses_it(self) -> None:
+        from conops.config import SchedulerConfig, SchedulerKind
+        from conops.config import SchedulerMode as Mode
+
+        config = _config()
+        config.scheduler = SchedulerConfig(
+            mode=Mode.PLANNED, kind=SchedulerKind.PRIORITY
+        )
+        with pytest.raises(ValueError, match="parallel_only"):
+            create_ditl(
+                config,
+                _targets(config),
+                BEGIN,
+                END,
+                activities=[_calibration(parallel_only=True)],
+            )

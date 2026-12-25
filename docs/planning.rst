@@ -732,6 +732,35 @@ had already committed is then not commanded. A block planned before part of the
 activity was taken runs at its planned length. A run that follows one plan built
 ahead holds the block.
 
+Until the block begins, its time still limits the science before it: dispatch
+starts no observation whose collection would run into it. An observation that is
+taken whole or not at all, such as a sequence visit or one whose shortest
+exposure is its full exposure, is therefore passed over where the block's time
+falls inside it, although the activity could have been taken beside it. With
+``parallel_only=True`` the activity is never held as a block::
+
+    ScheduledActivity(
+        name="Lamp calibration",
+        begin=start,
+        duration_seconds=3900,
+        instrument_modes={"Spectrograph": "lamp"},
+        for_instrument="Spectrograph",
+        parallel_lead_seconds=12 * 3600,
+        parallel_only=True,
+    )
+
+Dispatch then ends no observation for the activity and passes none over. The
+activity is taken beside observations from ``parallel_lead_seconds`` before its
+start until the time its block would have ended at the latest, which is its
+start plus ``slide_seconds`` plus its duration. The part not taken by then is
+left undone and puts no data on the recorder; ``untaken_activities`` on a
+dispatch run lists what was left of each such activity, and the log has an entry
+for it. A rolling planned run takes a parallel-only activity beside the
+observations of its plans in the same interval and plans no block for it. A
+scheduler that builds one plan ahead of the run raises ``ValueError`` when given
+a parallel-only activity, because the run that follows such a plan takes nothing
+beside its observations.
+
 Sliding and fixed activities
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
