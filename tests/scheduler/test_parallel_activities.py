@@ -8,6 +8,7 @@ import pytest
 from pydantic import ValidationError
 
 from conops import QueueDITL, create_ditl
+from conops.common import ACSMode
 from conops.config import Instrument, InstrumentMode, MissionConfig, Payload
 from conops.targets import Plan, Pointing, ScheduledActivity
 
@@ -225,3 +226,322 @@ class TestAPlannedRun:
     def test_the_mode_must_be_internal(self) -> None:
         with pytest.raises(ValueError, match="internal"):
             _rolling(_calibration(instrument_modes={SPECTROGRAPH: "sky_flat"}))
+
+
+def _whole_observation(
+    activity: ScheduledActivity, *, hours: int = HOURS
+) -> tuple[QueueDITL, list[str]]:
+    """A three-hour observation that is taken whole or not at all, ranked
+    above a half-hour one, with ``activity``. Returns the run and the names
+    of the observations in the order they were made."""
+    config = _config()
+    long = make_target(config, 1, *PATCH[1], merit=90, minutes=180)
+    short = make_target(config, 2, *PATCH[2], merit=40, minutes=30)
+    for target in (long, short):
+        target.instrument_modes = {IMAGER: "SCIENCE"}
+    ditl = create_ditl(
+        config,
+        [long, short],
+        BEGIN,
+        BEGIN + timedelta(hours=hours),
+        activities=[activity],
+    )
+    assert isinstance(ditl, QueueDITL)
+    ditl.step_size = 60
+    assert ditl.calc()
+    return ditl, [e.name for e in ditl.plan if e.obstype.name == "AT"]
+
+
+class TestParallelOnly:
+    """An activity that is taken only beside observations holds no block,
+    so an observation that cannot be cut is not passed over for it."""
+
+    def test_needs_the_parallel_rule(self) -> None:
+        with pytest.raises(ValidationError, match="parallel_only"):
+            ScheduledActivity(
+                name="x", begin=T0, duration_seconds=600, parallel_only=True
+            )
+
+    @pytest.mark.parametrize("block_hours", [2.0, 3.0])
+    def test_a_block_time_inside_a_whole_observation_passes_it_over(
+        self, block_hours: float
+    ) -> None:
+        """Without parallel_only the block time still limits what starts
+        before it: the observation ranked first is not the first made."""
+        _, order = _whole_observation(_calibration(begin=T0 + block_hours * HOUR))
+        assert order[0] == "T2"
+
+    @pytest.mark.parametrize("block_hours", [2.0, 3.0])
+    def test_parallel_only_does_not_pass_the_observation_over(
+        self, block_hours: float
+    ) -> None:
+        ditl, order = _whole_observation(
+            _calibration(begin=T0 + block_hours * HOUR, parallel_only=True)
+        )
+        assert order == ["T1", "T2"]
+        assert _blocks(ditl.plan) == []
+        assert _taken(ditl) == pytest.approx(20 * MIN)
+        assert ditl.parallel_activities[0]["host_name"] == "T1"
+        assert ditl.parallel_activities[-1]["completed"] is True
+        assert ditl.untaken_activities == []
+
+    def test_never_held_as_a_block_and_what_is_left_is_recorded(self) -> None:
+        """Its own instrument observes throughout, so none of it is taken."""
+        ditl = _dispatch(_calibration(parallel_only=True), instrument=SPECTROGRAPH)
+        assert _blocks(ditl.plan) == []
+        assert _taken(ditl) == 0.0
+        (left,) = ditl.untaken_activities
+        assert left.duration_seconds == 20 * MIN
+        assert not [e for e in ditl.plan if e.obstype.name == "ACTIVITY"]
+
+    def test_not_taken_after_its_block_would_have_ended(self) -> None:
+        """Due at the run's start with no lead to speak of: the observation
+        is still settling when the twenty minutes begin, and the part not
+        taken by their end is left undone."""
+        ditl = _dispatch(
+            _calibration(
+                begin=T0, parallel_lead_seconds=MIN, parallel_only=True, data_gb=2.0
+            )
+        )
+        taken = _taken(ditl)
+        assert 0.0 < taken < 20 * MIN
+        assert max(float(r["end"]) for r in ditl.parallel_activities) <= (  # type: ignore[arg-type]
+            T0 + 20 * MIN
+        )
+        (left,) = ditl.untaken_activities
+        assert left.duration_seconds == pytest.approx(20 * MIN - taken)
+        assert left.data_gb == pytest.approx(2.0 * (1 - taken / (20 * MIN)))
+
+    def test_a_rolling_run_takes_it_and_plans_no_block(self) -> None:
+        ditl = _rolling(_calibration(parallel_only=True))
+        assert _blocks(ditl.plan) == []
+        assert _taken(ditl) == pytest.approx(20 * MIN)
+        assert ditl.parallel_activities[-1]["completed"] is True
+
+    def test_a_plan_built_ahead_refuses_it(self) -> None:
+        from conops.config import SchedulerConfig, SchedulerKind
+        from conops.config import SchedulerMode as Mode
+
+        config = _config()
+        config.scheduler = SchedulerConfig(
+            mode=Mode.PLANNED, kind=SchedulerKind.PRIORITY
+        )
+        with pytest.raises(ValueError, match="parallel_only"):
+            create_ditl(
+                config,
+                _targets(config),
+                BEGIN,
+                END,
+                activities=[_calibration(parallel_only=True)],
+            )
+
+
+SETTLE = 5 * MIN
+
+
+def _during(
+    *during: str, activities: tuple[ScheduledActivity, ...] = (), **changes: object
+) -> QueueDITL:
+    """Three observations with the spectrograph, each reached by a slew that
+    ends in a five-minute settling wait, and a calibration of the
+    spectrograph that is never held as a block. The calibration cannot be
+    taken beside these observations, since its own instrument observes."""
+    config = _config()
+    config.spacecraft_bus.attitude_control.settle_time = float(SETTLE)
+    calibration = _calibration(
+        duration_seconds=3 * HOUR,
+        data_gb=3.0,
+        parallel_only=True,
+        parallel_during=during,
+        **changes,
+    )
+    ditl = create_ditl(
+        config,
+        _targets(config, SPECTROGRAPH),
+        BEGIN,
+        END,
+        activities=[calibration, *activities],
+    )
+    assert isinstance(ditl, QueueDITL)
+    ditl.step_size = 60
+    assert ditl.calc()
+    return ditl
+
+
+def _slews(ditl: QueueDITL) -> list[tuple[float, float, float]]:
+    """When each slew into an observation begins, stops moving and ends."""
+    return [
+        (
+            float(e.begin),
+            float(e.begin) + float(e.slewtime) - e.settle_seconds,
+            float(e.begin) + float(e.slewtime),
+        )
+        for e in ditl.plan
+        if e.obstype.name == "AT" and e.slewtime
+    ]
+
+
+def _stretches(ditl: QueueDITL) -> list[tuple[float, float]]:
+    return [(float(r["begin"]), float(r["end"])) for r in ditl.parallel_activities]  # type: ignore[arg-type]
+
+
+def _lamp_steps(ditl: QueueDITL) -> list[tuple[float, str]]:
+    """The time and ACS mode of each step with the spectrograph's lamp on."""
+    hk = ditl.telemetry.housekeeping
+    return [
+        (stamp.timestamp(), ACSMode(int(mode)).name)
+        for stamp, mode, modes in zip(
+            hk.timestamp, hk.acs_mode, hk.instrument_modes, strict=True
+        )
+        if modes and modes.get(SPECTROGRAPH) == "lamp"
+    ]
+
+
+class TestDuringSlewsSettlingWaitsAndDumps:
+    def test_the_rule(self) -> None:
+        with pytest.raises(ValidationError, match="parallel_during"):
+            ScheduledActivity(
+                name="x", begin=T0, duration_seconds=600, parallel_during=("slew",)
+            )
+        with pytest.raises(ValidationError):
+            _calibration(parallel_during=("setup",))
+        for during in ("slew", "settle"):
+            with pytest.raises(ValidationError, match="settled_seconds"):
+                _calibration(parallel_during=(during,), settled_seconds=60)
+        _calibration(parallel_during=("dump",), settled_seconds=60)
+
+    def test_not_taken_in_a_slew_unless_it_says_so(self) -> None:
+        ditl = _during()
+        assert len(_slews(ditl)) >= 2
+        assert ditl.parallel_activities == []
+        assert _lamp_steps(ditl) == []
+
+    def test_taken_while_the_spacecraft_slews(self) -> None:
+        ditl = _during("slew")
+        slews, stretches = _slews(ditl), _stretches(ditl)
+        assert stretches
+        for begin, end in stretches:
+            assert any(start <= begin and end <= stopped for start, stopped, _ in slews)
+        # The stretch is on the plan entry of the observation slewed to.
+        hosts = [e for e in ditl.plan if e.parallel_activities]
+        assert hosts and all(e.obstype.name == "AT" for e in hosts)
+        for host in hosts:
+            for stretch in host.parallel_activities:
+                assert stretch.instrument_modes == {SPECTROGRAPH: "lamp"}
+                assert stretch.end <= float(host.begin) + float(host.slewtime)
+        # The instrument is in the activity's mode over each stretch, and
+        # its share of the data is stored.
+        lamp = _lamp_steps(ditl)
+        assert lamp and {mode for _, mode in lamp} == {"SLEWING"}
+        assert [t for t, _ in lamp] == [
+            t for begin, end in stretches for t in range(int(begin), int(end), 60)
+        ]
+        taken = _taken(ditl)
+        assert sum(
+            s.data_gb for e in hosts for s in e.parallel_activities
+        ) == pytest.approx(3.0 * taken / (3 * HOUR))
+        assert _blocks(ditl.plan) == []
+
+    def test_the_payload_draws_the_activitys_power_in_the_slew(self) -> None:
+        plain, ditl = _during(), _during("slew")
+        lamp = {t for t, _ in _lamp_steps(ditl)}
+        assert lamp
+        power = lambda d: dict(  # noqa: E731
+            zip(
+                (s.timestamp() for s in d.telemetry.housekeeping.timestamp),
+                d.telemetry.housekeeping.power_payload,
+                strict=True,
+            )
+        )
+        with_lamp, without = power(ditl), power(plain)
+        for t in with_lamp:
+            extra = LAMP_W - IDLE_W if t in lamp else 0.0
+            assert with_lamp[t] == pytest.approx(without[t] + extra)
+
+    def test_taken_in_the_settling_wait(self) -> None:
+        ditl = _during("settle")
+        slews, stretches = _slews(ditl), _stretches(ditl)
+        assert stretches
+        for begin, end in stretches:
+            assert any(stopped <= begin and end <= done for _, stopped, done in slews)
+        assert {mode for _, mode in _lamp_steps(ditl)} == {"SLEWING"}
+
+    def test_a_stretch_runs_from_the_slew_through_the_settling_wait(self) -> None:
+        ditl = _during("slew", "settle")
+        slews = _slews(ditl)
+        assert any(
+            begin < stopped < end
+            for begin, end in _stretches(ditl)
+            for _, stopped, _ in slews
+        )
+        for begin, end in _stretches(ditl):
+            assert any(start <= begin and end <= done for start, _, done in slews)
+
+    def test_a_dump_step_of_a_sequence_hosts_a_parallel_activity_already(
+        self,
+    ) -> None:
+        """A thruster dump that is a step of a sequence is a step of the
+        observation, and a parallel activity is taken beside it with no
+        ``parallel_during``."""
+        from conops.targets.sequence import ObservationSequence, SequenceStep
+
+        config = _config()
+        target = make_target(config, 1, *PATCH[1], merit=90, minutes=30)
+        target.sequence = ObservationSequence(
+            steps=[
+                SequenceStep(
+                    name="before",
+                    duration_seconds=10 * MIN,
+                    instrument_modes={SPECTROGRAPH: "SCIENCE"},
+                ),
+                SequenceStep(
+                    name="dump",
+                    duration_seconds=20 * MIN,
+                    science=False,
+                    momentum_dump=True,
+                    instrument_modes={IMAGER: "IDLE"},
+                ),
+                SequenceStep(
+                    name="after",
+                    duration_seconds=10 * MIN,
+                    instrument_modes={SPECTROGRAPH: "SCIENCE"},
+                ),
+            ]
+        )
+        ditl = create_ditl(
+            config,
+            [target],
+            BEGIN,
+            BEGIN + timedelta(hours=2),
+            activities=[_calibration(begin=T0 + HOUR, parallel_only=True)],
+        )
+        ditl.step_size = 60
+        assert ditl.calc()
+        dump = next(e for e in ditl.plan if e.step == "dump")
+        assert dump.desaturation
+        assert ditl.parallel_activities
+        for begin, end in _stretches(ditl):
+            assert float(dump.begin) <= begin and end <= float(dump.end)
+        assert [e for e in ditl.plan if e.parallel_activities] == [dump]
+
+    def test_taken_while_a_thruster_dump_activity_fires(self) -> None:
+        dump = ScheduledActivity(
+            name="Dump",
+            begin=T0 + 3 * HOUR,
+            duration_seconds=10 * MIN,
+            desaturation=True,
+        )
+        assert _during(activities=(dump,)).parallel_activities == []
+        ditl = _during("dump", activities=(dump,))
+        (entry,) = [e for e in ditl.plan if e.name == "Dump"]
+        (stretch,) = entry.parallel_activities
+        assert float(entry.activity_hold_begin) <= stretch.begin  # type: ignore[arg-type]
+        assert stretch.end <= float(entry.end)
+        assert stretch.end - stretch.begin >= 8 * MIN
+        assert stretch.instrument_modes == {SPECTROGRAPH: "lamp"}
+        assert [
+            (r["host_name"], r["begin"], r["end"]) for r in ditl.parallel_activities
+        ] == [("Dump", stretch.begin, stretch.end)]
+        lamp = _lamp_steps(ditl)
+        assert {mode for _, mode in lamp} == {"DESAT"}
+        assert len(lamp) * 60 == stretch.end - stretch.begin

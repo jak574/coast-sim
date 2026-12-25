@@ -542,6 +542,27 @@ The :class:`~conops.config.AttitudeControlSystem` defines slew performance and p
   - A category with ``skip_thermal_settling`` takes ``settle_time`` (see
     `observation_categories`_).
   - Bounds on a slew's duration allow for the table's longest settle.
+
+  A table can instead be written against the angle of the slew itself, for a spacecraft
+  whose settle is specified by the size of the slew.
+  Each step of such a table gives ``max_slew_angle_deg`` in place of
+  ``max_sun_vector_change_deg``, and the table is read at the angle the spacecraft
+  rotates through during the slew, which includes any change of roll and is the sum of
+  the segments of a path that has a waypoint. A rotation about the Sun line leaves the
+  Sun's direction in the body frame unchanged, so it takes the first step's settle from
+  a table written in ``max_sun_vector_change_deg`` and the settle for its own angle
+  from a table written in ``max_slew_angle_deg``. All the steps of one table give the
+  same one of the two keys, and a table that mixes them is rejected. The points listed
+  above apply to both kinds of table, with one difference: an estimate made without the
+  time still reads a table written in slew angles at the slew's angle, and takes the
+  longest settle only when a roll is missing.
+
+  .. code-block:: yaml
+
+     thermal_settling:
+       - {max_slew_angle_deg: 10.0, settle_seconds: 60.0}
+       - {max_slew_angle_deg: 45.0, settle_seconds: 300.0}
+       - {max_slew_angle_deg: 180.0, settle_seconds: 900.0}
 * ``max_roll_from_optimum_deg`` (float, optional): The most that a roll requested by a
   target (``roll_deg`` or ``roll_offset_deg`` on the :class:`~conops.targets.Pointing`)
   may differ from the power-optimal roll, in degrees in either direction. A requested
@@ -557,6 +578,42 @@ The :class:`~conops.config.AttitudeControlSystem` defines slew performance and p
 
   - ``QUATERNION`` (default): Full 3-DOF SLERP coupling pointing and roll changes
   - ``CONSTRAINT_AVOIDING``: Routes around any configured constraints (Sun, Earth, Moon, etc.)
+  - ``SUN_LINE_TWO_LEG``: Flies the slew as two rotations with a stop between them.
+    The first leg is one rotation that moves the Sun's direction in the body frame
+    (the frame fixed to the spacecraft) to where it is at the end attitude. The
+    second leg is the rotation that remains, which is about the line from the
+    spacecraft to the Sun and so leaves the Sun's direction in the body frame
+    unchanged. This order puts the whole change of solar illumination on the first leg.
+
+    The first leg is chosen so that the angle between the science boresight and the
+    Sun changes in one direction only, from its value at the start to its value at
+    the end. The shortest rotation between the two Sun directions is used when it has
+    that property. Otherwise the axis of rotation is tilted toward the bisector of the
+    two directions by the smallest amount that gives it, which makes the leg longer.
+    Between two attitudes with equal Sun angles, for example, the first leg is a roll
+    about the boresight. The boresight is the one declared by ``spacecraft_bus.frame``.
+
+    Each leg is timed from rest to rest with the configured rate and acceleration. The
+    spacecraft stops at the waypoint between the legs and starts the second leg at
+    once. The slew time is the sum of the two legs and one settle after the second
+    leg. A waypoint that is passed without stopping is not modeled. The slew distance
+    recorded on a plan entry is the sum of the two legs, which is longer than the
+    single rotation between the same attitudes.
+
+    A slew that needs only one of the legs is identical to the ``QUATERNION`` slew.
+    The path uses the Sun's direction at the ephemeris step in which the slew starts.
+    It does not route around constraints: the attitudes along both legs are checked
+    against the constraints in the same way as those of any other slew, and
+    ``slew_constraint`` is not used.
+
+    The attitude executed during the slew, the attitude telemetry, the slew estimate
+    that ``QueueDITL`` makes at target selection, the planners' shared slew model
+    (:class:`~conops.schedulers.context.SchedulingContext`) and the CP-SAT slew table
+    all follow the two legs. The time reserved before a ground-station pass and the
+    idle-safety reserve allow for two rotations of 180 degrees. The estimates that
+    do not have both rolls still assume a single rotation: the queue's own estimate
+    when it is used without ``QueueDITL``, the sequential planner's estimate, and
+    the arrival time used to point at a moving target.
 
 * ``slew_constraint`` (ConstraintConfig | None): Optional rust-ephem constraint for slew path planning. When it is set and ``slew_algorithm`` is ``CONSTRAINT_AVOIDING``, this constraint is used in place of the spacecraft's general pointing constraint, so that slewing and science pointing can have different safety margins.
 * ``gsp_tracking_phase_step_deg`` (float, default 5): The increment, in degrees, of the search over roll phase for a ground-station pass's tracking attitude. A smaller value tries more candidate tracking attitudes and takes more computing time.
@@ -1583,6 +1640,7 @@ Otherwise, every visible candidate is scored as:
        target.merit
        - slew_distance_weight * slew_distance_degrees
        - slew_time_weight * slew_minutes
+       - sun_vector_change_weight * sun_vector_change_degrees
        + collection_time_weight * collection_minutes
        - data_volume_weight * snapshot_gigabits
        - radiator_sun_exposure_weight * sun_exposure
@@ -1598,6 +1656,19 @@ The available weights are:
   ACS slew-time curve, so it does not have to build the full slew path for every
   candidate. Once a target is selected, ``QueueDITL`` computes the full
   attitude-aware :class:`~conops.simulation.Slew` before enqueueing the command.
+* ``config.targets.sun_vector_change_weight`` - Merit penalty per degree of change
+  of the Sun's direction in the body frame between the attitude the slew to the
+  candidate starts from and the attitude it ends at. The body frame is the frame
+  fixed to the spacecraft, so this angle measures how far the sunlight moves across
+  the structure. It is zero for a rotation about the line to the Sun, however large
+  that rotation is, and it is the angle that the ``thermal_settling`` table of the
+  ACS is written in (see `spacecraft_bus`_). A positive weight therefore favors the
+  candidates whose slews have short thermal settles, and it does so without a
+  table as well. ``QueueDITL`` works the angle out from the same start attitude,
+  target roll and time as its slew-time estimate, for every candidate, including
+  those of a category with ``skip_thermal_settling``. The weight is used in
+  dispatch only: the planning schedulers do not read it, as they do not read the
+  other weights in this list.
 * ``config.targets.collection_time_weight`` - Merit reward per minute of useful
   science collection. Collection time is capped by the target visibility window,
   remaining target exposure, and ``ss_max``, the target's maximum snapshot
@@ -1684,7 +1755,10 @@ score:
 * A target with an ``earliest_start`` (``queue.add(..., earliest_start=...)``),
   the earliest time science collection may begin, cannot be selected before
   that time. Dispatch ends a lower-merit snapshot when such a target's window
-  opens, so the target can be selected then (see :doc:`planning`).
+  opens, so the target can be selected then (see :doc:`planning`). With
+  ``collect_at_opening`` (``queue.add(..., collect_at_opening=True)``) the target
+  is selected a slew and its setup before that time, so that it is collecting
+  when the window opens.
 * A target with ``visit_windows`` is selected only while one of its windows is
   open and not yet visited. Each window opens in the same way as an earliest
   start.
@@ -1930,7 +2004,8 @@ and fixes its timing.
 * With ``QUATERNION`` slews, admission uses the exact duration for the
   attitudes involved.
 * With ``CONSTRAINT_AVOIDING`` slews, a path evaluated at admission may change
-  before ingress as the constraints move. Admission therefore reserves an
+  before ingress as the constraints move, and with ``SUN_LINE_TWO_LEG`` slews it
+  may change as the Sun moves. Admission therefore reserves an
   upper bound that does not depend on time. The bound is two rest-to-rest
   rotations of at most 180 degrees each, at the slowest configured rate and
   acceleration, plus one settling period, one second of headroom for numerical
@@ -2609,10 +2684,14 @@ Each :class:`~conops.config.ObservationCategory` also has:
 * ``observation_timing`` (:class:`~conops.config.ObservationTiming`, optional): The
   category's own setup, cleanup and handoff budgets, where they differ from
   ``payload.observation_timing`` (see `Observation Timing Budgets`_)
-* ``antenna_repoints`` (``allowed``, ``reported`` or ``forbidden``, default ``allowed``):
-  How an antenna repoint during one of the category's observations is treated.
-  ``forbidden`` keeps the category's snapshots between repoints (see
-  :doc:`communications`)
+* ``antenna_repoints`` (``allowed``, ``reported``, ``forbidden`` or ``pauses``,
+  default ``allowed``): How an antenna repoint during one of the category's
+  observations is treated. ``forbidden`` keeps the category's snapshots between
+  repoints. ``pauses`` stops collection for each repoint and is applied in dispatch
+  mode only (see :doc:`communications`)
+* ``repoint_reacquisition_seconds`` (float, default 0): With ``antenna_repoints:
+  pauses``, the seconds after the antenna stops moving before the observation
+  collects again
 * ``science_in_eclipse`` (bool or ``None``, default ``None``): Override the
   mission's eclipse observing policy, or inherit it with ``None`` (see
   `Science in eclipse`_)
@@ -2625,8 +2704,8 @@ Each :class:`~conops.config.ObservationCategory` also has:
   under :doc:`planning`)
 * ``skip_thermal_settling`` (bool, default ``False``): When ``True``, a slew into one
   of the category's observations settles for the ACS's ``settle_time``. Otherwise it
-  settles for the time the thermal settling table gives for the slew's Sun-vector
-  change (see ``thermal_settling`` under `spacecraft_bus`_). Set it for a category
+  settles for the time the thermal settling table gives for the slew (see
+  ``thermal_settling`` under `spacecraft_bus`_). Set it for a category
   that accepts degraded data, such as a Target of Opportunity
 
 .. code-block:: python
@@ -2684,6 +2763,10 @@ one redshift bin, or of one field, are examples. Each
   member's own earliest start and deadline, and is applied in the same way. A member
   that cannot reach its pointing and begin collecting by ``window_deadline`` is not
   selected
+* ``start_deadline`` (Unix seconds, a datetime or an ISO string, optional): For a
+  consecutive group, the time by which the group's first member must begin
+  collecting. It bounds no later observation of the group, so the rest of the group
+  runs to its end after it (see the consecutive groups section of :doc:`planning`)
 * ``time_budget_seconds`` (float, optional): The most science the group's targets may
   collect together over a run, counting what they had collected before it. Dispatch,
   the planners and the allocator apply it beside the budgets of the targets'

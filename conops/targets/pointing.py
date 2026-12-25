@@ -74,6 +74,33 @@ class Pointing(PlanEntry):
             "without a deadline is not protected"
         ),
     )
+    collect_at_opening: bool = Field(
+        default=False,
+        exclude_if=lambda v: v is False,
+        description=(
+            "Whether dispatch has the target collecting when its window "
+            "opens: the opening is its earliest start, its visit window's "
+            "start or its group's. Dispatch selects the target one slew and "
+            "its setup before the opening, and ends the observation before it "
+            "the longest slew the ACS can take, a step and the setup before "
+            "the opening. False: dispatch selects the target when its window "
+            "opens, and collection begins a slew and the setup later. The "
+            "planners begin collection at the opening with either value"
+        ),
+    )
+    observe_after: list[int] = Field(
+        default_factory=list,
+        exclude_if=lambda v: not v,
+        description=(
+            "Observation IDs of the requests this one follows: dispatch "
+            "selects it only once each of them has been observed, that is, "
+            "has less exposure left than its minimum snapshot. Other "
+            "observations may fall between them. A request named here that "
+            "is never observed, or is not in the run, keeps this one from "
+            "being observed. The planning schedulers refuse a target that "
+            "sets it"
+        ),
+    )
     sequence: ObservationSequence | None = Field(
         default=None,
         exclude_if=lambda v: v is None,
@@ -96,6 +123,17 @@ class Pointing(PlanEntry):
             "overlapping: one visit per window, taken whole (a snapshot of "
             "ss_max seconds, or one visit of the sequence), in order. Empty "
             "for a target observed whenever it ranks highest"
+        ),
+    )
+    any_visit_window: bool = Field(
+        default=False,
+        exclude_if=lambda v: v is False,
+        description=(
+            "Whether the target is visited once, in any one of its "
+            "visit_windows: once a whole visit has been collected in one "
+            "window, the other windows are dropped. False: one visit in "
+            "every window. Dispatch honors it; the planning schedulers "
+            "refuse a target that sets it"
         ),
     )
     visit_series: VisitSeries | None = Field(
@@ -224,6 +262,11 @@ class Pointing(PlanEntry):
         whole: a plain pointing's snapshot is its ``ss_max``, and its
         exposure is its visits' science unless given."""
         windows = self.visit_windows
+        if self.any_visit_window and (not windows or self.visit_series is not None):
+            raise ValueError(
+                "any_visit_window needs visit_windows to choose from, and "
+                "cannot be set with visit_series"
+            )
         if not windows:
             return self
         if self.earliest_start is not None or self.deadline is not None:
@@ -237,7 +280,7 @@ class Pointing(PlanEntry):
                 raise ValueError("visit windows must not overlap")
         if ordered != windows:
             self.visit_windows = ordered
-        self.visits = len(ordered)
+        self.visits = 1 if self.any_visit_window else len(ordered)
         if self.sequence is None:
             self.ss_min = self.ss_max
         if self.exptime is None:
@@ -250,6 +293,8 @@ class Pointing(PlanEntry):
         the visits of its series while the later windows are not yet set."""
         if self.visit_series is not None:
             return max(self.visit_series.count, len(self.visit_windows))
+        if self.any_visit_window:
+            return 1
         return len(self.visit_windows)
 
     def open_series(self, utime: float) -> None:
@@ -382,6 +427,7 @@ class Pointing(PlanEntry):
             earliest_start=window.start,
             deadline=window.deadline,
             protect_opening=self.protect_opening,
+            collect_at_opening=self.collect_at_opening,
             visit=index,
             roll_deg=roll_deg,
             roll_offset_deg=roll_offset,
@@ -408,7 +454,10 @@ class Pointing(PlanEntry):
         """The next visit window to observe in: the first not yet visited
         whose deadline is at or after ``utime``, and after the window of a
         visit that ended at ``after_end``, if given. None without windows
-        or when none is left."""
+        or when none is left, and, for a target visited in any one of its
+        windows, once one has been visited."""
+        if self.any_visit_window and self._visits_done:
+            return None
         last = (
             self.visit_index_at(after_end - self.per_visit_seconds)
             if after_end is not None
@@ -684,6 +733,12 @@ class Pointing(PlanEntry):
     def _one_roll_request(self) -> "Pointing":
         if self.roll_deg is not None and self.roll_offset_deg is not None:
             raise ValueError("give roll_deg or roll_offset_deg, not both")
+        return self
+
+    @model_validator(mode="after")
+    def _follows_other_requests(self) -> "Pointing":
+        if int(self.obsid) in self.observe_after:
+            raise ValueError("observe_after names the request's own obsid")
         return self
 
     @property

@@ -259,6 +259,12 @@ one of its observations means:
   repoint, so snapshots are placed between repoints. Dispatch neither starts such
   an observation during a repoint nor lets it run into the next one (see
   :doc:`planning`).
+* ``pauses``: the observation collects nothing from the start of a repoint until
+  the category's ``repoint_reacquisition_seconds`` (default 0) after the antenna
+  stops moving, and then collects again in the same observation. The
+  re-acquisition time is for an instrument that loses fine pointing while the
+  antenna moves and takes some time to regain it. Dispatch applies this setting
+  and the planners refuse it (see :doc:`planning`).
 
 Reporting
 """""""""

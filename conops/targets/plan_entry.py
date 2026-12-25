@@ -207,6 +207,7 @@ class PlanEntry(BaseModel):
             "obstype",
             "collection_begin",
             "collection_end",
+            "collection_pauses",
             "spacecraft_attitude",
             "visit",
             "slewpath",
@@ -320,9 +321,11 @@ class PlanEntry(BaseModel):
         exclude_if=lambda v: not v,
         description=(
             "The stretches of scheduled activities taken beside this "
-            "observation (ScheduledActivity.parallel_lead_seconds), in time "
-            "order: over each, the instrument named is in the activity's "
-            "mode in place of the observation's"
+            "observation (ScheduledActivity.parallel_lead_seconds), during "
+            "the slew into it or during this thruster dump "
+            "(ScheduledActivity.parallel_during), in time order: over each, "
+            "the instrument named is in the activity's mode in place of the "
+            "observation's, the slew's or the dump's"
         ),
     )
     activity_interruption: ActivityInterruption | None = Field(
@@ -385,6 +388,15 @@ class PlanEntry(BaseModel):
     )
     collection_end: float | None = Field(
         default=None, allow_inf_nan=False, exclude_if=lambda v: v is None
+    )
+    collection_pauses: list[tuple[float, float]] = Field(
+        default_factory=list,
+        exclude_if=lambda v: not v,
+        description=(
+            "The intervals inside the collection window in which nothing is "
+            "collected, as (begin, end) Unix times in increasing order: the "
+            "antenna repoints of an observation whose category pauses for them"
+        ),
     )
     obsid: int = 0
     station: str | None = None
@@ -764,9 +776,7 @@ class PlanEntry(BaseModel):
             return max(0, int(self.contact_end - contact_start))
         if self.collection_begin is not None and self.collection_end is not None:
             exposure = (
-                min(self.end, self.collection_end)
-                - max(self.begin, self.collection_begin)
-                - self.insaa
+                self.collection_seconds_between(self.begin, self.end) - self.insaa
             )
         else:
             exposure = self.end - self.begin - self.slewtime - self.insaa
@@ -811,9 +821,17 @@ class PlanEntry(BaseModel):
         return overlap_start, max(overlap_start, min(end, stop, self.end))
 
     def collection_seconds_between(self, begin: float, end: float) -> float:
-        """Seconds of overlap between one interval and the collection window."""
+        """Seconds of overlap between one interval and the collection window,
+        less the collection pauses in it."""
         start, stop = self.collection_interval_between(begin, end)
-        return stop - start
+        return stop - start - self.paused_seconds_between(start, stop)
+
+    def paused_seconds_between(self, begin: float, end: float) -> float:
+        """Seconds of ``[begin, end)`` inside this observation's collection pauses."""
+        return sum(
+            max(0.0, min(end, stop) - max(begin, start))
+            for start, stop in self.collection_pauses
+        )
 
     @computed_field  # type: ignore[prop-decorator]
     @property
@@ -1448,7 +1466,8 @@ class PlanEntry(BaseModel):
         """The thermal settling table's settle for a slew between the
         attitudes at ``utime``; None where ``settle_time`` applies: without
         a table, or for an observation whose category skips the thermal
-        settle. Without the time or either roll, the table's longest."""
+        settle. Without either roll, the table's longest, and so without the
+        time where the table is written in changes of the Sun's direction."""
         acs = self.acs_config
         table = getattr(acs, "thermal_settling", None)
         if acs is None or not isinstance(table, list) or not table:
@@ -1460,13 +1479,15 @@ class PlanEntry(BaseModel):
             return None
         ephem = self.ephem
         startroll = start[2]
-        if (
-            utime is None
-            or ephem is None
-            or startroll is None
-            or startroll == -1.0
-            or end[2] == -1.0
-        ):
+        if startroll is None or startroll == -1.0 or end[2] == -1.0:
+            return acs.max_settle_seconds
+        if acs.settles_by_slew_angle:
+            # The table is read at the angle of the rotation, roll included.
+            angle, _ = quaternion_attitude_delta(
+                start[0], start[1], float(startroll), *end
+            )
+            return acs.settle_seconds(0.0, angle)
+        if utime is None or ephem is None:
             return acs.max_settle_seconds
         change = sun_vector_change_deg(
             ephem, utime, (start[0], start[1], float(startroll)), end

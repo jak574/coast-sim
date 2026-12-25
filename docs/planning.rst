@@ -173,6 +173,52 @@ science collected before the cut still counts in the totals. If the window close
 before the visit can be taken again, the window is missed, dispatch logs the miss,
 and the target goes on to its later windows.
 
+One visit in any one of several windows
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+A request that needs one visit and has several alternative times for it, such as an
+observation that can be made in either of two windows days apart, sets
+``any_visit_window=True`` together with its ``visit_windows``. The target then asks
+for one visit in total, and unless its exposure is given, its exposure is the
+science of that one visit.
+
+Dispatch selects the target only while one of its windows is open, and it treats the
+earliest window that has not yet closed as the target's window. The urgency term
+rises toward that window's deadline, and the look-ahead for timed requests keeps
+time for that window's latest start, or for its opening when the target sets
+``protect_opening``. Once a whole visit has been collected in one window, the target
+is done and its other windows are dropped. If a window closes without a visit, the
+next window is used in the same way. A visit that is cut short does not count as the
+visit, as for any target with windows, so it is taken again whole in the same window
+while that window is open, or in a later window otherwise.
+
+A consecutive observation group with no window of its own waits for each window of
+such a target that would close while the group runs, as it does for the windows of
+any target with visit windows. ``visit_table`` reports the windows of such a target
+as ``missed`` only when no window has a whole visit.
+
+The setting cannot be combined with ``visit_series``. It is honored by dispatch
+only. A planning scheduler raises an error when it is given a target that sets it,
+in a planned run and in rolling replanning alike. The setting is a field of
+:class:`~conops.targets.Pointing`, so the request is built as a ``Pointing`` and
+given to ``create_ditl`` or to ``queue.add_request``; ``queue.add`` has no argument
+for it.
+
+.. code-block:: python
+
+   from conops.targets import Pointing, VisitWindow
+
+   # One two-hour visit, begun in either of two windows four days apart.
+   Pointing(
+       config=config, obsid=30000, name="either window", ra=40, dec=-10,
+       merit=80, ss_max=2 * 3600,
+       visit_windows=[
+           VisitWindow(start="2026-03-02T00:00:00Z", deadline="2026-03-02T06:00:00Z"),
+           VisitWindow(start="2026-03-06T00:00:00Z", deadline="2026-03-06T06:00:00Z"),
+       ],
+       any_visit_window=True,
+   )
+
 Moving targets
 ^^^^^^^^^^^^^^
 
@@ -732,6 +778,76 @@ had already committed is then not commanded. A block planned before part of the
 activity was taken runs at its planned length. A run that follows one plan built
 ahead holds the block.
 
+Until the block begins, its time still limits the science before it: dispatch
+starts no observation whose collection would run into it. An observation that is
+taken whole or not at all, such as a sequence visit or one whose shortest
+exposure is its full exposure, is therefore passed over where the block's time
+falls inside it, although the activity could have been taken beside it. With
+``parallel_only=True`` the activity is never held as a block::
+
+    ScheduledActivity(
+        name="Lamp calibration",
+        begin=start,
+        duration_seconds=3900,
+        instrument_modes={"Spectrograph": "lamp"},
+        for_instrument="Spectrograph",
+        parallel_lead_seconds=12 * 3600,
+        parallel_only=True,
+    )
+
+Dispatch then ends no observation for the activity and passes none over. The
+activity is taken beside observations from ``parallel_lead_seconds`` before its
+start until the time its block would have ended at the latest, which is its
+start plus ``slide_seconds`` plus its duration. The part not taken by then is
+left undone and puts no data on the recorder; ``untaken_activities`` on a
+dispatch run lists what was left of each such activity, and the log has an entry
+for it. A rolling planned run takes a parallel-only activity beside the
+observations of its plans in the same interval and plans no block for it. A
+scheduler that builds one plan ahead of the run raises ``ValueError`` when given
+a parallel-only activity, because the run that follows such a plan takes nothing
+beside its observations.
+
+A parallel activity is taken only while an observation collects, so the time the
+spacecraft spends slewing, waiting to settle and firing thrusters is not used for
+it. ``parallel_during`` names which of those times the activity may also use::
+
+    ScheduledActivity(
+        name="Dark frames",
+        begin=start,
+        duration_seconds=1800,
+        instrument_modes={"Spectrograph": "dark"},
+        for_instrument="Spectrograph",
+        parallel_lead_seconds=12 * 3600,
+        parallel_during=("slew", "settle"),
+    )
+
+``"slew"`` is the time the spacecraft turns toward an observation, ``"settle"`` is
+the settling wait that ends that slew (``PlanEntry.settle_seconds``), and
+``"dump"`` is the time a thruster dump activity fires. Dispatch takes the activity
+in those times under the same conditions as beside an observation: from
+``parallel_lead_seconds`` before its start, and only where the slew or the dump
+does not put ``for_instrument`` in an observing mode. For the time taken,
+``for_instrument`` is in the activity's mode in place of the mode it would have
+had (see ``slew_instrument_modes`` for the modes during a slew), the payload draws
+that mode's power, and the activity's share of its data goes on the recorder. A
+stretch taken in a slew or its settling wait is recorded on the plan entry of the
+observation slewed to, and a stretch taken in a dump on the dump's plan entry, in
+``PlanEntry.parallel_activities``. An activity that may be taken in both the slew
+and the settling wait continues from one into the other. Only the slew into an
+observation counts; a slew to a charging attitude, to a ground contact or to an
+activity's own attitude is not used. An activity with ``settled_seconds`` cannot
+name ``"slew"`` or ``"settle"``, and for ``"dump"`` the settled condition applies
+as it does beside an observation.
+
+A thruster dump that is a step of an observation sequence (``momentum_dump``) is a
+step of the observation, so a parallel activity is taken beside it without
+``parallel_during``.
+
+``parallel_during`` is applied by dispatch only. A rolling planned run takes the
+activity beside collecting observations as before. The power of a stretch is drawn
+when the stretch is taken, and the battery ledger the planners keep does not count
+it, as it does not count a stretch taken beside an observation.
+
 Sliding and fixed activities
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
@@ -766,6 +882,90 @@ An activity can come due while another activity is under way. Whether it is
 Dispatch begins it then. The planners reserve it after the activity already on the
 timeline, and settle it back to its own start where that activity slid and ended
 sooner.
+
+Activities that repeat within a range of intervals
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+``periodic_activities`` puts each activity of a series at a fixed time, so a
+calibration that is delayed by an observation leaves a shorter interval to the next
+one. Where the rule is an interval between one repeat and the next, such as a
+calibration every 10 to 14 hours, the activity is given once with
+``repeat_interval_seconds``, the shortest and the longest interval between the
+starts of two repeats::
+
+    ScheduledActivity(
+        name="Lamp calibration",
+        begin=start,
+        duration_seconds=1200,
+        instrument_modes={"Spectrograph": "lamp"},
+        repeat_interval_seconds=(10 * 3600, 14 * 3600),
+    )
+
+Dispatch holds the first activity at ``begin``, with its own ``slide_seconds``.
+When a repeat has begun, dispatch makes the next one: its start is the shortest
+interval after the time this one began, and it may slide until the longest
+interval after that time, in the way ``slide_seconds`` describes. A repeat
+therefore waits for the observation under way to end and begins when the
+longest interval is reached at the latest. Repeats are made while they would
+start before the run ends. Each repeat has its own obsid, the next one free from
+``ACTIVITY_OBSID``, and is added to ``activities`` on the run.
+
+The time a repeat began is the start of its block's hold. For a parallel activity
+it is the start of the first stretch taken beside an observation, and the next
+repeat is not taken beside observations before the shortest interval after that
+time, whatever ``parallel_lead_seconds`` is. A repeat of which no part was held,
+because it was skipped (``skip_if_unused_seconds``) or left undone
+(``parallel_only``), counts as begun at its start.
+
+A ``fixed`` activity can repeat only with the shortest and longest interval
+equal, and a thruster dump or a safe hold cannot repeat.
+
+Keeping an activity clear of requests
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+An activity can be kept away from the start of particular requests, for example a
+lamp calibration that must not run in the hours before a faint exposure. Each
+:class:`~conops.targets.activity.ActivityExclusion` in ``exclusions`` names one
+request (``request``, the request's name) or one observation category
+(``category``) and gives the time to keep clear of::
+
+    ScheduledActivity(
+        name="Lamp calibration",
+        begin=start,
+        duration_seconds=1200,
+        slide_seconds=8 * 3600,
+        instrument_modes={"Spectrograph": "lamp"},
+        for_instrument="Spectrograph",
+        parallel_lead_seconds=3600,
+        exclusions=[
+            ActivityExclusion(category="Faint", before_seconds=2 * 3600),
+            ActivityExclusion(request="Deep field", before_seconds=3 * 3600),
+            ActivityExclusion(category="Mosaic", inside=True),
+        ],
+    )
+
+With ``before_seconds``, no part of the activity falls within that many seconds
+before the start of such a request. Dispatch does not know when it will start a
+request, so the start it counts is the request's ``earliest_start``. A request
+without an ``earliest_start`` has no start that is known ahead, and the activity
+is not kept from it. Dispatch moves the block's start to the earliest time in
+the range it may slide over from which the whole block is clear, and the block
+may then slide only as far as it stays clear. Where no time in that range is
+clear, the block begins at the first clear time after it and does not slide; the
+log has an entry whenever a start is moved. The requests counted are those in
+the queue when the run starts and, for a repeat, when the repeat is made.
+
+A step of a parallel activity is not taken beside an observation, or in a slew
+or a dump, where the step would fall within the same times. With ``inside=True``
+a parallel activity is also not taken beside an observation of the named request
+or category, or in the slew into it. ``inside`` has no effect on a block, which
+waits for the observation under way whatever its category.
+
+A ``fixed`` activity cannot have exclusions.
+
+``repeat_interval_seconds`` and ``exclusions`` are applied by dispatch. The
+planners and a rolling planned run raise ``ValueError`` when given an activity
+that sets either.
 
 Scheduled activities in dispatch
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -937,6 +1137,9 @@ Slews:
 * A constraint-avoiding path is decided at the slew's start rounded to the ephemeris
   step. It is therefore predicted once per pair of attitudes and step, and retimed
   within the step.
+* A Sun-line path (``SUN_LINE_TWO_LEG``) takes the Sun's direction at the ephemeris
+  step in which the slew starts. It is predicted once per pair of attitudes and step
+  in the same way.
 * The samples along each arc that a constraint-avoiding path checks are evaluated in
   one call to ``rust_ephem``. The steps of a held attitude are evaluated the same
   way when the context scans a hold.
@@ -1049,6 +1252,13 @@ This differs from a single observation sequence, which is one indivisible visit:
 dump cannot be placed inside a sequence visit, but it can be placed between two
 members of a consecutive group.
 
+A consecutive group with ``momentum_dumps_inside`` set to false takes no thruster
+dump that dispatch calls for at the momentum planning level between its first
+observation and its last. The dump goes before the group or after it (see
+:doc:`momentum`, Dispatch). The setting is rejected on a group that is not
+consecutive, and ``create_ditl`` raises an error for a planned or rolling run with
+such a group, because the planners do not read it.
+
 The group ends early at a member that can no longer be observed. The members after
 it are then not observed, because they follow it in the order. Members that are not
 among the run's targets are ignored when the order is applied.
@@ -1071,14 +1281,28 @@ request's window cannot be moved, so the group waits:
   group does not begin just after the window has closed.
 * The wait ends when the request has been observed or its window has closed.
 * Where time-bound windows keep closing within the time the group takes, the group
-  does not begin. Give such a group a ``window_start`` or a ``window_deadline``: a
-  group with a window of its own is not held, because its window says when it runs.
+  does not begin. Give such a group a ``window_start``, a ``window_deadline`` or a
+  ``start_deadline``: a group with a window of its own is not held, because its
+  window says when it runs.
 * A group that has begun is not interrupted; the rule applies to its first
   observation only.
 * A group under way does not wait for a request it holds back. Dispatch keeps no
   time for such a request, so a member that is one whole visit is not passed over
   because the request's latest start falls inside it. The request is observed
   after the group if its window is still open.
+
+A group's ``window_deadline`` is the deadline of every member, so a group that has to
+begin by a given time and then run to its end cannot be written with it: the members
+that would begin after the deadline are not observed. ``start_deadline`` is the
+deadline for the group to begin. It is applied as a deadline of the first target in
+``members`` until that target has collected science (in a plan, until a snapshot of
+it has been placed). It does not bound the first member's later snapshots or any
+other member. Dispatch keeps time for the first member's start as it does for any
+request with a deadline, and once the first member has collected, no other science
+is selected until the group has finished. ``start_deadline`` is accepted for a
+consecutive group only, and it must not be before the group's ``window_start``. The
+long-range allocator and the upper bound of :mod:`conops.schedulers.bound` do not
+read ``start_deadline``; they apply ``window_start`` and ``window_deadline`` only.
 
 Dispatch applies the rule when it selects a target:
 
@@ -1129,6 +1353,54 @@ science, whatever the members' merit:
 Thruster dumps are reserved as for any plan (see `Thruster momentum dumps`_): a dump
 called for inside the group goes between two of its observations, and the pass that
 places the group again keeps the members already placed before the dump.
+
+An order between two requests
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+A request can follow other requests without being observed next to them.
+``observe_after`` on a :class:`~conops.targets.Pointing` lists the observation IDs
+of the requests it follows, as for a calibration star that is observed only after
+the long integration it calibrates. Dispatch does not select the request until every
+request it names has been observed. Other targets are selected by merit in the
+meantime, so other science can fall between the two, which a consecutive group does
+not allow.
+
+.. code-block:: python
+
+   faint = Pointing(
+       config=config, obsid=100, name="faint field", ra=40, dec=-10,
+       merit=60, ss_max=4 * 3600,
+   )
+   standard = Pointing(
+       config=config, obsid=101, name="calibration star", ra=75, dec=20,
+       merit=60, ss_max=300, observe_after=[100],
+   )
+
+A named request counts as observed once it has used its exposure: none is left, or
+less than its minimum snapshot, or less than one visit of its sequence. A request
+that has collected part of its exposure has not been observed yet, and a request
+with visit windows has been observed after the last of its visits.
+
+The follower stays ineligible for as long as a request it names has not been
+observed. If that request is never observed in the run, because its deadline passes
+or it is never visible, the follower is not observed either. The same holds for an
+observation ID that is not among the run's targets. A Target of Opportunity is among
+the targets from the time it is submitted. Dispatch logs the targets it holds back
+for this reason, with the request each one waits for.
+
+While the follower is held, dispatch keeps no time for it in the look-ahead for
+timed requests (see `Timed requests in dispatch`_), and a Target of Opportunity that
+follows an unobserved request does not interrupt the observation under way. The
+follower's own ``earliest_start``, ``deadline`` and visit windows apply as usual, so
+a follower whose deadline passes while it waits is not observed.
+
+``observe_after`` is honored by dispatch only. A planning scheduler raises an error
+when it is given a target that sets it, in a planned run and in rolling replanning.
+
+A member of a consecutive group that names a request outside its group can stop
+dispatch from selecting any target: once the group is under way it holds back the
+outside request, and the member waits for that request. The order inside a
+consecutive group is given by the group's ``members``.
 
 Time budgets
 ^^^^^^^^^^^^
@@ -1297,6 +1569,28 @@ windows cut at each repoint. Every scheduler then places the target's snapshots
 between repoints, as it places them between constraint violations. Dispatch starts
 such an observation only when its minimum snapshot fits before the next repoint, and
 ends the observation at that repoint.
+
+A target whose category sets ``antenna_repoints: pauses`` is observed through the
+repoints in dispatch mode. Each repoint that overlaps the observation's collection
+window pauses it from the repoint's start until the category's
+``repoint_reacquisition_seconds`` after the antenna stops. When dispatch admits the
+observation it adds the paused time to the observation's length, so the observation
+still collects the exposure asked of it where its deadline, its visibility and the
+next required activity leave room, and collects less where they do not. The pauses
+are written to the plan entry as ``collection_pauses``, a list of ``(begin, end)``
+Unix times, and the entry's ``exposure`` leaves them out. No exposure is credited,
+no science data is generated and the housekeeping record's ``collection_seconds`` is
+zero while a pause lasts. The spacecraft stays in ``SCIENCE`` and the instruments
+stay in the observation's modes. Each such repoint is logged as an ``ANTENNA`` event
+that names the observation, and it is counted in the statistics with the reported
+repoints. A step of an observation sequence keeps its duration: the paused time is
+taken from what the step collects, and the visit goes on to its next step. A plan
+entry that carries ``collection_pauses`` executes with the same pauses when the plan
+is run by :class:`~conops.ditl.DITL`.
+
+``PriorityScheduler`` and the schedulers derived from it raise a ``ValueError`` for a
+configuration with a category that sets ``pauses``, because they do not place the
+pauses in the observations they plan.
 
 The recorder in dispatch
 ^^^^^^^^^^^^^^^^^^^^^^^^
@@ -1589,6 +1883,42 @@ These rules have the following consequences:
 A request that must start at its opening, slack or not, says so with
 ``protect_opening`` (``queue.add(..., protect_opening=True)``). Dispatch then keeps
 time for it from its opening, as it does for a request with no slack.
+
+Dispatch selects a request when its window opens, so its collection begins one slew
+and its setup after the opening. A request that has to be collecting when its window
+opens says so with ``collect_at_opening``
+(``queue.add(..., collect_at_opening=True)``). The opening is the request's
+``earliest_start``, the start of its visit window, or its group's ``window_start``
+where that is later. Dispatch then does the following:
+
+* It keeps time for the request from its opening less the slew allowance and the
+  request's setup. The slew allowance is the longest slew the ACS configuration
+  allows plus one dispatch step, the same allowance used for a request with a
+  deadline. The observation before the request ends by that time. Until the
+  request's setup would have to begin, a candidate that gives way to the request
+  under the rules above is passed over.
+* It selects the request on the last step from which the slew, estimated from the
+  attitude the spacecraft then holds, and the setup finish by the opening. The
+  estimate is the one dispatch ranks candidates with. The spacecraft is idle between
+  the end of the observation before and that step, which is the difference between
+  the slew allowance and the slew that is flown.
+* The request arrives up to one step before the opening and waits there. Its
+  collection begins at the opening, and the plan entry's ``collection_begin`` is the
+  opening.
+* The request must be visible when it is selected, as every dispatch candidate must.
+* A request whose lead has already passed when dispatch first considers it is selected
+  at once and collects when it is ready.
+
+A request with ``collect_at_opening`` can set its ``deadline`` equal to its opening.
+
+Where dispatch may take a thruster dump before an observation
+(``thruster_dump.before_observation`` or ``before_every_slew``, see :doc:`momentum`),
+the time kept before the opening also covers one dump and the two steps on which the
+dump begins and the request is selected again. The request is then selected that much
+earlier. Where no dump is taken, it reaches its target early and waits there until the
+opening.
+The planners place a request's collection at its opening already, so the setting
+changes nothing in a planned or rolling run.
 
 The ranking is by base merit, with any allocation bonus. A request's dynamic terms
 are not known before it opens. Targets of opportunity join the queue when they are
