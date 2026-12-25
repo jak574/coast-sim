@@ -106,6 +106,10 @@ class TargetQueue:
         were computed."""
         self._openings: list[tuple[float, float, int]] | None = None
         """The openings last computed, until :meth:`forget_openings`."""
+        self.last_ended: dict[tuple[str, str | int], float] = {}
+        """When each scheduled activity (by name), request (by obsid) and
+        observation category (by name) last ended in the run, as the
+        simulation reports them (:meth:`note_ended`); see :meth:`wait_holds`."""
         self.log = log
         # Optional weight to penalize long slews when selecting next target
         self.slew_distance_weight = config.targets.slew_distance_weight
@@ -875,6 +879,75 @@ class TargetQueue:
                     break
         return held
 
+    def note_ended(self, kind: str, name: str | int, end: float) -> None:
+        """Record that the activity, request or category ``name`` (``kind``
+        is ``"activity"``, ``"request"`` or ``"category"``) was under way
+        until ``end``, for the requests that wait after it
+        (``Pointing.wait_after``)."""
+        key = (kind, name)
+        if end > self.last_ended.get(key, -math.inf):
+            self.last_ended[key] = end
+
+    def wait_holds(self, utime: float) -> dict[int, str]:
+        """The targets that are not selected at ``utime`` because a wait
+        after an activity, a request or a category (``Pointing.wait_after``)
+        has not passed, each with the reason. The wait is over at ``utime``,
+        or, for a target that collects at its opening and is selected ahead
+        of it, at that opening."""
+        held: dict[int, str] = {}
+        if not self.last_ended:
+            return held
+        for target in self.targets:
+            waits = getattr(target, "wait_after", None)
+            # A test double's target waits for nothing.
+            if not isinstance(waits, list) or not waits:
+                continue
+            ends = [
+                (self.last_ended[wait.key] + wait.seconds, wait)
+                for wait in waits
+                if wait.key in self.last_ended
+            ]
+            if not ends:
+                continue
+            release, wait = max(ends, key=lambda pair: pair[0])
+            opening = self.collection_opening(target, utime)
+            if (utime if opening is None else max(utime, opening)) < release:
+                held[int(target.obsid)] = (
+                    f"{target.obsid} waits until {unixtime2date(release)}, "
+                    f"{wait.seconds:.0f} s after {wait.what} ended"
+                )
+        return held
+
+    def timed_request_delayed_by(
+        self, activity: str, end: float, utime: float
+    ) -> int | None:
+        """The obsid of a timed request that a part of ``activity`` ending
+        at ``end`` would hold back past its opening, or None: a request with
+        ``protect_opening`` or ``collect_at_opening`` that waits after the
+        activity (``Pointing.wait_after``), still has exposure to use, can
+        still be observed at ``utime`` and has an opening less than its
+        wait after ``end``."""
+        for target in self.targets:
+            waits = getattr(target, "wait_after", None)
+            if not isinstance(waits, list) or not waits:
+                continue
+            if not (
+                self._collects_at_opening(target)
+                or getattr(target, "protect_opening", False) is True
+            ):
+                continue
+            if self._finished(target) or not self._observable_later(target, utime):
+                continue
+            start = self._bounds(target, utime)[0]
+            if start is None:
+                continue
+            if any(
+                wait.activity == activity and end + wait.seconds > start
+                for wait in waits
+            ):
+                return int(target.obsid)
+        return None
+
     @staticmethod
     def _exposure_used(target: Pointing) -> bool:
         """Whether ``target`` has used its exposure: none is left, or less
@@ -1293,7 +1366,11 @@ class TargetQueue:
             and not t.done
             and self._open_at(t, utime)
         ]
-        held = {**self.order_holds(), **self.consecutive_holds(utime)}
+        held = {
+            **self.order_holds(),
+            **self.wait_holds(utime),
+            **self.consecutive_holds(utime),
+        }
         if held:
             kept = [t for t in targets if int(t.obsid) not in held]
             if len(kept) < len(targets) and self.log is not None:
