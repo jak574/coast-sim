@@ -530,6 +530,13 @@ class QueueDITL(DITLMixin, DITLStats):
             within_budget = getattr(self.queue, "_within_budget", None)
             if within_budget is not None and not within_budget(target):
                 continue
+            # Nor is a request that follows one not yet observed, which
+            # admission refuses as well.
+            if (
+                isinstance(self.queue, Queue)
+                and int(target.obsid) in self.queue.order_holds()
+            ):
+                continue
             visibility_window = target.visible(utime, utime)
             if not visibility_window:
                 continue

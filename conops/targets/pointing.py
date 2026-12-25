@@ -74,6 +74,19 @@ class Pointing(PlanEntry):
             "without a deadline is not protected"
         ),
     )
+    observe_after: list[int] = Field(
+        default_factory=list,
+        exclude_if=lambda v: not v,
+        description=(
+            "Observation IDs of the requests this one follows: dispatch "
+            "selects it only once each of them has been observed, that is, "
+            "has less exposure left than its minimum snapshot. Other "
+            "observations may fall between them. A request named here that "
+            "is never observed, or is not in the run, keeps this one from "
+            "being observed. The planning schedulers refuse a target that "
+            "sets it"
+        ),
+    )
     sequence: ObservationSequence | None = Field(
         default=None,
         exclude_if=lambda v: v is None,
@@ -684,6 +697,12 @@ class Pointing(PlanEntry):
     def _one_roll_request(self) -> "Pointing":
         if self.roll_deg is not None and self.roll_offset_deg is not None:
             raise ValueError("give roll_deg or roll_offset_deg, not both")
+        return self
+
+    @model_validator(mode="after")
+    def _follows_other_requests(self) -> "Pointing":
+        if int(self.obsid) in self.observe_after:
+            raise ValueError("observe_after names the request's own obsid")
         return self
 
     @property
