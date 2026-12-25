@@ -3,12 +3,20 @@ named request or of a category, or in each slew that leaves one."""
 
 from datetime import timedelta
 
+import numpy as np
 import pytest
 from pydantic import ValidationError
 
 from conops import QueueDITL, create_ditl
 from conops.common import ACSMode
-from conops.config import MissionConfig, SchedulerConfig, SchedulerKind, SchedulerMode
+from conops.config import (
+    MissionConfig,
+    SchedulerConfig,
+    SchedulerKind,
+    SchedulerMode,
+    StoredMomentumConfig,
+    ThrusterDumpConfig,
+)
 from conops.config.observation_categories import (
     ObservationCategories,
     ObservationCategory,
@@ -326,3 +334,38 @@ class TestThePlanners:
                 BEGIN + timedelta(hours=4),
                 activities=[_darks()],
             )
+
+
+def test_an_activity_leaving_a_pointing_is_taken_in_the_dump_that_flies_the_slew() -> (
+    None
+):
+    """The category takes no thruster dump at its pointing, and the next
+    observation needs one first. The dump slews to the next observation's
+    attitude and fires there, so nothing but the settling wait is left of the
+    slew into that observation, and the activity tied to the slew leaving the
+    category is taken while the dump fires."""
+    config = _config(thruster_dumps_at_pointing=False)
+    config.spacecraft_bus.inertia_tensor_body_kg_m2 = np.diag([1000.0, 1200.0, 800.0])
+    config.spacecraft_bus.attitude_control.stored_momentum = StoredMomentumConfig(
+        linear_buildup_rate_n_m=100.0 / (80 * MIN),
+        capacity_n_m_s=100.0,
+        planning_level=0.9,
+        thruster_dump=ThrusterDumpConfig(duration_seconds=5 * MIN),
+    )
+    targets = [t for t in _targets(config) if t.name in ("Deep field", "T3")]
+    ditl = _run(
+        _darks(LEAVING_FAINT, duration_seconds=2 * MIN), config=config, targets=targets
+    )
+    dump = next(e for e in ditl.plan if e.desaturation)
+    deep = next(e for e in ditl.plan if e.name == "Deep field")
+    after = next(e for e in ditl.plan if e.name == "T3")
+    assert float(deep.end) <= float(dump.begin) < float(dump.end) <= float(after.begin)
+    # Only the settling wait is left of the slew into the next observation.
+    assert float(after.slewtime) <= SETTLE + 60
+    stretches = _stretches(ditl)
+    assert [(host, done) for host, _, _, done in stretches] == [("Desaturation", True)]
+    _, begin, end, _ = stretches[0]
+    assert float(dump.begin) <= begin and end <= float(dump.end)
+    assert end - begin == 2 * MIN
+    assert [mode for _, mode in _lamp_steps(ditl)] == ["DESAT", "DESAT"]
+    assert ditl.untaken_activities == []

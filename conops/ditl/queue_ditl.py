@@ -350,6 +350,9 @@ class QueueDITL(DITLMixin, DITLStats):
         self._slew_activities_until: float = 0.0
         """When the slew those activities are taken in ends."""
         self._slew_from: tuple[int, str, str] | None = None
+        self._slew_activities_in_dump = False
+        """Whether the activities offered are tied to a slew that a thruster
+        dump flies, and are taken while that dump fires."""
         """The obsid, request name and category of the last observation
         slewed to, which the next slew leaves."""
         self._parallel_only_left: list[ScheduledActivity] = [
@@ -1210,7 +1213,11 @@ class QueueDITL(DITLMixin, DITLStats):
             )
 
             # Offer a slew that began at this step to the activities tied to it
-            if self._has_slew_activities and self.ppt is not self._parallel_host:
+            if (
+                self._has_slew_activities
+                and self.ppt is not None
+                and self.ppt is not self._parallel_host
+            ):
                 self._take_activities_in_parallel(utime, mode, slew_began=True)
 
             # Record pointing and mode
@@ -1459,6 +1466,8 @@ class QueueDITL(DITLMixin, DITLStats):
             during = activity.parallel_during
             if activity.during_slew is not None:
                 during = ("slew", *during)
+                if self._slew_activities_in_dump:
+                    during = ("dump",)
             if span is not None and span.kind not in during:
                 continue
             host_mode = host_modes.get(name)
@@ -1634,6 +1643,32 @@ class QueueDITL(DITLMixin, DITLStats):
                 acs_mode=self.acs.acsmode,
             )
         self._slew_activities_left = []
+        self._slew_activities_in_dump = False
+
+    def _offer_leaving_activities_in_dump(self, utime: float) -> None:
+        """Offer each activity tied to the slew leaving the observation just
+        made (``ScheduledActivity.during_slew``) for the thruster dump called
+        for now, which fires at the attitude of the next observation. The
+        dump flies the slew away from the observation, and the slew into the
+        next observation is then of no length, so the activity is taken
+        while the dump fires."""
+        left, self._slew_from = self._slew_from, None
+        if left is None:
+            return
+        for given in self.activities:
+            anchor = given.during_slew
+            if (
+                anchor is not None
+                and anchor.side == "leaving"
+                and given.begin <= utime
+                and anchor.applies_to(left[1], left[2])
+            ):
+                self._slew_activities_left.append(
+                    given.model_copy(update={"begin": utime})
+                )
+        if self._slew_activities_left:
+            self._slew_activities_until = float("inf")
+            self._slew_activities_in_dump = True
 
     def _clear_of_requests(
         self, activity: ScheduledActivity, utime: float
@@ -3429,6 +3464,8 @@ class QueueDITL(DITLMixin, DITLStats):
         self.ppt = None
         self._ppt_unavailable = True
         # Activities are managed before the fetch at each step: due at the next.
+        if attitude is not None and self._dump_called_for() is None:
+            self._offer_leaving_activities_in_dump(utime)
         self._add_dump(utime + self.step_size, attitude)
         called = self._dump_called_for()
         if (

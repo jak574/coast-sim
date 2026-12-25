@@ -896,6 +896,14 @@ between two observations of the same request is not used. The roll between two
 steps of a visit and the return to a request whose observation was interrupted are
 such slews.
 
+A thruster dump can fly the slew that leaves an observation. This happens where
+the observation's category takes no dump at its pointing
+(``thruster_dumps_at_pointing``) and the next observation needs a dump first: the
+dump slews to the next observation's attitude and fires there (see :doc:`momentum`,
+Dispatch), and only the settling wait is left of the slew into that observation.
+An activity with ``side="leaving"`` is then taken while that dump fires, for the
+activity's full duration or until the firing ends.
+
 Dispatch takes the activity once in each matching slew, starting at the simulation
 step at which the slew begins. For the time taken, ``for_instrument`` is in the
 activity's mode, which must be one of its internal modes
