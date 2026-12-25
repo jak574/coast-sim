@@ -2880,6 +2880,24 @@ class QueueDITL(DITLMixin, DITLStats):
             )
         return deadline
 
+    def _collection_opening(self, ppt: Pointing, utime: float) -> float | None:
+        """When ``ppt`` begins collecting at the earliest where its request
+        collects at its opening (:attr:`Pointing.collect_at_opening`); None
+        for any other observation. The first step of a sequence visit takes
+        its target's."""
+        opening = getattr(self.queue, "collection_opening", None)
+        # A test double's queue has no such requests.
+        if not callable(opening):
+            return None
+        if (
+            self._sequence is not None
+            and self._sequence.index == 0
+            and ppt.obsid == self._sequence.parent.obsid
+        ):
+            ppt = self._sequence.parent
+        start = opening(ppt, utime)
+        return float(start) if isinstance(start, (int, float)) else None
+
     def _own_deadline(self, ppt: Pointing) -> float | None:
         """:meth:`_ppt_deadline` without the target's group."""
         if (
@@ -6644,6 +6662,10 @@ class QueueDITL(DITLMixin, DITLStats):
             slew_end,
             slew_end + self._ppt_timing(target).setup_seconds,
         )
+        opening = self._collection_opening(target, utime)
+        if opening is not None:
+            # Ready before its window opens, it collects from the opening.
+            collection_start = max(collection_start, opening)
         deadline = self._ppt_deadline(target)
         if deadline is not None and collection_start > deadline:
             self.log.log_event(

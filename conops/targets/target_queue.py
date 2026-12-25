@@ -232,6 +232,7 @@ class TargetQueue:
         roll_deg: float | None = None,
         roll_offset_deg: float | None = None,
         protect_opening: bool = False,
+        collect_at_opening: bool = False,
     ) -> Pointing:
         """Add a pointing target to the queue.
 
@@ -265,6 +266,8 @@ class TargetQueue:
                 at, in degrees; give this or ``roll_deg``, not both
             protect_opening: Keep the target's window from its opening, rather
                 than from the latest start that meets its deadline
+            collect_at_opening: Select the target a slew and its setup before
+                its window opens, so that collection begins at the opening
 
         Returns:
             The added target.
@@ -292,6 +295,7 @@ class TargetQueue:
             roll_deg=roll_deg,
             roll_offset_deg=roll_offset_deg,
             protect_opening=protect_opening,
+            collect_at_opening=collect_at_opening,
         )
         if pointing.visit_windows:
             pointing.exptime = pointing.visits * pointing.per_visit_seconds
@@ -648,7 +652,40 @@ class TargetQueue:
         if not self._within_budget(target):
             return False
         # Selected now, it collects after now.
-        return start is None or utime >= start
+        if start is None or utime >= start:
+            return True
+        # A target that collects at its opening is selected ahead of it.
+        return self._collects_at_opening(target) and utime >= start - (
+            self._opening_lead(target, self._slew_allowance())
+        )
+
+    @staticmethod
+    def _collects_at_opening(target: Pointing) -> bool:
+        """Whether ``target`` asks to be collecting when its window opens
+        (:attr:`Pointing.collect_at_opening`)."""
+        return getattr(target, "collect_at_opening", False) is True
+
+    def _opening_lead(self, target: Pointing, allowance: float | None) -> float:
+        """How long before its opening dispatch keeps time for a target that
+        collects at its opening: the slew ``allowance`` (see
+        :meth:`_slew_allowance`) and its setup."""
+        return (allowance or 0.0) + self._timing(target).setup_seconds
+
+    def _dispatch_step(self) -> float:
+        """The step dispatch selects on, where the ephemeris gives one; else 0."""
+        step = getattr(self.ephem, "step_size", None)
+        if isinstance(step, (int, float)) and not isinstance(step, bool):
+            return float(step)
+        return 0.0
+
+    def collection_opening(self, target: Pointing, utime: float) -> float | None:
+        """When an observation of ``target`` selected at ``utime`` begins
+        collecting at the earliest, for a target that collects at its
+        opening: the start of its window, narrowed by its group's. None for
+        any other target, which collects as soon as it is ready."""
+        if not self._collects_at_opening(target):
+            return None
+        return self._bounds(target, utime)[0]
 
     def _finished(self, target: Pointing) -> bool:
         """Whether ``target`` takes no more science: done, or with less
@@ -918,10 +955,14 @@ class TargetQueue:
         opening itself when it asks (``protect_opening``). A target not
         visible then is kept from the latest earlier time it is visible for
         what it must collect, or, without one, from its first visibility
-        after. None for a target with no deadline that does not ask, which
-        is not protected, and for one that cannot meet its deadline."""
+        after. A target that collects at its opening
+        (``collect_at_opening``) is kept from its opening less the slew
+        allowance and its setup, which may be before ``utime``. None for a
+        target with no deadline that does not ask, which is not protected,
+        and for one that cannot meet its deadline."""
         start, deadline = self._bounds(target, utime)
-        protect = getattr(target, "protect_opening", False) is True
+        early = self._collects_at_opening(target) and start is not None
+        protect = getattr(target, "protect_opening", False) is True or early
         if deadline is None and not protect:
             return None
         opening = max(float(start), utime) if start is not None else utime
@@ -940,6 +981,8 @@ class TargetQueue:
                 protected = earlier
         if deadline is not None and protected > deadline:
             return None
+        if early:
+            return float(protected) - self._opening_lead(target, allowance)
         return float(protected)
 
     def _can_wait_for(
@@ -1003,9 +1046,14 @@ class TargetQueue:
             protected = self._protected_start(visit, utime, allowance)
             if protected is None:
                 continue
-            if protected <= utime:
+            if protected <= utime and not (
+                self._collects_at_opening(visit)
+                and utime < protected + (allowance or 0.0)
+            ):
                 # Its protected start has come: a candidate that can wait
-                # for it gives way to it now.
+                # for it gives way to it now. A request that collects at
+                # its opening is kept time for until its setup must begin,
+                # so nothing is started that would end after its slew does.
                 self._due_requests.append(other)
                 continue
             value = float(other.merit) * (1.0 + self._bonus(other))
@@ -1295,7 +1343,19 @@ class TargetQueue:
             )
 
             # A target must start collecting by its deadline.
-            _, deadline = self._bounds(target, utime)
+            start, deadline = self._bounds(target, utime)
+            if (
+                start is not None
+                and self._collects_at_opening(target)
+                and utime
+                + self._dispatch_step()
+                + float(target.slewtime)
+                + self._timing(target).setup_seconds
+                <= start
+            ):
+                # A slew begun a step later still has it collecting at its
+                # opening: it is selected then.
+                continue
             if (
                 deadline is not None
                 and utime + float(target.slewtime) + self._timing(target).setup_seconds

@@ -519,3 +519,141 @@ class TestLookAhead:
             in e.description
             for e in ditl.log.events
         )
+
+
+class TestCollectAtOpening:
+    """A request with ``collect_at_opening`` is collecting when its window
+    opens: dispatch selects it a slew and its setup ahead."""
+
+    OPENING = BEGIN + HOUR
+    STEP = 60
+
+    @classmethod
+    def _timed(cls, **extra: float | bool | None) -> dict:
+        return {**TIMED, "deadline": None, **extra}
+
+    @classmethod
+    def _entry(cls, ditl: QueueDITL, obsid: int = 13):  # type: ignore[no-untyped-def]
+        return next(e for e in ditl.plan if e.obsid == obsid)
+
+    def test_without_it_collection_begins_a_slew_after_the_opening(self) -> None:
+        ditl = _run(
+            [LONG, self._timed(protect_opening=True)], hours=5, step_size=self.STEP
+        )
+        timed = self._entry(ditl)
+        assert timed.begin == self.OPENING
+        assert timed.collection_begin == self.OPENING + timed.slewtime
+
+    def test_collection_begins_at_the_opening(self) -> None:
+        ditl = _run(
+            [LONG, self._timed(collect_at_opening=True)], hours=5, step_size=self.STEP
+        )
+        assert _science_order(ditl) == [12, 13, 12]
+        first, timed = ditl.plan[0], self._entry(ditl)
+        assert timed.collection_begin == self.OPENING
+        # The slew begins on the last step from which it arrives in time.
+        arrival = timed.begin + timed.slewtime
+        assert arrival <= self.OPENING < arrival + self.STEP
+        # The observation before ends the slew allowance before the opening.
+        allowance = ditl.queue._slew_allowance()
+        assert allowance is not None
+        assert first.end == pytest.approx(self.OPENING - allowance)
+        # Nothing collects between that end and the timed request.
+        collected = [
+            hk.timestamp.timestamp()
+            for hk in ditl.telemetry.housekeeping
+            if hk.collection_seconds
+        ]
+        assert not any(first.end <= t < self.OPENING - self.STEP for t in collected)
+        assert timed.exposure == HOUR // 2
+
+    def test_setup_is_finished_by_the_opening(self) -> None:
+        from conops.config import ObservationTiming
+
+        def setup(ditl: QueueDITL) -> None:
+            timing = ObservationTiming(setup_seconds=120)
+            ditl.config.payload.observation_timing = timing
+            ditl.queue.observation_timing = timing
+
+        ditl = _run(
+            [LONG, self._timed(collect_at_opening=True)],
+            hours=5,
+            step_size=self.STEP,
+            prepare=setup,
+        )
+        timed = self._entry(ditl)
+        assert timed.collection_begin == self.OPENING
+        ready = timed.begin + timed.slewtime + 120
+        assert ready <= self.OPENING < ready + self.STEP
+
+    def test_a_deadline_at_the_opening_is_met(self) -> None:
+        fixed = self._timed(collect_at_opening=True, deadline=self.OPENING)
+        ditl = _run([LONG, fixed], hours=5, step_size=self.STEP)
+        assert self._entry(ditl).collection_begin == self.OPENING
+        # Without the setting the request cannot begin by such a deadline.
+        late = _run(
+            [LONG, self._timed(deadline=self.OPENING)], hours=5, step_size=self.STEP
+        )
+        assert 13 not in _science_order(late)
+
+    def test_a_visit_window_opens_the_same_way(self) -> None:
+        from conops.targets import VisitWindow
+
+        visit = {
+            k: v for k, v in TIMED.items() if k not in ("earliest_start", "deadline")
+        }
+        visit["exptime"] = None
+        windows = [VisitWindow(start=self.OPENING, deadline=self.OPENING + 600)]
+        ditl = _run(
+            [LONG, {**visit, "visit_windows": windows, "collect_at_opening": True}],
+            hours=5,
+            step_size=self.STEP,
+        )
+        assert self._entry(ditl).collection_begin == self.OPENING
+
+    def test_a_group_window_opens_the_same_way(self) -> None:
+        from conops.config import ObservationGroup, ObservationGroups
+
+        def group(ditl: QueueDITL) -> None:
+            ditl.config.observation_groups = ObservationGroups(
+                groups=[
+                    ObservationGroup(name="g", members=[13], window_start=self.OPENING)
+                ]
+            )
+            ditl.queue.merit_model.groups = ditl.config.observation_groups
+
+        member = self._timed(collect_at_opening=True, earliest_start=None)
+        ditl = _run([LONG, member], hours=5, step_size=self.STEP, prepare=group)
+        assert self._entry(ditl).collection_begin == self.OPENING
+
+    def test_the_setting_is_saved_and_passed_to_a_visit(self) -> None:
+        from conops.targets import Pointing, VisitWindow
+
+        ditl = _run([LONG], hours=1)
+        target = Pointing(
+            config=ditl.config,
+            obsid=13,
+            ra=40.0,
+            dec=0.0,
+            ss_min=600,
+            ss_max=600,
+            visit_windows=[
+                VisitWindow(
+                    start=self.OPENING, deadline=self.OPENING + 600, ra=41.0, dec=0.0
+                )
+            ],
+            collect_at_opening=True,
+        )
+        assert target.visit_pointing(0).collect_at_opening is True
+        dumped = target.model_dump(mode="json")
+        assert dumped["collect_at_opening"] is True
+        assert "collect_at_opening" not in ditl.queue.targets[0].model_dump(mode="json")
+
+    def test_a_late_request_is_selected_at_once(self) -> None:
+        """Its lead has passed when the run begins: it is selected then."""
+        soon = self._timed(collect_at_opening=True, earliest_start=BEGIN + 30)
+        ditl = _run([LONG, soon], hours=5, step_size=self.STEP)
+        timed = self._entry(ditl)
+        assert _science_order(ditl)[0] == 13
+        assert timed.begin == BEGIN
+        assert timed.collection_begin == BEGIN + timed.slewtime
