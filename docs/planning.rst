@@ -1071,14 +1071,28 @@ request's window cannot be moved, so the group waits:
   group does not begin just after the window has closed.
 * The wait ends when the request has been observed or its window has closed.
 * Where time-bound windows keep closing within the time the group takes, the group
-  does not begin. Give such a group a ``window_start`` or a ``window_deadline``: a
-  group with a window of its own is not held, because its window says when it runs.
+  does not begin. Give such a group a ``window_start``, a ``window_deadline`` or a
+  ``start_deadline``: a group with a window of its own is not held, because its
+  window says when it runs.
 * A group that has begun is not interrupted; the rule applies to its first
   observation only.
 * A group under way does not wait for a request it holds back. Dispatch keeps no
   time for such a request, so a member that is one whole visit is not passed over
   because the request's latest start falls inside it. The request is observed
   after the group if its window is still open.
+
+A group's ``window_deadline`` is the deadline of every member, so a group that has to
+begin by a given time and then run to its end cannot be written with it: the members
+that would begin after the deadline are not observed. ``start_deadline`` is the
+deadline for the group to begin. It is applied as a deadline of the first target in
+``members`` until that target has collected science (in a plan, until a snapshot of
+it has been placed). It does not bound the first member's later snapshots or any
+other member. Dispatch keeps time for the first member's start as it does for any
+request with a deadline, and once the first member has collected, no other science
+is selected until the group has finished. ``start_deadline`` is accepted for a
+consecutive group only, and it must not be before the group's ``window_start``. The
+long-range allocator and the upper bound of :mod:`conops.schedulers.bound` do not
+read ``start_deadline``; they apply ``window_start`` and ``window_deadline`` only.
 
 Dispatch applies the rule when it selects a target:
 

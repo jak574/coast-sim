@@ -2863,7 +2863,16 @@ class QueueDITL(DITLMixin, DITLStats):
             if isinstance(obsid, int) and not isinstance(obsid, bool)
             else None
         )
-        group_deadline = group.bounds[1] if group is not None else None
+        group_deadline = None
+        if group is not None and isinstance(obsid, int):
+            # The group has begun once its first member has collected, or
+            # is past the first step of a sequence visit.
+            begun = self._request_of(ppt).collected_seconds > 0 or (
+                self._sequence is not None
+                and self._sequence.index > 0
+                and obsid == self._sequence.parent.obsid
+            )
+            group_deadline = group.deadline_for(obsid, begun)
         if group_deadline is not None:
             deadline = (
                 group_deadline if deadline is None else min(deadline, group_deadline)
