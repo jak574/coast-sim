@@ -1340,12 +1340,29 @@ class TargetQueue:
                 + self._visit_overhead(target)
             )
 
+            # A target that collects at its opening has to be visible from
+            # the time its setup begins, which is after the slew that is
+            # begun now, and for its observation from the opening.
+            visible_from = utime
+            if (
+                start is not None
+                and self._collects_at_opening(target)
+                and start - timing.setup_seconds > utime
+            ):
+                visible_from = start - timing.setup_seconds
+                endtime = (
+                    start
+                    + snapshot_min_seconds(target)
+                    + timing.post_collection_seconds
+                    + self._visit_overhead(target)
+                )
+
             # If the end time exceeds ephemeris, clamp it
             if endtime > last_unix:
                 endtime = last_unix
 
             # Check if target is visible for full observation
-            visibility_window = target.visible(utime, endtime)
+            visibility_window = target.visible(visible_from, endtime)
             # Reservation and repoint cuts limit this snapshot, not the
             # target's last chance to observe. Score its physical visibility
             # window so identical dispatch and planned visits have one value.
