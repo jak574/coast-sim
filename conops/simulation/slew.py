@@ -581,15 +581,18 @@ class Slew(BaseModel):
         )
         limits = self.motion_limits
         # The settle depends on how far the slew moves the Sun in the body
-        # frame when a thermal settling table is configured. A test double's
-        # configuration has no table.
+        # frame when a thermal settling table is configured, or on the angle
+        # the slew rotates through where the table is written in slew
+        # angles. A test double's configuration has no table.
         acs = limits
         table = self._thermal_settling_table()
         self.sun_vector_change_deg = self.sun_vector_change() if table else 0.0
         if distance <= 0.0:
             self.settle_seconds = 0.0
         elif table:
-            self.settle_seconds = acs.settle_seconds(self.sun_vector_change_deg)
+            self.settle_seconds = acs.settle_seconds(
+                self.sun_vector_change_deg, distance
+            )
         elif isinstance(acs.settle_time, (int, float)):
             self.settle_seconds = float(acs.settle_time)
         else:
