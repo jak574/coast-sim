@@ -1448,7 +1448,8 @@ class PlanEntry(BaseModel):
         """The thermal settling table's settle for a slew between the
         attitudes at ``utime``; None where ``settle_time`` applies: without
         a table, or for an observation whose category skips the thermal
-        settle. Without the time or either roll, the table's longest."""
+        settle. Without either roll, the table's longest, and so without the
+        time where the table is written in changes of the Sun's direction."""
         acs = self.acs_config
         table = getattr(acs, "thermal_settling", None)
         if acs is None or not isinstance(table, list) or not table:
@@ -1460,13 +1461,15 @@ class PlanEntry(BaseModel):
             return None
         ephem = self.ephem
         startroll = start[2]
-        if (
-            utime is None
-            or ephem is None
-            or startroll is None
-            or startroll == -1.0
-            or end[2] == -1.0
-        ):
+        if startroll is None or startroll == -1.0 or end[2] == -1.0:
+            return acs.max_settle_seconds
+        if acs.settles_by_slew_angle:
+            # The table is read at the angle of the rotation, roll included.
+            angle, _ = quaternion_attitude_delta(
+                start[0], start[1], float(startroll), *end
+            )
+            return acs.settle_seconds(0.0, angle)
+        if utime is None or ephem is None:
             return acs.max_settle_seconds
         change = sun_vector_change_deg(
             ephem, utime, (start[0], start[1], float(startroll)), end

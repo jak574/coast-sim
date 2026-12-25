@@ -211,3 +211,86 @@ class TestPlanners:
         entries = [e for e in plan if e.obsid in (1, 2) and e.slewtime > 0]
         assert entries
         assert all(e.settle_seconds == 30.0 for e in entries)
+
+
+ANGLE_TABLE = [
+    ThermalSettlingStep(max_slew_angle_deg=10.0, settle_seconds=20.0),
+    ThermalSettlingStep(max_slew_angle_deg=45.0, settle_seconds=600.0),
+    ThermalSettlingStep(max_slew_angle_deg=180.0, settle_seconds=2100.0),
+]
+
+
+def _with_angle_table() -> MissionConfig:
+    config = _config(HOURS)
+    config.spacecraft_bus.attitude_control = _acs(ANGLE_TABLE)
+    return config
+
+
+class TestSlewAngleTable:
+    """A table written in slew angles: every estimate and every slew flown
+    takes the settle for the angle the spacecraft rotates through."""
+
+    def test_plan_entry_estimate(self) -> None:
+        config = _with_angle_table()
+        acs = config.spacecraft_bus.attitude_control
+        first, second = _targets(config)
+        # The rolls give the angle of the rotation; the time is not needed.
+        slewtime = second.calc_slewtime(first.ra, first.dec, 0.0)
+        assert slewtime == int(np.ceil(acs.motion_time(second.slewdist) + 2100.0))
+        near = Pointing(
+            ra=first.ra + 3.0, dec=first.dec, roll=0.0, obsid=3, exptime=1200
+        )
+        near.config, near.acs_config = config, acs
+        near.constraint = config.constraint
+        near.ephem = config.constraint.ephem
+        assert near.calc_slewtime(first.ra, first.dec, 0.0) == int(
+            np.ceil(acs.motion_time(near.slewdist) + 20.0)
+        )
+        # A roll of 90 degrees at one pointing is a 90 degree slew.
+        assert acs.settle_seconds(0.0, 90.0) == 2100.0
+        # Without the starting roll the angle is not known: the longest.
+        assert near.calc_slewtime(first.ra, first.dec) == int(
+            np.ceil(acs.motion_time(near.slewdist) + 2100.0)
+        )
+
+    def test_dispatch_slews_settle_for_their_angle(self) -> None:
+        config = _with_angle_table()
+        ditl = create_ditl(config, _targets(config), BEGIN, END)
+        assert isinstance(ditl, QueueDITL)
+        ditl.step_size = STEP
+        assert ditl.calc()
+        science = [e for e in ditl.plan if e.obsid in (1, 2) and e.slewtime > 0]
+        assert len(science) >= 2
+        acs = config.spacecraft_bus.attitude_control
+        for entry in science:
+            assert entry.settle_seconds == acs.settle_seconds(0.0, entry.slewdist)
+            assert entry.slewtime == int(
+                np.ceil(acs.motion_time(entry.slewdist) + entry.settle_seconds)
+            )
+        assert any(e.settle_seconds == 2100.0 for e in science)
+
+    def test_selection_estimate_uses_the_slew_angle(self) -> None:
+        config = _with_angle_table()
+        ditl = create_ditl(config, _targets(config), BEGIN, END)
+        assert isinstance(ditl, QueueDITL)
+        first, second = _targets(config)
+        acs = config.spacecraft_bus.attitude_control
+        ditl.acs.ra, ditl.acs.dec, ditl.acs.roll = first.ra, first.dec, 0.0
+        estimate = ditl._estimate_ppt_slew(second, T0 + HOUR)
+        assert estimate.slewtime == int(
+            np.ceil(
+                acs.motion_time(estimate.slewdist)
+                + acs.settle_seconds(0.0, estimate.slewdist)
+            )
+        )
+
+    def test_planned_entries_settle_for_their_angle(self) -> None:
+        config = _with_angle_table()
+        plan = PriorityScheduler(
+            config, _targets(config), BEGIN, END, step_size=STEP
+        ).schedule()
+        entries = [e for e in plan if e.obsid in (1, 2) and e.slewtime > 0]
+        assert entries
+        acs = config.spacecraft_bus.attitude_control
+        for entry in entries:
+            assert entry.settle_seconds == acs.settle_seconds(0.0, entry.slewdist)

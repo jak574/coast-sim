@@ -542,6 +542,27 @@ The :class:`~conops.config.AttitudeControlSystem` defines slew performance and p
   - A category with ``skip_thermal_settling`` takes ``settle_time`` (see
     `observation_categories`_).
   - Bounds on a slew's duration allow for the table's longest settle.
+
+  A table can instead be written against the angle of the slew itself, for a spacecraft
+  whose settle is specified by the size of the slew.
+  Each step of such a table gives ``max_slew_angle_deg`` in place of
+  ``max_sun_vector_change_deg``, and the table is read at the angle the spacecraft
+  rotates through during the slew, which includes any change of roll and is the sum of
+  the segments of a path that has a waypoint. A rotation about the Sun line leaves the
+  Sun's direction in the body frame unchanged, so it takes the first step's settle from
+  a table written in ``max_sun_vector_change_deg`` and the settle for its own angle
+  from a table written in ``max_slew_angle_deg``. All the steps of one table give the
+  same one of the two keys, and a table that mixes them is rejected. The points listed
+  above apply to both kinds of table, with one difference: an estimate made without the
+  time still reads a table written in slew angles at the slew's angle, and takes the
+  longest settle only when a roll is missing.
+
+  .. code-block:: yaml
+
+     thermal_settling:
+       - {max_slew_angle_deg: 10.0, settle_seconds: 60.0}
+       - {max_slew_angle_deg: 45.0, settle_seconds: 300.0}
+       - {max_slew_angle_deg: 180.0, settle_seconds: 900.0}
 * ``max_roll_from_optimum_deg`` (float, optional): The most that a roll requested by a
   target (``roll_deg`` or ``roll_offset_deg`` on the :class:`~conops.targets.Pointing`)
   may differ from the power-optimal roll, in degrees in either direction. A requested
@@ -2625,8 +2646,8 @@ Each :class:`~conops.config.ObservationCategory` also has:
   under :doc:`planning`)
 * ``skip_thermal_settling`` (bool, default ``False``): When ``True``, a slew into one
   of the category's observations settles for the ACS's ``settle_time``. Otherwise it
-  settles for the time the thermal settling table gives for the slew's Sun-vector
-  change (see ``thermal_settling`` under `spacecraft_bus`_). Set it for a category
+  settles for the time the thermal settling table gives for the slew (see
+  ``thermal_settling`` under `spacecraft_bus`_). Set it for a category
   that accepts degraded data, such as a Target of Opportunity
 
 .. code-block:: python
