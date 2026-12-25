@@ -43,6 +43,7 @@ from ..config.constraint import (
 )
 from ..config.data_storage import DataStorage, RecorderView
 from ..config.observation_groups import ObservationGroup
+from ..config.activity_attitude import ActivityAttitude
 from ..config.observation_timing import ObservationTiming
 from ..schedulers import ActivitySchedulingError, DispatchPolicy, SchedulingContext
 from ..schedulers.allocator import Allocation, LongRangeAllocator
@@ -2543,13 +2544,29 @@ class QueueDITL(DITLMixin, DITLStats):
             request = self._observed_request()
             if self._takes_no_dump(request):
                 return request
+        # Where the spacecraft still holds the attitude of the request it
+        # last slewed to, it is at the pointing of every target at that
+        # request's coordinates. An instrument mounted off the boresight
+        # puts the boresight elsewhere than the target's coordinates.
+        here = [(float(self.acs.ra), float(self.acs.dec))]
+        last = self._slewed_to
+        if last is not None:
+            held = last.target_body_attitude()
+            if (
+                angular_separation(self.acs.ra, self.acs.dec, held[0], held[1])
+                <= _SAME_POINTING_DEG
+            ):
+                here.append((float(last.ra), float(last.dec)))
         return next(
             (
                 target
                 for target in self.queue.targets
                 if self._takes_no_dump(target)
-                and angular_separation(self.acs.ra, self.acs.dec, target.ra, target.dec)
-                <= _SAME_POINTING_DEG
+                and any(
+                    angular_separation(ra, dec, target.ra, target.dec)
+                    <= _SAME_POINTING_DEG
+                    for ra, dec in here
+                )
             ),
             None,
         )
@@ -2825,15 +2842,17 @@ class QueueDITL(DITLMixin, DITLStats):
                 acs_mode=self.acs.acsmode,
             )
 
-    def _add_dump(self, begin: float) -> None:
+    def _add_dump(self, begin: float, attitude: ActivityAttitude | None = None) -> None:
         """Add a thruster dump due at ``begin`` to the activities, unless
-        one the simulation called for is still to fire."""
+        one the simulation called for is still to fire. ``attitude``: where
+        this dump fires, in place of the configured firing attitude."""
         if self._dump_called_for() is not None:
             return
         dump = self.config.spacecraft_bus.attitude_control.stored_momentum.thruster_dump
         assert dump is not None
         obsid = DESATURATION_OBSID + self._desaturations
-        fixed = dump.attitude.fixed_pointing
+        attitude = attitude or dump.attitude
+        fixed = attitude.fixed_pointing
         if fixed is not None and not self.acs.in_safe_mode:
             # A fixed firing attitude can be blocked when the dump is called
             # for, by the Earth's limb once an orbit for one. The firing
@@ -2878,7 +2897,7 @@ class QueueDITL(DITLMixin, DITLStats):
             duration_seconds=dump.duration_seconds,
             desaturation=True,
             obsid=obsid,
-            attitude=dump.attitude,
+            attitude=attitude,
         )
         self._desaturations += 1
         self._automatic_dumps.add(obsid)
@@ -3179,10 +3198,17 @@ class QueueDITL(DITLMixin, DITLStats):
         not begin now, and log ``reason``. Returns False."""
         ppt = self.ppt
         assert ppt is not None
+        attitude = self._dump_attitude_away(ppt)
         self.log.log_event(
             utime=utime,
             event_type="MOMENTUM",
-            description=reason + self._no_dump_pointing_note(observing=False),
+            description=reason
+            + (
+                f", at the attitude of {ppt.obsid}: no thruster dump is taken "
+                "at the pointing the spacecraft has"
+                if attitude is not None
+                else self._no_dump_pointing_note(observing=False)
+            ),
             obsid=ppt.obsid,
             acs_mode=self.acs.acsmode,
         )
@@ -3190,8 +3216,30 @@ class QueueDITL(DITLMixin, DITLStats):
         self.ppt = None
         self._ppt_unavailable = True
         # Activities are managed before the fetch at each step: due at the next.
-        self._add_dump(utime + self.step_size)
+        self._add_dump(utime + self.step_size, attitude)
         return False
+
+    def _dump_attitude_away(self, ppt: Pointing) -> ActivityAttitude | None:
+        """Where the dump before ``ppt`` fires in place of the attitude the
+        spacecraft has: the attitude of ``ppt``, where the spacecraft is at
+        a pointing whose category takes no dump (see
+        ``ObservationCategory.thruster_dumps_at_pointing``) and ``ppt`` is
+        at another pointing where one may be taken. None otherwise."""
+        here = self._no_dump_pointing(observing=False)
+        target = self._request_of(
+            self._sequence.parent if self._sequence is not None else ppt
+        )
+        if (
+            here is None
+            or self._takes_no_dump(target)
+            or angular_separation(here.ra, here.dec, target.ra, target.dec)
+            <= _SAME_POINTING_DEG
+        ):
+            return None
+        ra, dec, roll = ppt.target_body_attitude()
+        return ActivityAttitude(
+            kind="fixed", ra_deg=ra % 360.0, dec_deg=dec, roll_deg=roll % 360.0
+        )
 
     def _momentum_forecast_begin(self, utime: float) -> float:
         """Where a forecast from the wheels as they are starts: the tracker's
