@@ -881,6 +881,7 @@ class QueueDITL(DITLMixin, DITLStats):
         target.slew_rate_fraction = prepared.slew_rate_fraction
         target.collection_begin = prepared.collection_begin
         target.collection_end = prepared.collection_end
+        target.collection_pauses = prepared.collection_pauses
         target.merit = prepared.merit
         target.merit_breakdown = commitment.value
         commitment.slew.at = target
@@ -2998,7 +2999,12 @@ class QueueDITL(DITLMixin, DITLStats):
         run = self._sequence
         assert run is not None and self.ppt is not None
         step = run.sequence.steps[run.index]
-        complete = self.ppt.collected_seconds >= step.duration_seconds - self.step_size
+        # A pause for an antenna repoint is part of the step's duration.
+        complete = (
+            self.ppt.collected_seconds
+            + self.ppt.paused_seconds_between(self.ppt.begin, self.ppt.end)
+            >= step.duration_seconds - self.step_size
+        )
         run.advancing = True
         try:
             self._terminate_ppt(
@@ -3117,6 +3123,10 @@ class QueueDITL(DITLMixin, DITLStats):
         self._apply_slew_metadata(ppt, slew, update_end=True)
         ppt.end = end
         ppt.set_collection_window(timing)
+        if ppt.collection_begin is not None and ppt.collection_end is not None:
+            ppt.collection_pauses = self._repoint_pauses(
+                ppt, ppt.collection_begin, ppt.collection_end
+            )
         self.acs.slew_dists.append(slew.slewdist)
         self.log.log_event(
             utime=utime,
@@ -3500,6 +3510,11 @@ class QueueDITL(DITLMixin, DITLStats):
             entry.collection_end = max(
                 entry.collection_begin, min(entry.collection_end, cutoff, end_time)
             )
+            entry.collection_pauses = [
+                (start, min(stop, entry.collection_end))
+                for start, stop in entry.collection_pauses
+                if start < entry.collection_end
+            ]
         entry.end = end_time
         collection_time = self._science_collection_time(entry)
         if collection_time is None:
@@ -6701,9 +6716,19 @@ class QueueDITL(DITLMixin, DITLStats):
                 ),
             )
             return None
+        # A step of a sequence keeps its duration through a pause.
+        stretches = target.step is None
         proposed_end = min(
             deadline,
-            collection_start + timing.post_collection_seconds + request.requested,
+            collection_start
+            + timing.post_collection_seconds
+            + (
+                self._paused_collection_span(
+                    target, collection_start, request.requested, deadline
+                )
+                if stretches
+                else request.requested
+            ),
         )
         violation = self._check_locked_roll_window(
             slew_end,
@@ -6743,7 +6768,16 @@ class QueueDITL(DITLMixin, DITLStats):
             if fits < remaining:
                 remaining = max(0.0, floor(fits))
         target.end = min(
-            deadline, collection_start + timing.post_collection_seconds + remaining
+            deadline,
+            collection_start
+            + timing.post_collection_seconds
+            + (
+                self._paused_collection_span(
+                    target, collection_start, remaining, deadline
+                )
+                if stretches
+                else remaining
+            ),
         )
         if self.coverage is not None and self._antenna_repoints(target) == "forbidden":
             # The observation ends before the antenna next moves.
@@ -6755,9 +6789,15 @@ class QueueDITL(DITLMixin, DITLStats):
         target.collection_end = max(
             target.collection_begin, target.end - timing.post_collection_seconds
         )
-        if target.collection_end - target.collection_begin < snapshot_min_seconds(
-            target
-        ):
+        target.collection_pauses = self._repoint_pauses(
+            target, target.collection_begin, target.collection_end
+        )
+        collected = target.collection_end - target.collection_begin
+        if stretches:
+            collected -= target.paused_seconds_between(
+                target.collection_begin, target.collection_end
+            )
+        if collected < snapshot_min_seconds(target):
             return None
         return _ScienceWindow(
             deadline=deadline, requested=remaining, collection_begin=collection_start
