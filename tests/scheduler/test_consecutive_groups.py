@@ -163,6 +163,25 @@ class TestDispatch:
         held = ditl.queue.consecutive_holds(T0 + 4 * HOUR)
         assert "can no longer be observed" in held[2]
 
+    def test_the_group_waits_for_a_member_passed_over_in_one_selection(self) -> None:
+        """A member that cannot begin now is marked done for that selection
+        only. The members after it and the targets outside the group stay
+        held, as they are while it is not done."""
+        config = _config()
+        targets = _targets(config)
+        ditl = create_ditl(config, targets, BEGIN, END)
+        assert isinstance(ditl, QueueDITL)
+        by_obsid = {int(t.obsid): t for t in ditl.queue.targets}
+        by_obsid[3].done = True
+        waiting = ditl.queue.consecutive_holds(T0)
+        by_obsid[1].done = True
+        # Done for good, member 1 would let member 2 begin.
+        assert 2 not in ditl.queue.consecutive_holds(T0)
+        ditl.queue.passed_over.add(id(by_obsid[1]))
+        assert ditl.queue.consecutive_holds(T0) == waiting
+        assert "observes 1 first" in waiting[2]
+        assert "is under way" in waiting[FILLER]
+
     def test_a_target_of_opportunity_waits_for_the_group(self) -> None:
         config = _config()
         ditl = create_ditl(config, _targets(config, merits=(90, 90, 90)), BEGIN, END)

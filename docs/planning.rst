@@ -1244,7 +1244,8 @@ A group with ``consecutive`` set is observed as one run of requests:
   observation and its last.
 * Ground contacts, charging, thruster dumps and other scheduled activities may fall
   between two of the group's observations, and between two snapshots of one member.
-  Time in which the next member is not visible is left idle.
+  Time in which the next member is not visible, or cannot begin for another
+  reason such as a thruster dump it needs first, is left idle.
 * A member that is an observation sequence is still observed one whole visit at a
   time, with nothing inside the visit.
 

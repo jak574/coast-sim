@@ -325,6 +325,8 @@ class QueueDITL(DITLMixin, DITLStats):
         self._activity_started: float = 0.0
         self._activity_hold_begin: float = 0.0
         self._automatic_dumps: set[int] = set()
+        self._dumps_for_member: set[int] = set()
+        """Dumps a group's member needs before it begins: no group defers them."""
         # When safe mode was first on during the activity under way, and
         # whether it took the spacecraft from an attitude the activity asked for.
         self._activity_safe_mode: float | None = None
@@ -2183,6 +2185,7 @@ class QueueDITL(DITLMixin, DITLStats):
         fixed = activity.attitude.fixed_pointing
         if (
             activity.obsid in self._automatic_dumps
+            and activity.obsid not in self._dumps_for_member
             and not self.acs.in_safe_mode
             and self._group_deferring_dumps(utime) is not None
             and not self._wheels_at_capacity()
@@ -2984,6 +2987,14 @@ class QueueDITL(DITLMixin, DITLStats):
         self._ppt_unavailable = True
         # Activities are managed before the fetch at each step: due at the next.
         self._add_dump(utime + self.step_size)
+        called = self._dump_called_for()
+        if (
+            called is not None
+            and called.obsid is not None
+            and self._group_deferring_dumps(utime) is not None
+        ):
+            # The group's next member cannot begin without this dump.
+            self._dumps_for_member.add(called.obsid)
         return False
 
     def _momentum_forecast_begin(self, utime: float) -> float:
@@ -6925,6 +6936,7 @@ class QueueDITL(DITLMixin, DITLStats):
 
         was_done = rejected_ppt.done
         rejected_ppt.done = True
+        self._pass_over(rejected_ppt, True)
         self._forget_request_openings()
         self.ppt = None
 
@@ -6937,6 +6949,14 @@ class QueueDITL(DITLMixin, DITLStats):
             self._fetch_new_ppt(utime, ra, dec)
         finally:
             rejected_ppt.done = was_done
+            self._pass_over(rejected_ppt, False)
+
+    def _pass_over(self, target: Pointing, passed: bool) -> None:
+        """Tell the queue that ``target`` is marked done for this selection
+        only, or no longer is: a consecutive group keeps waiting for it."""
+        passed_over = getattr(self.queue, "passed_over", None)
+        if isinstance(passed_over, set):
+            (passed_over.add if passed else passed_over.discard)(id(target))
 
     def _fetch_new_ppt(
         self, utime: float, ra: float, dec: float, *, enqueue_slew: bool = True
@@ -6967,6 +6987,7 @@ class QueueDITL(DITLMixin, DITLStats):
             temporary_rejections = self._temporary_rejected_ppts or []
             for rejected_ppt, was_done in temporary_rejections:
                 rejected_ppt.done = was_done
+                self._pass_over(rejected_ppt, False)
             self._temporary_rejected_ppts = None
             self._retry_ppt_fetch_requested = False
             self._forget_request_openings()
