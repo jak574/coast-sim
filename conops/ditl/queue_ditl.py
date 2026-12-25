@@ -339,6 +339,10 @@ class QueueDITL(DITLMixin, DITLStats):
         self._activity_waiting: ScheduledActivity | None = None
         """The activity due now that waits for the slew under way to end."""
         self._desaturations = 0
+        self._resume_after_dump: Pointing | None = None
+        """The observation a dump interrupted (see
+        ``thruster_dump.inside_interruptible``), offered alone at the next
+        selection."""
         self._dump_pending = False
         """A thruster dump called for at the planning level, to begin once the
         observation under way has ended and before another starts."""
@@ -2093,7 +2097,8 @@ class QueueDITL(DITLMixin, DITLStats):
             self._add_dump(self._dump_begin(utime))
             return
         if stored >= level and not self._dump_pending:
-            self._dump_pending = True
+            inside = self._dump_goes_inside(utime)
+            self._dump_pending = not inside
             reached = (
                 f"Fullest wheel at {stored / capacity:.1%} of its capacity "
                 f"has reached the planning level {level / capacity:.1%} "
@@ -2109,14 +2114,73 @@ class QueueDITL(DITLMixin, DITLStats):
                 event_type="MOMENTUM",
                 description=(
                     f"{reached}: thruster dump"
-                    + (f" after observation {obsid}" if obsid is not None else "")
+                    + (
+                        f" {'inside' if inside else 'after'} observation {obsid}"
+                        if obsid is not None
+                        else ""
+                    )
                 ),
                 obsid=obsid,
                 acs_mode=self.acs.acsmode,
             )
+            if inside:
+                assert self.ppt is not None
+                self._resume_after_dump = self._request_of(self.ppt)
+                self._add_dump(self._dump_begin(utime))
+                return
         if self._dump_pending and self.ppt is None:
             self._dump_pending = False
             self._add_dump(utime)
+
+    def _dump_goes_inside(self, utime: float) -> bool:
+        """Whether a dump called for at the planning level now begins inside
+        the observation under way, which is taken up again after it (see
+        ``thruster_dump.inside_interruptible``): the observation is a plain
+        one that is collecting, and its category is interruptible."""
+        dump = self.config.spacecraft_bus.attitude_control.stored_momentum.thruster_dump
+        ppt = self.ppt
+        return (
+            dump is not None
+            and dump.inside_interruptible
+            and ppt is not None
+            and ppt is not self.charging_ppt
+            and self._sequence is None
+            and ppt.collection_begin is not None
+            and ppt.collection_begin <= utime < ppt.end
+            and self.merit_model.category(ppt).interruptible
+        )
+
+    def _fetch_interrupted_ppt(self, utime: float, ra: float, dec: float) -> None:
+        """Offer the observation a dump interrupted, alone, to the selection
+        that follows the dump: every other target is held out of it, as for
+        a Target of Opportunity. Nothing is selected where the observation
+        is finished or is not admitted now."""
+        target, self._resume_after_dump = self._resume_after_dump, None
+        if target is None or target.done:
+            return
+        held_out = [
+            other
+            for other in self.queue.targets
+            if not other.done and other is not target
+        ]
+        for other in held_out:
+            other.done = True
+        try:
+            self._fetch_new_ppt(utime, ra, dec)
+        finally:
+            for other in held_out:
+                other.done = False
+        if self.ppt is not None:
+            self.log.log_event(
+                utime=utime,
+                event_type="MOMENTUM",
+                description=(
+                    f"Observation {target.obsid} taken up again after the "
+                    "thruster dump inside it"
+                ),
+                obsid=target.obsid,
+                acs_mode=self.acs.acsmode,
+            )
 
     def _add_dump(self, begin: float) -> None:
         """Add a thruster dump due at ``begin`` to the activities, unless
@@ -2258,7 +2322,36 @@ class QueueDITL(DITLMixin, DITLStats):
             if ppt.collection_begin is not None
             else slew_end
         )
-        if at_level <= collects:
+        dump = self.config.spacecraft_bus.attitude_control.stored_momentum.thruster_dump
+        assert dump is not None  # a planning level needs thrusters
+        if (
+            at_level > collects
+            and dump.before_observation
+            and self._forecast_momentum_with_dumps(
+                begin,
+                end,
+                attitude_at,
+                start_eci_n_m_s=self._momentum_forecast_state(attitude_at(begin))
+                * dump.residual_fraction,
+                slew=motions,
+                unloads=unloads,
+            ).norms.max()
+            < level
+        ):
+            reason = (
+                f"Stored momentum would reach the planning level {level:.3f} N m s "
+                f"during {name}: thruster dump first"
+            )
+        elif (
+            at_level > collects
+            and not visit
+            and dump.inside_interruptible
+            and self.merit_model.category(ppt).interruptible
+        ):
+            # The dump begins inside the observation where the level is
+            # reached, and the observation is taken up again after it.
+            return True
+        elif at_level <= collects:
             reached = (
                 f"Fullest wheel at {norms[0] / capacity:.1%} of its capacity "
                 f"reaches the planning level {level / capacity:.1%}"
@@ -4206,7 +4299,9 @@ class QueueDITL(DITLMixin, DITLStats):
             if self._gsp_activity_in_progress(utime):
                 self._ppt_unavailable = None
                 return
-            self._fetch_new_ppt(utime, ra, dec)
+            self._fetch_interrupted_ppt(utime, ra, dec)
+            if self.ppt is None:
+                self._fetch_new_ppt(utime, ra, dec)
             if self.ppt is None:
                 self._schedule_idle_recovery(utime)
 

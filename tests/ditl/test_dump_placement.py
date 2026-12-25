@@ -1,0 +1,168 @@
+"""Where dispatch places a thruster dump relative to an observation:
+before it, inside it, or after it."""
+
+import numpy as np
+import pytest
+
+from conops.common import ACSMode
+from conops.config import (
+    MissionConfig,
+    ObservationCategories,
+    ObservationCategory,
+    SchedulerMode,
+    StoredMomentumConfig,
+    ThrusterDumpConfig,
+)
+from conops.ditl import QueueDITL, create_ditl
+from conops.targets import Pointing
+
+from .test_momentum_dumps import BEGIN, END, STEP, _config
+
+CAPACITY = 1.0
+LEVEL = 0.5
+INTERVAL = 3600.0
+"""Seconds of build-up from empty wheels to the planning level."""
+
+
+def _run(
+    targets: list[tuple[int, float]], *, interruptible: bool = True, **dump: bool
+) -> tuple[QueueDITL, MissionConfig]:
+    """Dispatch over ``targets``, each an obsid and an exposure in seconds,
+    in order of obsid, with momentum that builds up at a fixed rate."""
+    config = _config()
+    # Without the Earth limb the target is visible throughout the run.
+    config.constraint.earth_constraint = None
+    config.spacecraft_bus.attitude_control.stored_momentum = StoredMomentumConfig(
+        linear_buildup_rate_n_m=LEVEL * CAPACITY / INTERVAL,
+        capacity_n_m_s=CAPACITY,
+        planning_level=LEVEL,
+        thruster_dump=ThrusterDumpConfig(duration_seconds=120.0, **dump),
+    )
+    config.observation_categories = ObservationCategories(
+        categories=[
+            ObservationCategory(
+                name="Science", obsid_min=1, obsid_max=100, interruptible=interruptible
+            )
+        ]
+    )
+    pointings = []
+    for obsid, seconds in targets:
+        target = Pointing(
+            config=config,
+            obsid=obsid,
+            name=f"Target {obsid}",
+            ra=80.0,
+            dec=-20.0,
+            merit=1000.0 - obsid,
+            ss_min=seconds,
+            ss_max=seconds,
+        )
+        target.exptime = seconds
+        pointings.append(target)
+    ditl = create_ditl(config, pointings, BEGIN, END)
+    assert isinstance(ditl, QueueDITL)
+    ditl.step_size = STEP
+    assert ditl.calc()
+    return ditl, config
+
+
+def _timeline(ditl: QueueDITL) -> list[tuple[str, float, float]]:
+    """What ran, in order: ``dump`` or the obsid, with its begin and end in
+    seconds from the run's start."""
+    start = BEGIN.timestamp()
+    return [
+        (
+            "dump" if entry.desaturation else str(entry.obsid),
+            float(entry.begin) - start,
+            float(entry.end) - start,
+        )
+        for entry in ditl.plan
+    ]
+
+
+def _norm(ditl: QueueDITL) -> np.ndarray:
+    return np.array(ditl.telemetry.housekeeping.stored_momentum_norm_n_m_s, dtype=float)
+
+
+def test_by_default_the_dump_follows_the_observation_that_reaches_the_level() -> None:
+    ditl, _ = _run([(1, 2400.0), (2, 2400.0)])
+    names = [name for name, _, _ in _timeline(ditl)]
+    assert names[:3] == ["1", "2", "dump"]
+    assert _norm(ditl).max() > LEVEL * CAPACITY
+
+
+def test_the_dump_goes_before_an_observation_that_would_reach_the_level() -> None:
+    ditl, _ = _run([(1, 2400.0), (2, 2400.0)], before_observation=True)
+    timeline = _timeline(ditl)
+    assert [name for name, _, _ in timeline[:3]] == ["1", "dump", "2"]
+    # The level is not reached while either observation runs.
+    norm = _norm(ditl)
+    second = timeline[2]
+    assert norm[: int(second[2] / STEP)].max() < LEVEL * CAPACITY
+
+
+def test_no_dump_goes_before_an_observation_longer_than_the_wheels_allow() -> None:
+    """A dump first does not keep the observation under the level, so it
+    runs as it does without the setting and the dump follows it."""
+    ditl, _ = _run([(1, 4800.0)], interruptible=False, before_observation=True)
+    timeline = _timeline(ditl)
+    assert [name for name, _, _ in timeline[:2]] == ["1", "dump"]
+    assert timeline[0][2] - timeline[0][1] >= 4800.0
+
+
+def test_a_dump_is_taken_inside_an_interruptible_observation() -> None:
+    ditl, _ = _run([(1, 6000.0), (2, 600.0)], inside_interruptible=True)
+    timeline = _timeline(ditl)
+    # The observation is taken up again after the dump, ahead of the other
+    # target, and no science is lost.
+    assert [name for name, _, _ in timeline[:4]] == ["1", "dump", "1", "2"]
+    assert timeline[1][1] == pytest.approx(INTERVAL, abs=6 * STEP)
+    collected = sum(float(e.exposure) for e in ditl.plan if e.obsid == 1)
+    assert collected == pytest.approx(6000.0, abs=2 * STEP)
+    modes = np.array(ditl.mode)
+    assert (modes == ACSMode.DESAT).sum() >= 1
+    assert _norm(ditl).max() < CAPACITY
+    assert any(
+        "taken up again after the thruster dump" in event.description
+        for event in ditl.log.events
+    )
+
+
+def test_a_dump_waits_for_an_observation_that_is_not_interruptible() -> None:
+    ditl, _ = _run(
+        [(1, 6000.0), (2, 600.0)], interruptible=False, inside_interruptible=True
+    )
+    timeline = _timeline(ditl)
+    assert [name for name, _, _ in timeline[:2]] == ["1", "dump"]
+    assert timeline[0][2] - timeline[0][1] >= 6000.0
+
+
+def test_both_settings_place_a_dump_before_a_fitting_observation_only() -> None:
+    ditl, _ = _run(
+        [(1, 2400.0), (2, 2400.0), (3, 4800.0)],
+        before_observation=True,
+        inside_interruptible=True,
+    )
+    names = [name for name, _, _ in _timeline(ditl)]
+    assert names[:3] == ["1", "dump", "2"]
+    # Target 3 is longer than the wheels allow: a dump goes before it only
+    # where the wheels hold something, and another inside it.
+    rest = names[3:]
+    assert rest.count("3") >= 2
+    assert rest[rest.index("3") + 1] == "dump"
+
+
+@pytest.mark.parametrize("mode", [SchedulerMode.PLANNED, SchedulerMode.ROLLING])
+@pytest.mark.parametrize("setting", ["before_observation", "inside_interruptible"])
+def test_a_planned_run_refuses_the_dispatch_settings(
+    mode: SchedulerMode, setting: str
+) -> None:
+    config = _config()
+    config.spacecraft_bus.attitude_control.stored_momentum = StoredMomentumConfig(
+        linear_buildup_rate_n_m=1e-4,
+        capacity_n_m_s=CAPACITY,
+        thruster_dump=ThrusterDumpConfig(**{setting: True}),
+    )
+    config.scheduler.mode = mode
+    with pytest.raises(ValueError, match="dispatch settings"):
+        create_ditl(config, [], BEGIN, END)
