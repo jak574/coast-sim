@@ -9,7 +9,14 @@ from pydantic import ValidationError
 
 from conops import QueueDITL, create_ditl
 from conops.common import ACSMode
-from conops.config import Instrument, InstrumentMode, MissionConfig, Payload
+from conops.config import (
+    BudgetStep,
+    Instrument,
+    InstrumentMode,
+    MissionConfig,
+    ObservationTiming,
+    Payload,
+)
 from conops.targets import Plan, Pointing, ScheduledActivity
 
 from .planning_scenario import BEGIN, HOUR, MIN, PATCH, T0, make_config, make_target
@@ -340,7 +347,10 @@ SETTLE = 5 * MIN
 
 
 def _during(
-    *during: str, activities: tuple[ScheduledActivity, ...] = (), **changes: object
+    *during: str,
+    activities: tuple[ScheduledActivity, ...] = (),
+    setup_steps: tuple[BudgetStep, ...] = (),
+    **changes: object,
 ) -> QueueDITL:
     """Three observations with the spectrograph, each reached by a slew that
     ends in a five-minute settling wait, and a calibration of the
@@ -348,6 +358,10 @@ def _during(
     taken beside these observations, since its own instrument observes."""
     config = _config()
     config.spacecraft_bus.attitude_control.settle_time = float(SETTLE)
+    if setup_steps:
+        config.payload.observation_timing = ObservationTiming(
+            setup_steps=list(setup_steps)
+        )
     calibration = _calibration(
         duration_seconds=3 * HOUR,
         data_gb=3.0,
@@ -404,7 +418,7 @@ class TestDuringSlewsSettlingWaitsAndDumps:
                 name="x", begin=T0, duration_seconds=600, parallel_during=("slew",)
             )
         with pytest.raises(ValidationError):
-            _calibration(parallel_during=("setup",))
+            _calibration(parallel_during=("cleanup",))
         for during in ("slew", "settle"):
             with pytest.raises(ValidationError, match="settled_seconds"):
                 _calibration(parallel_during=(during,), settled_seconds=60)
@@ -545,3 +559,115 @@ class TestDuringSlewsSettlingWaitsAndDumps:
         lamp = _lamp_steps(ditl)
         assert {mode for _, mode in lamp} == {"DESAT"}
         assert len(lamp) * 60 == stretch.end - stretch.begin
+
+
+ACQUIRE = BudgetStep(
+    name="acquire", duration_seconds=6 * MIN, instrument_modes={IMAGER: "SCIENCE"}
+)
+"""A setup step that uses the imager and leaves the spectrograph idle."""
+FOCUS = BudgetStep(
+    name="focus", duration_seconds=4 * MIN, instrument_modes={SPECTROGRAPH: "SCIENCE"}
+)
+"""A setup step that observes with the calibration's own instrument."""
+
+
+def _setups(ditl: QueueDITL) -> list[tuple[float, float]]:
+    """When the setup of each observation begins and when it collects."""
+    return [
+        (float(e.begin) + float(e.slewtime), float(e.collection_begin))  # type: ignore[arg-type]
+        for e in ditl.plan
+        if e.obstype.name == "AT"
+    ]
+
+
+def _step(time: float) -> float:
+    """The first simulation step at or after ``time``."""
+    return T0 + 60 * -((T0 - time) // 60)
+
+
+class TestDuringSetup:
+    def test_not_taken_in_a_setup_step_unless_it_says_so(self) -> None:
+        ditl = _during("slew", "settle", setup_steps=(ACQUIRE,))
+        setups = _setups(ditl)
+        assert all(collects - begin == 6 * MIN for begin, collects in setups)
+        for begin, end in _stretches(ditl):
+            assert not any(b < end and begin < c for b, c in setups)
+
+    def test_taken_in_a_setup_step_that_leaves_its_instrument_idle(self) -> None:
+        ditl = _during("setup", setup_steps=(ACQUIRE,))
+        setups, stretches = _setups(ditl), _stretches(ditl)
+        assert len(stretches) == len(setups) >= 2
+        assert sorted(stretches) == sorted((_step(b), c) for b, c in setups)
+        hosts = [e for e in ditl.plan if e.parallel_activities]
+        for host in hosts:
+            (stretch,) = host.parallel_activities
+            assert stretch.instrument_modes == {SPECTROGRAPH: "lamp"}
+            assert stretch.end == float(host.collection_begin)  # type: ignore[arg-type]
+        # The spectrograph's lamp is on beside the step's own mode, and the
+        # activity's share of its data is stored.
+        hk = ditl.telemetry.housekeeping
+        lamp = [m for m in hk.instrument_modes if m and m[SPECTROGRAPH] == "lamp"]
+        assert len(lamp) == sum(-((b - e) // 60) for b, e in stretches)
+        assert all(m[IMAGER] == "SCIENCE" for m in lamp)
+        assert {mode for _, mode in _lamp_steps(ditl)} == {"SCIENCE"}
+        assert sum(
+            s.data_gb for e in hosts for s in e.parallel_activities
+        ) == pytest.approx(3.0 * _taken(ditl) / (3 * HOUR))
+        (left,) = ditl.untaken_activities
+        assert left.duration_seconds == pytest.approx(3 * HOUR - _taken(ditl))
+
+    def test_the_payload_draws_the_activitys_power_in_the_setup(self) -> None:
+        plain = _during(setup_steps=(ACQUIRE,))
+        ditl = _during("setup", setup_steps=(ACQUIRE,))
+        lamp = {t for t, _ in _lamp_steps(ditl)}
+        assert lamp
+        power = lambda d: dict(  # noqa: E731
+            zip(
+                (s.timestamp() for s in d.telemetry.housekeeping.timestamp),
+                d.telemetry.housekeeping.power_payload,
+                strict=True,
+            )
+        )
+        with_lamp, without = power(ditl), power(plain)
+        for t in with_lamp:
+            extra = LAMP_W - IDLE_W if t in lamp else 0.0
+            assert with_lamp[t] == pytest.approx(without[t] + extra)
+
+    def test_not_taken_in_a_setup_step_that_observes_with_its_instrument(
+        self,
+    ) -> None:
+        assert _during("setup", setup_steps=(FOCUS,)).parallel_activities == []
+        # Of two steps, only the one that leaves the instrument idle is used.
+        ditl = _during("setup", setup_steps=(FOCUS, ACQUIRE))
+        setups = _setups(ditl)
+        assert sorted(_stretches(ditl)) == sorted(
+            (_step(c - 6 * MIN), c) for _, c in setups
+        )
+        # A stretch ends where a step that observes with it begins.
+        ditl = _during("setup", setup_steps=(ACQUIRE, FOCUS))
+        assert sorted(_stretches(ditl)) == sorted(
+            (_step(b), b + 6 * MIN) for b, _ in _setups(ditl)
+        )
+
+    def test_a_setup_without_modes_has_the_observations_own(self) -> None:
+        """A setup step that names no modes keeps the observation's, in
+        which the spectrograph observes."""
+        step = BudgetStep(name="wait", duration_seconds=6 * MIN)
+        assert _during("setup", setup_steps=(step,)).parallel_activities == []
+
+    def test_taken_in_the_settling_wait_and_then_in_the_setup(self) -> None:
+        """A step of the run that is under way when the settling wait ends
+        is cut there, and the activity goes on at the next step."""
+        ditl = _during("settle", "setup", setup_steps=(ACQUIRE,))
+        expected = []
+        for _, stopped, done in _slews(ditl):
+            expected += [(_step(stopped), done), (_step(done), done + 6 * MIN)]
+        assert sorted(_stretches(ditl)) == sorted(expected)
+
+    def test_the_settled_condition_applies_in_a_setup(self) -> None:
+        ditl = _during(
+            "setup", setup_steps=(ACQUIRE,), settled_seconds=SETTLE + 2 * MIN
+        )
+        assert sorted(_stretches(ditl)) == sorted(
+            (_step(done + 2 * MIN), done + 6 * MIN) for _, _, done in _slews(ditl)
+        )

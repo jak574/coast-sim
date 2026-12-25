@@ -129,14 +129,14 @@ class _ParallelSpan(NamedTuple):
     """A time without a collecting observation in which a parallel activity
     may be taken (``ScheduledActivity.parallel_during``)."""
 
-    kind: Literal["slew", "settle", "dump"]
+    kind: Literal["slew", "settle", "setup", "dump"]
     host: Pointing | ScheduledActivity
-    """The observation slewed to, or the thruster dump."""
+    """The observation slewed to or set up for, or the thruster dump."""
     stopped: float
     """When a slew stops moving and its settling wait begins."""
     end: float
     modes: dict[str, str]
-    """The instrument modes the slew or the dump names."""
+    """The instrument modes the slew, the setup step or the dump names."""
     stretches: list[ParallelActivity]
     """Where the stretches taken are recorded."""
 
@@ -1477,19 +1477,43 @@ class QueueDITL(DITLMixin, DITLStats):
                     utime,
                     # A slew's stretch runs on through the settling wait
                     # where the activity may be taken in both.
-                    until=span.end
+                    until=self._setup_until(span.host, name, utime)
+                    if span.kind == "setup"
+                    else span.end
                     if span.kind != "slew" or "settle" in activity.parallel_during
                     else span.stopped,
                     stretches=span.stretches,
                 )
             return
 
+    def _setup_until(
+        self, host: Pointing | ScheduledActivity, instrument: str, utime: float
+    ) -> float:
+        """How far a stretch taken at ``utime`` in the setup of ``host`` may
+        run: to the start of the next setup step that puts ``instrument``
+        in an observing mode, or to the start of collection."""
+        assert isinstance(host, Pointing) and host.collection_begin is not None
+        collects = float(host.collection_begin)
+        timing = host.step_timing or host.observation_timing
+        edge = collects - timing.setup_seconds
+        for step in timing.setup_steps:
+            mode = host.instrument_modes_at(edge).get(instrument)
+            if (
+                edge > utime
+                and mode is not None
+                and self.config.payload.observes_in(instrument, mode)
+            ):
+                return edge
+            edge += step.duration_seconds
+        return collects
+
     def _parallel_span_at(self, utime: float, mode: ACSMode) -> _ParallelSpan | None:
         """The time without a collecting observation that ``utime`` is in,
         for an activity that may be taken there (``ScheduledActivity.
         parallel_during``): the slew into an observation, the settling wait
-        that ends the slew, or a thruster dump activity that is firing.
-        None at any other time, and in safe mode."""
+        that ends the slew, the observation's setup time before it collects,
+        or a thruster dump activity that is firing. None at any other time,
+        and in safe mode."""
         if self.acs.in_safe_mode:
             return None
         active = self._active_activity
@@ -1509,10 +1533,20 @@ class QueueDITL(DITLMixin, DITLStats):
                 stretches=self._dump_stretches,
             )
         ppt = self.ppt
-        if ppt is None or mode != ACSMode.SLEWING or ppt == self.charging_ppt:
+        if ppt is None or ppt == self.charging_ppt:
             return None
         end = float(ppt.begin) + float(ppt.slewtime or 0.0)
-        if not float(ppt.begin) <= utime < end:
+        collects = ppt.collection_begin
+        if mode == ACSMode.SCIENCE and collects is not None and end <= utime < collects:
+            return _ParallelSpan(
+                kind="setup",
+                host=ppt,
+                stopped=float(collects),
+                end=float(collects),
+                modes=ppt.instrument_modes_at(utime),
+                stretches=ppt.parallel_activities,
+            )
+        if mode != ACSMode.SLEWING or not float(ppt.begin) <= utime < end:
             return None
         stopped = end - float(getattr(ppt, "settle_seconds", 0.0) or 0.0)
         return _ParallelSpan(

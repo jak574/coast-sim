@@ -808,8 +808,9 @@ a parallel-only activity, because the run that follows such a plan takes nothing
 beside its observations.
 
 A parallel activity is taken only while an observation collects, so the time the
-spacecraft spends slewing, waiting to settle and firing thrusters is not used for
-it. ``parallel_during`` names which of those times the activity may also use::
+spacecraft spends slewing, waiting to settle, setting up an observation and firing
+thrusters is not used for it. ``parallel_during`` names which of those times the
+activity may also use::
 
     ScheduledActivity(
         name="Dark frames",
@@ -822,22 +823,38 @@ it. ``parallel_during`` names which of those times the activity may also use::
     )
 
 ``"slew"`` is the time the spacecraft turns toward an observation, ``"settle"`` is
-the settling wait that ends that slew (``PlanEntry.settle_seconds``), and
-``"dump"`` is the time a thruster dump activity fires. Dispatch takes the activity
-in those times under the same conditions as beside an observation: from
-``parallel_lead_seconds`` before its start, and only where the slew or the dump
-does not put ``for_instrument`` in an observing mode. For the time taken,
-``for_instrument`` is in the activity's mode in place of the mode it would have
-had (see ``slew_instrument_modes`` for the modes during a slew), the payload draws
-that mode's power, and the activity's share of its data goes on the recorder. A
-stretch taken in a slew or its settling wait is recorded on the plan entry of the
-observation slewed to, and a stretch taken in a dump on the dump's plan entry, in
-``PlanEntry.parallel_activities``. An activity that may be taken in both the slew
-and the settling wait continues from one into the other. Only the slew into an
-observation counts; a slew to a charging attitude, to a ground contact or to an
-activity's own attitude is not used. An activity with ``settled_seconds`` cannot
-name ``"slew"`` or ``"settle"``, and for ``"dump"`` the settled condition applies
-as it does beside an observation.
+the settling wait that ends that slew (``PlanEntry.settle_seconds``), ``"setup"``
+is the observation's setup time, from the end of the settling wait until
+collection begins, and ``"dump"`` is the time a thruster dump activity fires.
+Dispatch takes the activity in those times under the same conditions as beside an
+observation: from ``parallel_lead_seconds`` before its start, and only where the
+slew, the setup or the dump does not put ``for_instrument`` in an observing mode.
+For the time taken, ``for_instrument`` is in the activity's mode in place of the
+mode it would have had (see ``slew_instrument_modes`` for the modes during a
+slew), the payload draws that mode's power, and the activity's share of its data
+goes on the recorder. A stretch taken in a slew, its settling wait or the setup is
+recorded on the plan entry of the observation slewed to, and a stretch taken in a
+dump on the dump's plan entry, in ``PlanEntry.parallel_activities``. An activity
+that may be taken in both the slew and the settling wait continues from one into
+the other. Only the slew into an observation counts; a slew to a charging
+attitude, to a ground contact or to an activity's own attitude is not used. An
+activity with ``settled_seconds`` cannot name ``"slew"`` or ``"settle"``, and for
+``"setup"`` and ``"dump"`` the settled condition applies as it does beside an
+observation.
+
+The setup time is the observation's ``setup_seconds`` (see
+:class:`~conops.config.ObservationTiming`), which may be given as
+``setup_steps``, for example a guide-star acquisition before collection begins.
+The modes that decide whether the activity is taken are those of the setup step
+under way: the modes the step names, or the observation's own modes where the
+step names none or the setup is not given as steps. An activity is therefore
+taken in an acquisition step that names only the guiding instrument, and is not
+taken in a step that puts ``for_instrument`` in an observing mode. A stretch ends
+where such a step begins. Dispatch looks for a stretch at each simulation step,
+so a stretch begins at the first simulation step inside the setup time, and an
+activity that names both ``"settle"`` and ``"setup"`` has two stretches with up
+to one simulation step between them. Cleanup steps are not among the times an
+activity may name.
 
 A thruster dump that is a step of an observation sequence (``momentum_dump``) is a
 step of the observation, so a parallel activity is taken beside it without
