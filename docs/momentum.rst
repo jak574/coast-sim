@@ -549,7 +549,10 @@ spacecraft has when the dump begins, which is the default
 ``thruster_dump.attitude``. Such a dump is at the pointing of a target when it
 begins during an observation of the target, counted from the start of the slew to
 it, or while the boresight is within 0.001° of the target's right ascension and
-declination. Dispatch tests the boresight against every queued target of the
+declination. An instrument mounted off the boresight puts the boresight away
+from its target's coordinates, so while the spacecraft holds the attitude of the
+request it last slewed to, that request's coordinates are tested as well.
+Dispatch tests against every queued target of the
 category, so the rule covers the time before an observation that follows another
 at the same pointing, and the time after an observation until the spacecraft
 slews away. A step of an observation sequence that points away from its target is
@@ -582,6 +585,12 @@ reaches the capacity, and the same forecast started from what a dump would leave
 in the wheels does not, dispatch takes the dump before the slew to the selected
 observation. A group with ``momentum_dumps_inside`` set to false does not hold
 this dump back.
+
+A dump that an observation needs before it begins, called for while the
+spacecraft is at such a pointing, fires at the attitude of that observation where
+the observation is at another pointing and its category takes dumps there. The
+spacecraft slews to that attitude, fires, and the observation is selected after
+the dump. The log entry of the dump says "at the attitude of" the observation.
 
 Where a dump before the slew does not keep the forecast under the capacity,
 dispatch logs that and admits the observation as it does without the setting. A

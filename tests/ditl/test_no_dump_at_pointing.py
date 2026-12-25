@@ -13,6 +13,7 @@ from conops.config import (
     ObservationGroups,
     SchedulerMode,
     StoredMomentumConfig,
+    Telescope,
     ThrusterDumpConfig,
 )
 from conops.ditl import QueueDITL, create_ditl
@@ -38,13 +39,23 @@ def _run(
     *,
     quiet: bool = True,
     group: list[int] | None = None,
+    off_axis: bool = False,
     **dump: object,
 ) -> QueueDITL:
     """Dispatch over ``targets``, each an obsid, an exposure in seconds and a
     right ascension, in the order given, with momentum that builds up at a
     fixed rate. Obsids from ``QUIET`` up are of a category that, with
-    ``quiet``, takes no dump at its pointing."""
+    ``quiet``, takes no dump at its pointing. With ``off_axis`` the instrument
+    is a telescope mounted five degrees off the spacecraft's boresight."""
     config = _config()
+    if off_axis:
+        tilt = np.radians(5.0)
+        config.payload.instruments = [
+            Telescope(
+                name=config.payload.instruments[0].name,
+                boresight=(float(np.cos(tilt)), float(np.sin(tilt)), 0.0),
+            )
+        ]
     # Without the Earth limb every target is visible throughout the run.
     config.constraint.earth_constraint = None
     config.spacecraft_bus.attitude_control.stored_momentum = StoredMomentumConfig(
@@ -237,8 +248,9 @@ def test_a_dump_at_the_capacity_is_taken_at_the_pointing_and_logged() -> None:
 
 def test_a_dump_first_that_nothing_prevents_is_logged_with_the_pointing() -> None:
     """The observation that follows does not fit within the capacity from
-    the wheels as the first observation leaves them."""
-    ditl = _run([(QUIET, 6000.0, FIELD), (2, 2000.0, ELSEWHERE)])
+    the wheels as the first observation leaves them, and it is at the same
+    pointing, so the dump cannot fire anywhere else."""
+    ditl = _run([(QUIET, 6000.0, FIELD), (2, 2000.0, FIELD)])
     spans = _observations(ditl)
     first = _dumps(ditl)[0]
     assert first[1] == FIELD
@@ -274,3 +286,33 @@ def test_a_planned_run_refuses_the_setting(mode: SchedulerMode) -> None:
     config.scheduler.mode = mode
     with pytest.raises(ValueError, match="dispatch setting"):
         create_ditl(config, [], BEGIN, END)
+
+
+def test_the_pointing_is_found_for_an_instrument_mounted_off_the_boresight() -> None:
+    """The spacecraft's boresight is then not at the target's coordinates
+    while the target is observed, and the dump still waits for the slew away."""
+    targets = [(QUIET, 4000.0, FIELD), (2, 600.0, ELSEWHERE)]
+    default = _run(targets, quiet=False, off_axis=True)
+    assert _dumps(default)[0][0] < _observations(default)[2][0]
+    ditl = _run(targets, off_axis=True)
+    assert _dumps(ditl)[0][0] >= _observations(ditl)[2][1]
+
+
+def test_a_dump_needed_at_the_pointing_fires_at_the_next_attitude() -> None:
+    """The observation that follows would pass the capacity, so a dump goes
+    before it. The spacecraft is at a pointing that takes none, so it slews
+    to the next target first and the dump fires there."""
+    targets = [(QUIET, 5000.0, FIELD), (2, 5000.0, ELSEWHERE)]
+    default = _run(targets, quiet=False)
+    assert _dumps(default)[0][1] == FIELD
+    ditl = _run(targets)
+    spans = _observations(ditl)
+    first = _dumps(ditl)[0]
+    assert first[1] == ELSEWHERE
+    assert spans[QUIET][1] <= first[0] < spans[2][0]
+    norm = np.array(ditl.telemetry.housekeeping.stored_momentum_norm_n_m_s, float)
+    assert norm.max() < CAPACITY
+    assert any(
+        "thruster dump first, at the attitude of 2" in description
+        for description in _momentum_events(ditl)
+    )
