@@ -8,6 +8,7 @@ import rust_ephem
 from pydantic import BaseModel, ConfigDict
 
 from ..common import ACSMode, unixtime2date, whole_steps
+from ..common.ephemeris import sun_vector_change_deg
 from ..config import (
     AttitudeControlSystem,
     Constraint,
@@ -43,6 +44,10 @@ class TargetSlewEstimate(BaseModel):
 
     slewtime: float
     slewdist: float
+    sun_vector_change_deg: float = 0.0
+    """How far the slew moves the Sun's direction in the body frame, in
+    degrees, for ``sun_vector_change_weight``; zero where it was not
+    worked out."""
     slewpath: tuple[list[float], list[float]] | None = None
     instrument_roll: float | None = None
     spacecraft_attitude: tuple[float, float, float] | None = None
@@ -105,6 +110,7 @@ class TargetQueue:
         # Optional weight to penalize long slews when selecting next target
         self.slew_distance_weight = config.targets.slew_distance_weight
         self.slew_time_weight = config.targets.slew_time_weight
+        self.sun_vector_change_weight = config.targets.sun_vector_change_weight
         self.collection_time_weight = config.targets.collection_time_weight
         self.data_volume_weight = config.targets.data_volume_weight
         self.radiator_sun_exposure_weight = config.targets.radiator_sun_exposure_weight
@@ -477,6 +483,7 @@ class TargetQueue:
         return (
             self.slew_distance_weight >= 0.0
             and self.slew_time_weight >= 0.0
+            and self.sun_vector_change_weight >= 0.0
             and self.collection_time_weight >= 0.0
             and self.radiator_sun_exposure_weight >= 0.0
             and self.radiator_earth_exposure_weight >= 0.0
@@ -528,7 +535,10 @@ class TargetQueue:
         roll: float | None,
         slew_estimator: Callable[[Pointing], TargetSlewEstimate] | None,
         utime: float | None = None,
-    ) -> None:
+    ) -> float:
+        """Estimate the slew to ``target`` and return how far it moves the
+        Sun's direction in the body frame, in degrees: zero unless
+        ``sun_vector_change_weight`` is set or the estimator gives it."""
         if slew_estimator is None:
             assert self.acs_config is not None
             table = getattr(self.acs_config, "thermal_settling", None)
@@ -548,7 +558,16 @@ class TargetQueue:
                 target.slewtime = target.calc_slewtime(ra, dec)
             if issubclass(type(target), Pointing) and target.uses_mounted_attitude():
                 target.spacecraft_attitude = target.target_body_attitude()
-            return
+            if self.sun_vector_change_weight == 0.0:
+                return 0.0
+            end = target.target_body_attitude()
+            if roll is None or end[2] == -1.0 or utime is None or self.ephem is None:
+                raise ValueError(
+                    "sun_vector_change_weight needs the time, the starting roll "
+                    "and the target's roll, or a slew estimator that gives the "
+                    "change of the Sun's direction"
+                )
+            return sun_vector_change_deg(self.ephem, utime, (ra, dec, roll), end)
 
         estimate = slew_estimator(target)
         target.slewtime = scheduled_slew_time(estimate.slewtime)
@@ -558,6 +577,7 @@ class TargetQueue:
         target.spacecraft_attitude = estimate.spacecraft_attitude
         if estimate.slewpath is not None:
             target.slewpath = estimate.slewpath
+        return estimate.sun_vector_change_deg
 
     def _bounds(
         self, target: Pointing, utime: float
@@ -1169,6 +1189,7 @@ class TargetQueue:
         score_candidates = (
             self.slew_distance_weight != 0.0
             or self.slew_time_weight != 0.0
+            or self.sun_vector_change_weight != 0.0
             or self.collection_time_weight != 0.0
             or self.data_volume_weight != 0.0
             or self.radiator_sun_exposure_weight != 0.0
@@ -1246,7 +1267,7 @@ class TargetQueue:
             ):
                 continue
 
-            self._estimate_slew(
+            sun_change = self._estimate_slew(
                 target,
                 ra,
                 dec,
@@ -1443,6 +1464,9 @@ class TargetQueue:
                     update={
                         "slew_distance": -(self.slew_distance_weight * slewdist),
                         "slew_time": -(self.slew_time_weight * slew_minutes),
+                        "sun_vector_change": -(
+                            self.sun_vector_change_weight * sun_change
+                        ),
                         "collection": self.collection_time_weight * collection_minutes,
                         "radiator": radiator,
                         "data": -(self.data_volume_weight * data_gb),

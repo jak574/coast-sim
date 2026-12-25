@@ -19,6 +19,14 @@ class TargetConfig(ConfigModel):
             "in merit points per minute"
         ),
     )
+    sun_vector_change_weight: float = Field(
+        default=0.0,
+        description=(
+            "Weight to penalize the change of the Sun's direction in the body "
+            "frame that the slew to a candidate makes, during target "
+            "selection, in merit points per degree"
+        ),
+    )
     collection_time_weight: float = Field(
         default=0.0,
         description=(
