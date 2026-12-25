@@ -9,6 +9,8 @@ from conops.config import (
     MissionConfig,
     ObservationCategories,
     ObservationCategory,
+    ObservationGroup,
+    ObservationGroups,
     SchedulerMode,
     StoredMomentumConfig,
     ThrusterDumpConfig,
@@ -25,7 +27,11 @@ INTERVAL = 3600.0
 
 
 def _run(
-    targets: list[tuple[int, float]], *, interruptible: bool = True, **dump: bool
+    targets: list[tuple[int, float]],
+    *,
+    interruptible: bool = True,
+    group: ObservationGroup | None = None,
+    **dump: bool,
 ) -> tuple[QueueDITL, MissionConfig]:
     """Dispatch over ``targets``, each an obsid and an exposure in seconds,
     in order of obsid, with momentum that builds up at a fixed rate."""
@@ -45,6 +51,8 @@ def _run(
             )
         ]
     )
+    if group is not None:
+        config.observation_groups = ObservationGroups(groups=[group])
     pointings = []
     for obsid, seconds in targets:
         target = Pointing(
@@ -165,4 +173,61 @@ def test_a_planned_run_refuses_the_dispatch_settings(
     )
     config.scheduler.mode = mode
     with pytest.raises(ValueError, match="dispatch settings"):
+        create_ditl(config, [], BEGIN, END)
+
+
+def _group(members: list[int], **settings: bool) -> ObservationGroup:
+    return ObservationGroup(
+        name="campaign", members=members, consecutive=True, **settings
+    )
+
+
+def test_by_default_a_dump_falls_between_two_members_of_a_group() -> None:
+    ditl, _ = _run(
+        [(1, 1200.0), (2, 1500.0), (3, 1500.0), (4, 1500.0)], group=_group([2, 3, 4])
+    )
+    names = [name for name, _, _ in _timeline(ditl)]
+    assert names[:5] == ["1", "2", "3", "dump", "4"]
+
+
+def test_a_dump_waits_for_the_last_observation_of_a_group_that_takes_none() -> None:
+    """The group reaches the level even from empty wheels, so no dump goes
+    before it, and the dump called for inside it follows its last member."""
+    ditl, _ = _run(
+        [(1, 1200.0), (2, 1500.0), (3, 1500.0), (4, 1500.0)],
+        group=_group([2, 3, 4], momentum_dumps_inside=False),
+    )
+    names = [name for name, _, _ in _timeline(ditl)]
+    assert names[:5] == ["1", "2", "3", "4", "dump"]
+    assert _norm(ditl).max() < CAPACITY
+    assert any(
+        "thruster dump after group 'campaign'" in event.description
+        for event in ditl.log.events
+    )
+
+
+def test_a_dump_goes_before_a_group_that_takes_none_inside() -> None:
+    members = [(1, 1200.0), (2, 1500.0), (3, 1500.0)]
+    ditl, _ = _run(members, group=_group([2, 3]))
+    assert [name for name, _, _ in _timeline(ditl)][:4] == ["1", "2", "3", "dump"]
+    ditl, _ = _run(members, group=_group([2, 3], momentum_dumps_inside=False))
+    timeline = _timeline(ditl)
+    assert [name for name, _, _ in timeline[:4]] == ["1", "dump", "2", "3"]
+    # The level is not reached before the group's last observation ends.
+    assert _norm(ditl)[: int(timeline[3][2] / STEP)].max() < LEVEL * CAPACITY
+
+
+def test_only_a_consecutive_group_can_refuse_dumps() -> None:
+    with pytest.raises(ValueError, match="needs consecutive"):
+        ObservationGroup(name="field", members=[1, 2], momentum_dumps_inside=False)
+
+
+@pytest.mark.parametrize("mode", [SchedulerMode.PLANNED, SchedulerMode.ROLLING])
+def test_a_planned_run_refuses_a_group_that_takes_no_dump(mode: SchedulerMode) -> None:
+    config = _config()
+    config.observation_groups = ObservationGroups(
+        groups=[_group([1, 2], momentum_dumps_inside=False)]
+    )
+    config.scheduler.mode = mode
+    with pytest.raises(ValueError, match="dispatch setting"):
         create_ditl(config, [], BEGIN, END)

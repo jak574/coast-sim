@@ -504,6 +504,29 @@ Both settings apply to dispatch only. ``create_ditl`` raises an error for a
 planned or rolling run that sets either of them, because the planners place their
 dumps from their own forecast (see `Planners`_).
 
+A consecutive observation group (see :doc:`planning`) with
+``momentum_dumps_inside`` set to false keeps the dumps called for at the planning
+level out of the time between its first observation and its last. When the
+group's first observation is selected, dispatch forecasts the momentum over the
+time the group's members still take: their remaining science, their setup and
+cleanup, and the calibration steps of a member that is an observation sequence.
+This forecast holds the first observation's attitude throughout and leaves out
+the slews and the waits between members, so it is an estimate of what the group
+stores. Where it reaches the planning level, and the same forecast started from
+what a dump would leave in the wheels does not, the dump goes before the first
+observation. Once the group has collected science, a dump called for at the
+planning level waits until the group's last observation has ended, or until the
+group ends early at a member that can no longer be observed, and the group's
+observations are selected while the dump waits. A dump with a fixed firing
+attitude that was called for before the group began and has not yet fired waits
+in the same way. ``before_observation`` and ``inside_interruptible`` do not apply
+to the group's observations while the group is under way. The capacity still
+applies inside the group: a forecast that would reach the capacity during one of
+its observations is handled as described above for any observation, and a dump
+at the capacity is taken when the capacity is reached (see `At the capacity`_).
+The setting is for dispatch, and ``create_ditl`` raises an error for a planned or
+rolling run with such a group.
+
 At the capacity
 ^^^^^^^^^^^^^^^
 
