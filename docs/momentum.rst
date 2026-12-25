@@ -235,7 +235,9 @@ The settings below are under ``spacecraft_bus.attitude_control.stored_momentum``
   ``dec_deg`` and ``roll_deg`` (see `Dumps`_). The ``power_positive`` kind is
   rejected for a dump. ``before_observation`` and ``inside_interruptible`` (both
   false by default) let dispatch take a dump before an observation or inside one
-  instead of after it (see `Dispatch`_). A dump needs a capacity. None means the spacecraft has no
+  instead of after it, and ``before_every_slew`` (false by default) has dispatch
+  take a dump before each slew to a new target (see `Dispatch`_). A dump needs a
+  capacity. None means the spacecraft has no
   thrusters, and nothing empties the wheels. The telemetry shows the stored
   momentum as it grows, a planner logs where its forecast passes the capacity,
   and a planned simulation records a ``momentum_capacity`` event at the capacity
@@ -500,9 +502,21 @@ dump is taken inside it when the level is reached. An observation of a category
 that is not interruptible is handled as it is without the setting, and the dump
 follows it.
 
-Both settings apply to dispatch only. ``create_ditl`` raises an error for a
-planned or rolling run that sets either of them, because the planners place their
-dumps from their own forecast (see `Planners`_).
+With ``thruster_dump.before_every_slew`` set, dispatch takes a dump before each
+slew to an observation of a target other than the one it observed last, whatever
+the wheels hold. The dump is held at the attitude ``thruster_dump.attitude``
+gives, and the observation is selected again when the dump has ended. No second
+dump is taken where one has already ended since the last slew to an observation,
+for example a dump called for at the planning level after the observation before.
+A further snapshot of the target observed last gets no dump, and neither do the
+slews between the steps of a visit. A Target of Opportunity that interrupts an
+observation is slewed to without a dump. The dumps called for at the planning
+level and at the capacity are taken as they are without the setting.
+
+``before_observation``, ``inside_interruptible`` and ``before_every_slew`` apply
+to dispatch only. ``create_ditl`` raises an error for a planned or rolling run
+that sets any of them, because the planners place their dumps from their own
+forecast (see `Planners`_).
 
 A consecutive observation group (see :doc:`planning`) with
 ``momentum_dumps_inside`` set to false keeps the dumps called for at the planning
@@ -519,8 +533,9 @@ planning level waits until the group's last observation has ended, or until the
 group ends early at a member that can no longer be observed, and the group's
 observations are selected while the dump waits. A dump with a fixed firing
 attitude that was called for before the group began and has not yet fired waits
-in the same way. ``before_observation`` and ``inside_interruptible`` do not apply
-to the group's observations while the group is under way. The capacity still
+in the same way. ``before_observation``, ``inside_interruptible`` and
+``before_every_slew`` do not apply to the group's observations while the group is
+under way. The capacity still
 applies inside the group: a forecast that would reach the capacity during one of
 its observations is handled as described above for any observation, and a dump
 at the capacity is taken when the capacity is reached (see `At the capacity`_).

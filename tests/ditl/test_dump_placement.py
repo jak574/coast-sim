@@ -31,6 +31,7 @@ def _run(
     *,
     interruptible: bool = True,
     group: ObservationGroup | None = None,
+    snapshot: float | None = None,
     **dump: bool,
 ) -> tuple[QueueDITL, MissionConfig]:
     """Dispatch over ``targets``, each an obsid and an exposure in seconds,
@@ -62,8 +63,8 @@ def _run(
             ra=80.0,
             dec=-20.0,
             merit=1000.0 - obsid,
-            ss_min=seconds,
-            ss_max=seconds,
+            ss_min=snapshot or seconds,
+            ss_max=snapshot or seconds,
         )
         target.exptime = seconds
         pointings.append(target)
@@ -161,7 +162,9 @@ def test_both_settings_place_a_dump_before_a_fitting_observation_only() -> None:
 
 
 @pytest.mark.parametrize("mode", [SchedulerMode.PLANNED, SchedulerMode.ROLLING])
-@pytest.mark.parametrize("setting", ["before_observation", "inside_interruptible"])
+@pytest.mark.parametrize(
+    "setting", ["before_observation", "inside_interruptible", "before_every_slew"]
+)
 def test_a_planned_run_refuses_the_dispatch_settings(
     mode: SchedulerMode, setting: str
 ) -> None:
@@ -231,3 +234,38 @@ def test_a_planned_run_refuses_a_group_that_takes_no_dump(mode: SchedulerMode) -
     config.scheduler.mode = mode
     with pytest.raises(ValueError, match="dispatch setting"):
         create_ditl(config, [], BEGIN, END)
+
+
+def test_a_dump_goes_before_every_slew_to_a_new_target() -> None:
+    targets = [(1, 600.0), (2, 600.0), (3, 600.0)]
+    ditl, _ = _run(targets)
+    assert [name for name, _, _ in _timeline(ditl)][:3] == ["1", "2", "3"]
+    ditl, _ = _run(targets, before_every_slew=True)
+    timeline = _timeline(ditl)
+    assert [name for name, _, _ in timeline[:6]] == [
+        "dump",
+        "1",
+        "dump",
+        "2",
+        "dump",
+        "3",
+    ]
+    # Each dump is over before the slew that follows it begins.
+    for dump, observation in zip(timeline[0:6:2], timeline[1:6:2], strict=True):
+        assert dump[2] <= observation[1]
+
+
+def test_no_dump_goes_between_two_snapshots_of_one_target() -> None:
+    ditl, _ = _run([(1, 1200.0), (2, 600.0)], snapshot=600.0, before_every_slew=True)
+    names = [name for name, _, _ in _timeline(ditl)]
+    assert names[:5] == ["dump", "1", "1", "dump", "2"]
+
+
+def test_a_group_that_takes_no_dump_gets_none_before_its_slews() -> None:
+    ditl, _ = _run(
+        [(1, 600.0), (2, 600.0), (3, 600.0)],
+        group=_group([2, 3], momentum_dumps_inside=False),
+        before_every_slew=True,
+    )
+    names = [name for name, _, _ in _timeline(ditl)]
+    assert names[:5] == ["dump", "1", "dump", "2", "3"]
