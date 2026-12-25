@@ -148,6 +148,16 @@ class TOORequest(BaseModel):
             "trigger submits the ToO, in place of deadline"
         ),
     )
+    earliest_start_after_trigger_seconds: float | None = Field(
+        default=None,
+        ge=0.0,
+        exclude_if=lambda v: v is None,
+        description=(
+            "With a trigger, the request's earliest start as seconds after "
+            "the time the trigger submits the ToO, for a visit that follows "
+            "the trigger by a set time"
+        ),
+    )
     executed: bool = Field(default=False, exclude=True)
     """Run state: whether the ToO has been taken up. Not written to a file."""
     released: bool = Field(
@@ -215,6 +225,8 @@ class TOORequest(BaseModel):
         if self.trigger is None:
             if self.deadline_after_trigger_seconds is not None:
                 raise ValueError("deadline_after_trigger_seconds needs a trigger")
+            if self.earliest_start_after_trigger_seconds is not None:
+                raise ValueError("earliest_start_after_trigger_seconds needs a trigger")
             return self
         if self.released:
             # Its trigger set the submit time and the deadline in a run.
@@ -240,10 +252,13 @@ class TOORequest(BaseModel):
 
     def release(self, utime: float) -> None:
         """Submit the ToO at ``utime``, when its trigger first holds: its
-        ``submit_time`` is ``utime`` and a deadline given relative to the
-        trigger counts from it."""
+        ``submit_time`` is ``utime``, and a deadline and an earliest start
+        given relative to the trigger count from it."""
         self.released = True
         self.submit_time = utime
+        if self.earliest_start_after_trigger_seconds is not None:
+            start = utime + self.earliest_start_after_trigger_seconds
+            self.request.earliest_start = start  # type: ignore[attr-defined]
         if self.deadline_after_trigger_seconds is not None:
             self.deadline = utime + self.deadline_after_trigger_seconds
 
