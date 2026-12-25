@@ -451,7 +451,11 @@ Dispatch also looks ahead. Before it begins an observation, it forecasts the
 momentum over that observation, starting from the wheels as they are. A visit of
 an observation sequence (see :doc:`planning`) is forecast whole: every step at its
 own pointing, with the slews between the steps and the cleanup after the last.
-What dispatch does next depends on what the forecast reaches.
+A step with ``momentum_dump`` set unloads the wheels in the forecast when it ends,
+as it does when the visit runs, so a visit that stores more than the capacity over
+its whole length is admitted when the stretch before each dump step and the
+stretch after it each stay under the capacity. What dispatch does next depends on
+what the forecast reaches.
 
 * Where the forecast reaches the planning level before the observation would
   collect, the wheels are emptied first: the dump goes before the observation.
