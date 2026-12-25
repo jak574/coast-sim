@@ -269,3 +269,16 @@ def test_a_group_that_takes_no_dump_gets_none_before_its_slews() -> None:
     )
     names = [name for name, _, _ in _timeline(ditl)]
     assert names[:5] == ["dump", "1", "dump", "2", "3"]
+
+
+def test_a_dump_goes_before_a_member_the_wheels_cannot_take() -> None:
+    """The group's last member would pass the capacity from where the first
+    two leave the wheels, so the dump it needs fires inside the group, and
+    the target outside the group waits for the group to end."""
+    ditl, _ = _run(
+        [(2, 1500.0), (3, 1500.0), (4, 5000.0), (5, 600.0)],
+        group=_group([2, 3, 4], momentum_dumps_inside=False),
+    )
+    names = [name for name, _, _ in _timeline(ditl)]
+    assert names[:5] == ["2", "3", "dump", "4", "dump"]
+    assert _norm(ditl).max() < CAPACITY
