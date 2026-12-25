@@ -459,7 +459,8 @@ class QueueDITL(DITLMixin, DITLStats):
         choice does not depend on registration order. A TOO is a candidate to
         interrupt the observation in progress when:
 
-        1. It is active (``submit_time <= utime``) and not yet dispatched.
+        1. It is active (``submit_time <= utime``, and submitted by its
+           trigger if it has one) and not yet dispatched.
         2. It may interrupt (``interrupt``), and the current observation's
            category is ``interruptible``.
         3. Its deadline, if any, has not passed.
@@ -488,7 +489,7 @@ class QueueDITL(DITLMixin, DITLStats):
         """
         active: list[tuple[TOORequest, Pointing]] = []
         for too in self.too_register:
-            if too.submit_time > utime or too.executed:
+            if too.pending_trigger or too.submit_time > utime or too.executed:
                 continue
             target = self._too_target(too)
             if self.ppt is target or target.collected_seconds > 0:
@@ -1084,6 +1085,9 @@ class QueueDITL(DITLMixin, DITLStats):
                 ra, dec, roll, obsid = self.acs.pointing(utime)
                 self._sync_acs_slew_metadata()
                 mode = self.acs.get_mode(utime)
+
+            # Submit a ToO whose trigger holds at this step's attitude
+            self._release_triggered_toos(utime, ra, dec)
 
             # Handle spacecraft operations based on current mode
             self._handle_mode_operations(mode, utime, ra, dec)
