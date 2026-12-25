@@ -591,6 +591,13 @@ class PriorityScheduler:
         """The targets by obsid (see :meth:`_target_of`)."""
         self.activities = assign_obsids(activities)
         """Fixed-time activities to reserve, in time order."""
+        for activity in self.activities:
+            if activity.parallel_only:
+                raise ValueError(
+                    f"activity {activity.name!r} is parallel_only: it is taken "
+                    "beside observations while a run executes, by dispatch or "
+                    "a rolling run, and a plan cannot reserve it"
+                )
         self.dumps: list[ScheduledActivity] = []
         self.skipped_activities: list[ScheduledActivity] = []
         """Activities the plan does not reserve, the instrument each serves

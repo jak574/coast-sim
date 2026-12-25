@@ -146,6 +146,18 @@ class ScheduledActivity(BaseModel):
             "block. None: the activity is always a block of its own"
         ),
     )
+    parallel_only: bool = Field(
+        default=False,
+        description=(
+            "For a parallel activity: it is taken only beside observations "
+            "and never held as a block, so no observation is ended or passed "
+            "over for it. It may be taken from parallel_lead_seconds before "
+            "its start until the block would have ended at the latest (its "
+            "start plus slide_seconds plus its duration); what is not taken "
+            "by then is left undone. Dispatch and rolling runs apply it; a "
+            "plan built once ahead of the run does not accept it"
+        ),
+    )
     settled_seconds: float = Field(
         default=0.0,
         ge=0.0,
@@ -216,6 +228,8 @@ class ScheduledActivity(BaseModel):
                 "settled_seconds and settled_sun_vector_change_deg apply to a "
                 "parallel activity"
             )
+        elif self.parallel_only:
+            raise ValueError("parallel_only needs parallel_lead_seconds")
         if self.skip_if_unused_seconds is not None and (
             self.desaturation or self.safe_hold
         ):
@@ -238,6 +252,12 @@ class ScheduledActivity(BaseModel):
         if self.for_instrument is None:
             return {}
         return {self.for_instrument: self.instrument_modes[self.for_instrument]}
+
+    @property
+    def parallel_until(self) -> float:
+        """When a parallel-only activity can no longer be taken: the end of
+        the block it would have held from its latest start."""
+        return self.latest_start + self.duration_seconds
 
     @property
     def skippable(self) -> bool:
@@ -377,6 +397,7 @@ def periodic_activities(
     for_instrument: str | None = None,
     skip_if_unused_seconds: float | None = None,
     parallel_lead_seconds: float | None = None,
+    parallel_only: bool = False,
     settled_seconds: float = 0.0,
     settled_sun_vector_change_deg: float = 0.0,
 ) -> list[ScheduledActivity]:
@@ -384,8 +405,8 @@ def periodic_activities(
     each ``duration_seconds`` long, ``count`` of them or as many as begin by
     ``until``; the instrument modes, data, ``fixed``, ``slide_seconds`` and
     the skip rule (``for_instrument``, ``skip_if_unused_seconds``) and the
-    parallel rule (``parallel_lead_seconds`` and the settled condition) apply
-    to each. A campaign's twice-daily calibration is one call."""
+    parallel rule (``parallel_lead_seconds``, ``parallel_only`` and the
+    settled condition) apply to each. A campaign's twice-daily calibration is one call."""
     if interval_seconds <= 0.0:
         raise ValueError("interval_seconds must be positive")
     if (count is None) == (until is None):
@@ -411,6 +432,7 @@ def periodic_activities(
                 for_instrument=for_instrument,
                 skip_if_unused_seconds=skip_if_unused_seconds,
                 parallel_lead_seconds=parallel_lead_seconds,
+                parallel_only=parallel_only,
                 settled_seconds=settled_seconds,
                 settled_sun_vector_change_deg=settled_sun_vector_change_deg,
             )

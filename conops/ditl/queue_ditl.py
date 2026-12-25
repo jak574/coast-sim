@@ -312,7 +312,19 @@ class QueueDITL(DITLMixin, DITLStats):
         dump has no start it must keep, and waits for its firing attitude."""
         self._activity_slew: Slew | None = None
         self._activity_context: SchedulingContext | None = None
-        self._activities_left: list[ScheduledActivity] = list(self.activities)
+        self._activities_left: list[ScheduledActivity] = [
+            a for a in self.activities if not a.parallel_only
+        ]
+        self._parallel_only_left: list[ScheduledActivity] = [
+            a for a in self.activities if a.parallel_only
+        ]
+        """The activities taken only beside observations
+        (``ScheduledActivity.parallel_only``) and not yet done. They are
+        kept apart from the blocks, so nothing is ended, passed over or
+        delayed for them."""
+        self.untaken_activities: list[ScheduledActivity] = []
+        """What was left of each parallel-only activity when the time in
+        which it could be taken ended, in time order."""
         self.skipped_activities: list[ScheduledActivity] = []
         """Activities not held because the instrument each serves observed
         nothing around it (``ScheduledActivity.skip_if_unused_seconds``)."""
@@ -1261,6 +1273,8 @@ class QueueDITL(DITLMixin, DITLStats):
             elif new is not None:
                 kept.append(new)
         self._activities_left = kept
+        swapped = [new if a is old else a for a in self._parallel_only_left]
+        self._parallel_only_left = [a for a in swapped if a is not None]
         if self._activity_waiting is old:
             self._activity_waiting = new
 
@@ -1302,6 +1316,7 @@ class QueueDITL(DITLMixin, DITLStats):
         of it."""
         if not self._parallel_whole:
             return
+        self._drop_untaken_activities(utime)
         ppt = self.ppt
         if ppt is not None and ppt is not self._parallel_host:
             self._parallel_host = ppt
@@ -1319,9 +1334,9 @@ class QueueDITL(DITLMixin, DITLStats):
             return
         host_modes = host.instrument_modes_at(utime)
         payload = self.config.payload
-        for activity in self._activities_left:
+        for activity in (*self._parallel_only_left, *self._activities_left):
             if activity.parallel_from > utime:
-                break
+                continue
             name = activity.for_instrument
             if not activity.parallel or name is None or activity.obsid is None:
                 continue
@@ -1338,6 +1353,27 @@ class QueueDITL(DITLMixin, DITLStats):
                     continue
             self._take_parallel_step(activity, host, utime)
             return
+
+    def _drop_untaken_activities(self, utime: float) -> None:
+        """Stop offering each parallel-only activity whose time has ended,
+        and record what was left of it."""
+        for activity in list(self._parallel_only_left):
+            whole = self._parallel_whole.get(activity.obsid or 0, activity)
+            if utime < whole.parallel_until:
+                continue
+            self._replace_activity(activity, None)
+            self.untaken_activities.append(activity)
+            self.log.log_event(
+                utime=utime,
+                event_type="ACTIVITY",
+                description=(
+                    f"Scheduled activity {activity.name} not completed beside "
+                    f"observations: {activity.duration_seconds:.0f}s of "
+                    f"{whole.duration_seconds:.0f}s left undone"
+                ),
+                obsid=activity.obsid,
+                acs_mode=self.acs.acsmode,
+            )
 
     def _take_parallel_step(
         self, activity: ScheduledActivity, host: Pointing, utime: float
