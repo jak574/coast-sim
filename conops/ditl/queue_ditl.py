@@ -41,6 +41,7 @@ from ..config.constraint import (
     attitude_constraint_scope_label,
 )
 from ..config.data_storage import DataStorage, RecorderView
+from ..config.observation_groups import ObservationGroup
 from ..config.observation_timing import ObservationTiming
 from ..schedulers import ActivitySchedulingError, DispatchPolicy, SchedulingContext
 from ..schedulers.allocator import Allocation, LongRangeAllocator
@@ -1837,6 +1838,15 @@ class QueueDITL(DITLMixin, DITLStats):
         the run ends is left to the next plan."""
         fixed = activity.attitude.fixed_pointing
         if (
+            activity.obsid in self._automatic_dumps
+            and not self.acs.in_safe_mode
+            and self._group_deferring_dumps(utime) is not None
+            and not self._wheels_at_capacity()
+        ):
+            # Called for before the group began, and still to fire: it
+            # waits for the group's last observation, short of the capacity.
+            return True
+        if (
             activity.obsid not in self._automatic_dumps
             or fixed is None
             or self.acs.in_safe_mode
@@ -2096,8 +2106,13 @@ class QueueDITL(DITLMixin, DITLStats):
             self._dump_pending = False
             self._add_dump(self._dump_begin(utime))
             return
+        deferring = (
+            self._group_deferring_dumps(utime)
+            if stored >= level or self._dump_pending
+            else None
+        )
         if stored >= level and not self._dump_pending:
-            inside = self._dump_goes_inside(utime)
+            inside = deferring is None and self._dump_goes_inside(utime)
             self._dump_pending = not inside
             reached = (
                 f"Fullest wheel at {stored / capacity:.1%} of its capacity "
@@ -2115,7 +2130,9 @@ class QueueDITL(DITLMixin, DITLStats):
                 description=(
                     f"{reached}: thruster dump"
                     + (
-                        f" {'inside' if inside else 'after'} observation {obsid}"
+                        f" after group {deferring.name!r}"
+                        if deferring is not None
+                        else f" {'inside' if inside else 'after'} observation {obsid}"
                         if obsid is not None
                         else ""
                     )
@@ -2128,9 +2145,107 @@ class QueueDITL(DITLMixin, DITLStats):
                 self._resume_after_dump = self._request_of(self.ppt)
                 self._add_dump(self._dump_begin(utime))
                 return
-        if self._dump_pending and self.ppt is None:
+        if self._dump_pending and self.ppt is None and deferring is None:
             self._dump_pending = False
             self._add_dump(utime)
+
+    def _wheels_at_capacity(self) -> bool:
+        """Whether what the wheels hold has reached their capacity, without
+        recording it (see :meth:`_momentum_at_capacity`)."""
+        tracker = self._stored_momentum_tracker
+        capacity = self.config.spacecraft_bus.attitude_control.stored_momentum.total_capacity_n_m_s
+        return (
+            tracker is not None
+            and capacity is not None
+            and self._momentum_demand_n_m_s(tracker) >= capacity
+        )
+
+    def _group_deferring_dumps(self, utime: float) -> ObservationGroup | None:
+        """The consecutive group under way that takes no dump called for at
+        the planning level between its first observation and its last (see
+        ``ObservationGroup.momentum_dumps_inside``), if any. A group that
+        has ended early, at a member that can no longer be observed, defers
+        nothing."""
+        if all(
+            group.momentum_dumps_inside for group in self.merit_model.groups.consecutive
+        ):
+            return None
+        under_way = getattr(self.queue, "groups_under_way", None)
+        observable = getattr(self.queue, "_observable_later", None)
+        if not callable(under_way) or not callable(observable):
+            return None
+        return next(
+            (
+                group
+                for group, unfinished in under_way()
+                if not group.momentum_dumps_inside and observable(unfinished[0], utime)
+            ),
+            None,
+        )
+
+    def _dump_before_group(
+        self,
+        utime: float,
+        slew: Slew,
+        attitude_at: Callable[[float], tuple[float, float, float]],
+        motions: Sequence[Slew],
+        unloads: Sequence[float],
+    ) -> str | None:
+        """Why a dump goes before the observation just selected, where it is
+        the first of a consecutive group that takes no dump inside (see
+        ``ObservationGroup.momentum_dumps_inside``); None where none does.
+
+        The stored momentum is forecast from the wheels as they are over
+        the time the group's members still take, at the attitudes of the
+        observation selected and held there after it: the slews between
+        members and any wait between them are not counted. The dump goes
+        first where that forecast reaches the planning level and the same
+        forecast from the wheels as the dump leaves them does not."""
+        ppt = self.ppt
+        assert ppt is not None
+        request = self._sequence.parent if self._sequence is not None else ppt
+        group = self.merit_model.groups.group_of(int(self._request_of(request).obsid))
+        level = self._dump_level_n_m_s()
+        dump = self.config.spacecraft_bus.attitude_control.stored_momentum.thruster_dump
+        seconds = getattr(self.queue, "_member_seconds", None)
+        finished = getattr(self.queue, "_finished", None)
+        if (
+            group is None
+            or group.momentum_dumps_inside
+            or level is None
+            or dump is None
+            or not callable(seconds)
+            or not callable(finished)
+            or self._group_deferring_dumps(utime) is not None
+        ):
+            return None
+        members = [
+            target
+            for target in self.queue.targets
+            if int(target.obsid) in group.members and not finished(target)
+        ]
+        begin = self._momentum_forecast_begin(utime)
+        end = float(slew.slewend) + sum(float(seconds(target)) for target in members)
+        state = self._momentum_forecast_state(attitude_at(begin))
+
+        def peak(start: npt.NDArray[np.float64]) -> float:
+            norms = self._forecast_momentum_with_dumps(
+                begin,
+                end,
+                attitude_at,
+                start_eci_n_m_s=start,
+                slew=motions,
+                unloads=unloads,
+            ).norms
+            return float(norms.max()) if len(norms) else 0.0
+
+        if peak(state) < level or peak(state * dump.residual_fraction) >= level:
+            return None
+        return (
+            f"Stored momentum would reach the planning level {level:.3f} N m s "
+            f"during group {group.name!r}, which takes no dump inside: thruster "
+            "dump first"
+        )
 
     def _dump_goes_inside(self, utime: float) -> bool:
         """Whether a dump called for at the planning level now begins inside
@@ -2298,6 +2413,16 @@ class QueueDITL(DITLMixin, DITLStats):
             slew=motions,
             unloads=unloads,
         )
+        before_group = self._dump_before_group(
+            utime, slew, attitude_at, motions, unloads
+        )
+        if before_group is not None:
+            if self._dump_called_for() is not None:
+                # A dump is waiting for its firing attitude: the group is
+                # passed over until it has fired.
+                self._retry_fetch_without_current_ppt(utime, ra, dec)
+                return False
+            return self._dump_first(utime, before_group)
         if len(norms) == 0 or norms.max() < level:
             return True
         if self._dump_called_for() is not None:
@@ -2324,8 +2449,14 @@ class QueueDITL(DITLMixin, DITLStats):
         )
         dump = self.config.spacecraft_bus.attitude_control.stored_momentum.thruster_dump
         assert dump is not None  # a planning level needs thrusters
+        deferred = self._group_deferring_dumps(utime) is not None
+        if deferred and norms.max() < capacity:
+            # The group under way takes no dump inside: the one the level
+            # calls for waits for the group's last observation.
+            return True
         if (
-            at_level > collects
+            not deferred
+            and at_level > collects
             and dump.before_observation
             and self._forecast_momentum_with_dumps(
                 begin,
@@ -2343,7 +2474,8 @@ class QueueDITL(DITLMixin, DITLStats):
                 f"during {name}: thruster dump first"
             )
         elif (
-            at_level > collects
+            not deferred
+            and at_level > collects
             and not visit
             and dump.inside_interruptible
             and self.merit_model.category(ppt).interruptible
@@ -2458,6 +2590,13 @@ class QueueDITL(DITLMixin, DITLStats):
                 f"Stored momentum would reach the {capacity} N m s capacity during "
                 f"{name}: thruster dump first"
             )
+        return self._dump_first(utime, reason)
+
+    def _dump_first(self, utime: float, reason: str) -> bool:
+        """Call for a dump before the observation just selected, which does
+        not begin now, and log ``reason``. Returns False."""
+        ppt = self.ppt
+        assert ppt is not None
         self.log.log_event(
             utime=utime,
             event_type="MOMENTUM",
@@ -4293,7 +4432,9 @@ class QueueDITL(DITLMixin, DITLStats):
         if (
             self.ppt is None
             and self._active_activity is None
-            and not self._dump_pending
+            and (
+                not self._dump_pending or self._group_deferring_dumps(utime) is not None
+            )
             and self._activity_pending(utime) is None
         ):
             if self._gsp_activity_in_progress(utime):
