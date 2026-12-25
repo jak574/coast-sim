@@ -820,6 +820,56 @@ class TargetQueue:
         self._held_outside_group = frozenset(outside)
         return held
 
+    def order_holds(self) -> dict[int, str]:
+        """The targets that are not selected yet because a request they
+        follow (``observe_after``) has not been observed, each with the
+        reason. A request counts as observed once it has used its exposure
+        (see :meth:`_exposure_used`); one that is not in the queue has not
+        been observed."""
+        held: dict[int, str] = {}
+        queued: dict[int, Pointing] | None = None
+        for target in self.targets:
+            after = getattr(target, "observe_after", None)
+            # A test double's target follows nothing.
+            if not isinstance(after, list) or not after:
+                continue
+            if queued is None:
+                queued = {
+                    int(other.obsid): other
+                    for other in self.targets
+                    if isinstance(getattr(other, "obsid", None), (int, float))
+                }
+            for obsid in after:
+                first = queued.get(int(obsid))
+                if first is None:
+                    held[int(target.obsid)] = (
+                        f"{target.obsid} follows {obsid}, which is not in the queue"
+                    )
+                    break
+                if not self._exposure_used(first):
+                    held[int(target.obsid)] = (
+                        f"{target.obsid} follows {obsid}, which has not been observed"
+                    )
+                    break
+        return held
+
+    @staticmethod
+    def _exposure_used(target: Pointing) -> bool:
+        """Whether ``target`` has used its exposure: none is left, or less
+        than a visit of its sequence or its minimum snapshot. Read from the
+        exposure and not from ``done``, which dispatch also sets on a
+        target it holds out of one selection."""
+        left = getattr(target, "exptime", None)
+        if not isinstance(left, (int, float)):
+            return False
+        sequence = getattr(target, "sequence", None)
+        need = (
+            float(sequence.science_seconds)
+            if sequence is not None
+            else float(snapshot_min_seconds(target))
+        )
+        return left <= 0 or left < need
+
     def groups_under_way(self) -> list[tuple[ObservationGroup, list[Pointing]]]:
         """Each consecutive group that has begun and has members still to
         observe, with those members in order. No science of a target outside
@@ -1027,10 +1077,12 @@ class TargetQueue:
         # cannot be observed, and the group would stand idle.
         self.consecutive_holds(utime)
         held_outside = self._held_outside_group
+        # Nor is time kept for a request that follows one not yet observed.
+        follows = self.order_holds()
         for other in self.targets:
             if other.done or other.merit <= 0:
                 continue
-            if int(other.obsid) in held_outside:
+            if int(other.obsid) in held_outside or int(other.obsid) in follows:
                 continue
             # A request its budget has no room for is never selected, so no
             # time is kept for it either.
@@ -1219,7 +1271,7 @@ class TargetQueue:
             and not t.done
             and self._open_at(t, utime)
         ]
-        held = self.consecutive_holds(utime)
+        held = {**self.order_holds(), **self.consecutive_holds(utime)}
         if held:
             kept = [t for t in targets if int(t.obsid) not in held]
             if len(kept) < len(targets) and self.log is not None:

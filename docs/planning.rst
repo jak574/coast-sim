@@ -1347,6 +1347,54 @@ Thruster dumps are reserved as for any plan (see `Thruster momentum dumps`_): a 
 called for inside the group goes between two of its observations, and the pass that
 places the group again keeps the members already placed before the dump.
 
+An order between two requests
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+A request can follow other requests without being observed next to them.
+``observe_after`` on a :class:`~conops.targets.Pointing` lists the observation IDs
+of the requests it follows, as for a calibration star that is observed only after
+the long integration it calibrates. Dispatch does not select the request until every
+request it names has been observed. Other targets are selected by merit in the
+meantime, so other science can fall between the two, which a consecutive group does
+not allow.
+
+.. code-block:: python
+
+   faint = Pointing(
+       config=config, obsid=100, name="faint field", ra=40, dec=-10,
+       merit=60, ss_max=4 * 3600,
+   )
+   standard = Pointing(
+       config=config, obsid=101, name="calibration star", ra=75, dec=20,
+       merit=60, ss_max=300, observe_after=[100],
+   )
+
+A named request counts as observed once it has used its exposure: none is left, or
+less than its minimum snapshot, or less than one visit of its sequence. A request
+that has collected part of its exposure has not been observed yet, and a request
+with visit windows has been observed after the last of its visits.
+
+The follower stays ineligible for as long as a request it names has not been
+observed. If that request is never observed in the run, because its deadline passes
+or it is never visible, the follower is not observed either. The same holds for an
+observation ID that is not among the run's targets. A Target of Opportunity is among
+the targets from the time it is submitted. Dispatch logs the targets it holds back
+for this reason, with the request each one waits for.
+
+While the follower is held, dispatch keeps no time for it in the look-ahead for
+timed requests (see `Timed requests in dispatch`_), and a Target of Opportunity that
+follows an unobserved request does not interrupt the observation under way. The
+follower's own ``earliest_start``, ``deadline`` and visit windows apply as usual, so
+a follower whose deadline passes while it waits is not observed.
+
+``observe_after`` is honored by dispatch only. A planning scheduler raises an error
+when it is given a target that sets it, in a planned run and in rolling replanning.
+
+A member of a consecutive group that names a request outside its group can stop
+dispatch from selecting any target: once the group is under way it holds back the
+outside request, and the member waits for that request. The order inside a
+consecutive group is given by the group's ``members``.
+
 Time budgets
 ^^^^^^^^^^^^
 

@@ -702,6 +702,13 @@ class PriorityScheduler:
         """The stored momentum in inertial coordinates when the horizon
         starts; the configured initial momentum if None."""
         self.held = frozenset(int(obsid) for obsid in held)
+        for target in self.targets:
+            if getattr(target, "observe_after", None):
+                raise ValueError(
+                    f"target {target.obsid} follows other requests "
+                    "(observe_after), which the planning schedulers do not "
+                    "support; use dispatch"
+                )
         self.start_drive_state = start_drive_state
         """Where the solar-array drive is when the horizon starts; its
         configured initial state if None."""
