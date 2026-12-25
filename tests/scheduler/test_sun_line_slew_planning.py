@@ -18,10 +18,13 @@ from conops.common.vector import (
 from conops.config import MissionConfig
 from conops.config.acs import scheduled_slew_time
 from conops.ditl.queue_ditl import QueueDITL
+from conops.schedulers import PriorityScheduler
 from conops.schedulers.context import SchedulingContext
 from conops.simulation.slew import Slew, legs_seconds, sun_line_legs
 from conops.targets import Pointing
 
+from .momentum_scenario import BEGIN as MOMENTUM_BEGIN
+from .momentum_scenario import momentum_config
 from .planning_scenario import BEGIN, HOUR, T0, patch_targets, planner, replay
 from .planning_scenario import make_config as _config
 
@@ -205,3 +208,164 @@ class TestPlanners:
             acs.slew_time(*quaternion_attitude_delta(*start, *end))
         )
         assert slews[0, 0] == slews[1, 1] == 0
+
+
+def _passing(stop: bool = False, **kw: object) -> MissionConfig:
+    """Two-leg slews that pass the waypoint unless ``stop``, with an
+    acceleration low enough for the ramps to take tens of seconds."""
+    config = _two_leg(**kw)
+    acs = config.spacecraft_bus.attitude_control
+    acs.slew_acceleration = 0.02
+    acs.stop_at_slew_waypoint = stop
+    return config
+
+
+class TestWaypointPassedWithoutStopping:
+    def test_dispatch_flies_the_blended_slew_it_estimated(self) -> None:
+        config = _passing(open_sky=True)
+        ditl = create_ditl(config, _targets(config), BEGIN, END)
+        assert isinstance(ditl, QueueDITL)
+        ditl.step_size = STEP
+        start = (ditl.acs.ra, ditl.acs.dec, ditl.acs.roll)
+        for target in _targets(config):
+            estimate = ditl._estimate_ppt_slew(target, T0)
+            assert estimate.instrument_roll is not None
+            end = (target.ra, target.dec, estimate.instrument_roll)
+            utime = ditl._ppt_slew_execution_time(T0)
+            slew = _fresh_slew(config, start, end, utime)
+            stopped = _fresh_slew(_passing(stop=True, open_sky=True), start, end, utime)
+            assert len(slew._slew_segments) == 2
+            assert estimate.slewtime == slew.slewtime < stopped.slewtime
+
+        assert ditl.calc()
+        entry = next(e for e in ditl.plan if e.obsid in (1, 2))
+        first = ditl.telemetry.housekeeping[0]
+        assert first.timestamp.timestamp() == entry.begin
+        begin = (first.ra, first.dec, first.roll)
+        end = entry.spacecraft_attitude or (entry.ra, entry.dec, entry.roll)
+        slew = _fresh_slew(config, begin, end, entry.begin)
+        acs = config.spacecraft_bus.attitude_control
+        blend = slew.waypoint_blend(acs)
+        assert blend is not None
+        assert entry.slewtime == slew.slewtime
+        during = [
+            h
+            for h in ditl.telemetry.housekeeping
+            if entry.begin < h.timestamp.timestamp() < entry.begin + slew.slewtime
+        ]
+        assert len(during) >= 3
+        for sample in during:
+            assert (sample.ra, sample.dec, sample.roll) == pytest.approx(
+                slew.attitude(sample.timestamp.timestamp()), abs=1e-6
+            )
+
+    def test_context_and_cpsat_slew_table_time_the_blended_slew(self) -> None:
+        pytest.importorskip("ortools")
+        from conops.schedulers import CpSatScheduler
+        from conops.schedulers.cpsat_scheduler import _Task
+
+        config = _passing()
+        ctx = SchedulingContext(config, BEGIN, END)
+        start, end = (10.0, 20.0, 30.0), (200.0, -10.0, 120.0)
+        fresh = _fresh_slew(config, start, end, T0)
+        stopped = _fresh_slew(_passing(stop=True), start, end, T0)
+        assert fresh.waypoint_blend(config.spacecraft_bus.attitude_control) is not None
+        assert fresh.slewtime < stopped.slewtime
+        assert ctx.slew(start, end, T0).slewtime == fresh.slewtime
+        assert ctx.slew_seconds(start, end, T0) == fresh.slewtime
+        scheduler = CpSatScheduler(
+            config, patch_targets(config, 1), BEGIN, END, step_size=STEP
+        )
+        tasks = [
+            _Task(None, (start, start), (0, 0)),
+            _Task((1, 0.0), (end, end), (0, HOUR), collection=(300, 300)),
+        ]
+        assert scheduler._slews(tasks, T0)[0, 1] == fresh.slewtime
+
+    @pytest.mark.parametrize("kind", ["priority", "cpsat"])
+    def test_plan_executes_as_planned(self, kind: str) -> None:
+        planner_class, options = planner(kind)
+        config = _passing()
+        plan = planner_class(
+            config, patch_targets(config, 4), BEGIN, END, step_size=STEP, **options
+        ).schedule()
+        science = [e for e in plan if 100 <= e.obsid < 104]
+        assert len(science) >= 2
+        acs = config.spacecraft_bus.attitude_control
+        stopping = _passing(stop=True).spacecraft_bus.attitude_control
+        sun = sun_direction(config.constraint.ephem, T0)
+        shorter = 0
+        for before, after in zip(science, science[1:]):
+            out = before.spacecraft_attitude or (before.ra, before.dec, before.roll)
+            into = after.spacecraft_attitude or (after.ra, after.dec, after.roll)
+            legs = sun_line_legs(attitude_to_quat(*out), attitude_to_quat(*into), sun)
+            assert after.slewtime == pytest.approx(
+                scheduled_slew_time(legs_seconds(acs, legs)), abs=1
+            )
+            shorter += legs_seconds(acs, legs) < legs_seconds(stopping, legs) - 2
+        assert shorter >= 1
+        replay(config, plan, end=END)
+
+    def test_momentum_is_tracked_along_the_blended_slews(self) -> None:
+        """With the wheels' momentum tracked, each slew's body rate is
+        checked against the capacity along the blended profile, in
+        dispatch and in a plan that is then executed."""
+        capacity = 30.0
+        hours = timedelta(hours=3)
+
+        def config(stop: bool = False) -> MissionConfig:
+            config = momentum_config(capacity_n_m_s=capacity)
+            acs = config.spacecraft_bus.attitude_control
+            acs.slew_algorithm = SlewAlgorithm.SUN_LINE_TWO_LEG
+            acs.slew_acceleration = 0.02
+            acs.stop_at_slew_waypoint = stop
+            return config
+
+        def targets(config: MissionConfig) -> list[Pointing]:
+            sun_ra = float(config.constraint.ephem.sun_ra_deg[0])
+            offsets = [(90.0, 0.0), (150.0, 20.0), (110.0, -30.0), (170.0, -10.0)]
+            pointings = []
+            for index, (ra, dec) in enumerate(offsets):
+                target = Pointing(
+                    config=config,
+                    obsid=100 + index,
+                    name=f"T{index}",
+                    ra=(sun_ra + ra) % 360.0,
+                    dec=dec,
+                    merit=90.0 - index,
+                    ss_min=600,
+                    ss_max=1200,
+                )
+                target.exptime = 1200
+                pointings.append(target)
+            return pointings
+
+        slewtimes = {}
+        for stop in (True, False):
+            run_config = config(stop)
+            ditl = create_ditl(
+                run_config, targets(run_config), MOMENTUM_BEGIN, MOMENTUM_BEGIN + hours
+            )
+            ditl.step_size = STEP
+            assert ditl.calc()
+            slewtimes[stop] = [e.slewtime for e in ditl.plan if e.obsid >= 100]
+            loads = [
+                h.actuator_momentum_norm_n_m_s for h in ditl.telemetry.housekeeping
+            ]
+            assert 0.0 < max(loads) <= capacity
+        assert len(slewtimes[False]) >= 3
+        assert all(
+            passing < stopped
+            for passing, stopped in zip(slewtimes[False], slewtimes[True])
+        )
+
+        plan_config = config()
+        plan = PriorityScheduler(
+            plan_config,
+            targets(plan_config),
+            MOMENTUM_BEGIN,
+            MOMENTUM_BEGIN + hours,
+            step_size=STEP,
+        ).schedule()
+        assert len([e for e in plan if e.obsid >= 100]) >= 3
+        replay(plan_config, plan, begin=MOMENTUM_BEGIN, end=MOMENTUM_BEGIN + hours)
