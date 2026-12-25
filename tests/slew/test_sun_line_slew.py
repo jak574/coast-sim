@@ -297,6 +297,21 @@ class TestSlew:
             np.ceil(legs_seconds(acs, slew._slew_segments, slew.sun_vector_change_deg))
         )
 
+    def test_settle_from_a_table_in_slew_angles(self, ephem: TLEEphemeris) -> None:
+        # A table written in slew angles is read at the sum of the two legs.
+        table = [
+            ThermalSettlingStep(max_slew_angle_deg=100.0, settle_seconds=20.0),
+            ThermalSettlingStep(max_slew_angle_deg=180.0, settle_seconds=600.0),
+        ]
+        config = _config(ephem, thermal_settling=table)
+        acs = config.spacecraft_bus.attitude_control
+        slew = _slew(config, START, END)
+        assert slew.slewdist > 100.0
+        assert slew.settle_seconds == 600.0
+        assert slew.slewtime == int(
+            np.ceil(legs_seconds(acs, slew._slew_segments, slew.sun_vector_change_deg))
+        )
+
     def test_path_takes_the_sun_at_the_start_of_the_slew(
         self, ephem: TLEEphemeris
     ) -> None:

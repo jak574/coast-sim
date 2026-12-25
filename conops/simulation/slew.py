@@ -234,13 +234,14 @@ def legs_seconds(
     and settle once at the end, as :class:`Slew` times a path of several
     segments. The settle is the thermal settling table's when a Sun-vector
     change is given, else ``settle_time``; nothing for legs of no length."""
-    if sum(leg.distance_deg for leg in legs) <= 0.0:
+    distance = sum(leg.distance_deg for leg in legs)
+    if distance <= 0.0:
         return 0.0
     motion = sum(acs.motion_time(leg.distance_deg, leg.axis_body) for leg in legs)
     settle = (
         acs.settle_time
         if sun_vector_change_deg is None
-        else acs.settle_seconds(sun_vector_change_deg)
+        else acs.settle_seconds(sun_vector_change_deg, distance)
     )
     return float(motion + settle)
 
