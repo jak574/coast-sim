@@ -40,6 +40,7 @@ from ..targets import (
     ScheduledActivity,
     assign_obsids,
 )
+from ..targets.activity import refuse_dispatch_only
 from ..targets.activity import (
     CHARGE_OBSID,
     DUMP_WAIT_OBSID,
@@ -588,6 +589,7 @@ class PriorityScheduler:
         activities: Sequence[ScheduledActivity] = (),
         start_momentum_eci_n_m_s: Sequence[float] | None = None,
     ) -> None:
+        refuse_dispatch_only(activities)
         # Revalidate reused configurations before building an ephemeris.
         config.recorder_views(refresh=True)
         self.config = config
@@ -608,6 +610,13 @@ class PriorityScheduler:
         """The targets by obsid (see :meth:`_target_of`)."""
         self.activities = assign_obsids(activities)
         """Fixed-time activities to reserve, in time order."""
+        for activity in self.activities:
+            if activity.parallel_only:
+                raise ValueError(
+                    f"activity {activity.name!r} is parallel_only: it is taken "
+                    "beside observations while a run executes, by dispatch or "
+                    "a rolling run, and a plan cannot reserve it"
+                )
         self.dumps: list[ScheduledActivity] = []
         self.skipped_activities: list[ScheduledActivity] = []
         """Activities the plan does not reserve, the instrument each serves

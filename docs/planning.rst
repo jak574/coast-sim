@@ -732,6 +732,76 @@ had already committed is then not commanded. A block planned before part of the
 activity was taken runs at its planned length. A run that follows one plan built
 ahead holds the block.
 
+Until the block begins, its time still limits the science before it: dispatch
+starts no observation whose collection would run into it. An observation that is
+taken whole or not at all, such as a sequence visit or one whose shortest
+exposure is its full exposure, is therefore passed over where the block's time
+falls inside it, although the activity could have been taken beside it. With
+``parallel_only=True`` the activity is never held as a block::
+
+    ScheduledActivity(
+        name="Lamp calibration",
+        begin=start,
+        duration_seconds=3900,
+        instrument_modes={"Spectrograph": "lamp"},
+        for_instrument="Spectrograph",
+        parallel_lead_seconds=12 * 3600,
+        parallel_only=True,
+    )
+
+Dispatch then ends no observation for the activity and passes none over. The
+activity is taken beside observations from ``parallel_lead_seconds`` before its
+start until the time its block would have ended at the latest, which is its
+start plus ``slide_seconds`` plus its duration. The part not taken by then is
+left undone and puts no data on the recorder; ``untaken_activities`` on a
+dispatch run lists what was left of each such activity, and the log has an entry
+for it. A rolling planned run takes a parallel-only activity beside the
+observations of its plans in the same interval and plans no block for it. A
+scheduler that builds one plan ahead of the run raises ``ValueError`` when given
+a parallel-only activity, because the run that follows such a plan takes nothing
+beside its observations.
+
+A parallel activity is taken only while an observation collects, so the time the
+spacecraft spends slewing, waiting to settle and firing thrusters is not used for
+it. ``parallel_during`` names which of those times the activity may also use::
+
+    ScheduledActivity(
+        name="Dark frames",
+        begin=start,
+        duration_seconds=1800,
+        instrument_modes={"Spectrograph": "dark"},
+        for_instrument="Spectrograph",
+        parallel_lead_seconds=12 * 3600,
+        parallel_during=("slew", "settle"),
+    )
+
+``"slew"`` is the time the spacecraft turns toward an observation, ``"settle"`` is
+the settling wait that ends that slew (``PlanEntry.settle_seconds``), and
+``"dump"`` is the time a thruster dump activity fires. Dispatch takes the activity
+in those times under the same conditions as beside an observation: from
+``parallel_lead_seconds`` before its start, and only where the slew or the dump
+does not put ``for_instrument`` in an observing mode. For the time taken,
+``for_instrument`` is in the activity's mode in place of the mode it would have
+had (see ``slew_instrument_modes`` for the modes during a slew), the payload draws
+that mode's power, and the activity's share of its data goes on the recorder. A
+stretch taken in a slew or its settling wait is recorded on the plan entry of the
+observation slewed to, and a stretch taken in a dump on the dump's plan entry, in
+``PlanEntry.parallel_activities``. An activity that may be taken in both the slew
+and the settling wait continues from one into the other. Only the slew into an
+observation counts; a slew to a charging attitude, to a ground contact or to an
+activity's own attitude is not used. An activity with ``settled_seconds`` cannot
+name ``"slew"`` or ``"settle"``, and for ``"dump"`` the settled condition applies
+as it does beside an observation.
+
+A thruster dump that is a step of an observation sequence (``momentum_dump``) is a
+step of the observation, so a parallel activity is taken beside it without
+``parallel_during``.
+
+``parallel_during`` is applied by dispatch only. A rolling planned run takes the
+activity beside collecting observations as before. The power of a stretch is drawn
+when the stretch is taken, and the battery ledger the planners keep does not count
+it, as it does not count a stretch taken beside an observation.
+
 Sliding and fixed activities
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
@@ -766,6 +836,90 @@ An activity can come due while another activity is under way. Whether it is
 Dispatch begins it then. The planners reserve it after the activity already on the
 timeline, and settle it back to its own start where that activity slid and ended
 sooner.
+
+Activities that repeat within a range of intervals
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+``periodic_activities`` puts each activity of a series at a fixed time, so a
+calibration that is delayed by an observation leaves a shorter interval to the next
+one. Where the rule is an interval between one repeat and the next, such as a
+calibration every 10 to 14 hours, the activity is given once with
+``repeat_interval_seconds``, the shortest and the longest interval between the
+starts of two repeats::
+
+    ScheduledActivity(
+        name="Lamp calibration",
+        begin=start,
+        duration_seconds=1200,
+        instrument_modes={"Spectrograph": "lamp"},
+        repeat_interval_seconds=(10 * 3600, 14 * 3600),
+    )
+
+Dispatch holds the first activity at ``begin``, with its own ``slide_seconds``.
+When a repeat has begun, dispatch makes the next one: its start is the shortest
+interval after the time this one began, and it may slide until the longest
+interval after that time, in the way ``slide_seconds`` describes. A repeat
+therefore waits for the observation under way to end and begins when the
+longest interval is reached at the latest. Repeats are made while they would
+start before the run ends. Each repeat has its own obsid, the next one free from
+``ACTIVITY_OBSID``, and is added to ``activities`` on the run.
+
+The time a repeat began is the start of its block's hold. For a parallel activity
+it is the start of the first stretch taken beside an observation, and the next
+repeat is not taken beside observations before the shortest interval after that
+time, whatever ``parallel_lead_seconds`` is. A repeat of which no part was held,
+because it was skipped (``skip_if_unused_seconds``) or left undone
+(``parallel_only``), counts as begun at its start.
+
+A ``fixed`` activity can repeat only with the shortest and longest interval
+equal, and a thruster dump or a safe hold cannot repeat.
+
+Keeping an activity clear of requests
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+An activity can be kept away from the start of particular requests, for example a
+lamp calibration that must not run in the hours before a faint exposure. Each
+:class:`~conops.targets.activity.ActivityExclusion` in ``exclusions`` names one
+request (``request``, the request's name) or one observation category
+(``category``) and gives the time to keep clear of::
+
+    ScheduledActivity(
+        name="Lamp calibration",
+        begin=start,
+        duration_seconds=1200,
+        slide_seconds=8 * 3600,
+        instrument_modes={"Spectrograph": "lamp"},
+        for_instrument="Spectrograph",
+        parallel_lead_seconds=3600,
+        exclusions=[
+            ActivityExclusion(category="Faint", before_seconds=2 * 3600),
+            ActivityExclusion(request="Deep field", before_seconds=3 * 3600),
+            ActivityExclusion(category="Mosaic", inside=True),
+        ],
+    )
+
+With ``before_seconds``, no part of the activity falls within that many seconds
+before the start of such a request. Dispatch does not know when it will start a
+request, so the start it counts is the request's ``earliest_start``. A request
+without an ``earliest_start`` has no start that is known ahead, and the activity
+is not kept from it. Dispatch moves the block's start to the earliest time in
+the range it may slide over from which the whole block is clear, and the block
+may then slide only as far as it stays clear. Where no time in that range is
+clear, the block begins at the first clear time after it and does not slide; the
+log has an entry whenever a start is moved. The requests counted are those in
+the queue when the run starts and, for a repeat, when the repeat is made.
+
+A step of a parallel activity is not taken beside an observation, or in a slew
+or a dump, where the step would fall within the same times. With ``inside=True``
+a parallel activity is also not taken beside an observation of the named request
+or category, or in the slew into it. ``inside`` has no effect on a block, which
+waits for the observation under way whatever its category.
+
+A ``fixed`` activity cannot have exclusions.
+
+``repeat_interval_seconds`` and ``exclusions`` are applied by dispatch. The
+planners and a rolling planned run raise ``ValueError`` when given an activity
+that sets either.
 
 Scheduled activities in dispatch
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
