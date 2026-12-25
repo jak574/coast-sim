@@ -144,6 +144,32 @@ class TestModel:
         assert not loaded.pending_trigger
         assert loaded.submit_time == T0 + HOUR and loaded.deadline == T0 + HOUR + 900
 
+    def test_release_sets_an_earliest_start_given_after_the_trigger(self) -> None:
+        too = TOORequest(
+            obsid=1,
+            ra=0.0,
+            dec=0.0,
+            merit=1.0,
+            exptime=600,
+            trigger=SunAngleTrigger(min_sun_angle_deg=0.0, max_sun_angle_deg=180.0),
+            earliest_start_after_trigger_seconds=2 * HOUR,
+            deadline_after_trigger_seconds=3 * HOUR,
+        )
+        assert too.request.earliest_start is None
+        too.release(T0 + HOUR)
+        assert too.request.earliest_start == T0 + 3 * HOUR
+        assert too.deadline == T0 + 4 * HOUR
+        with pytest.raises(ValueError, match="needs a trigger"):
+            TOORequest(
+                obsid=2,
+                ra=0.0,
+                dec=0.0,
+                merit=1.0,
+                exptime=600,
+                submit_time=T0,
+                earliest_start_after_trigger_seconds=HOUR,
+            )
+
 
 class TestDispatch:
     def test_the_too_is_submitted_when_the_boresight_enters_the_range(self) -> None:

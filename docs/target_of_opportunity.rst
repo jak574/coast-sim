@@ -56,6 +56,7 @@ Attributes
 * ``executed`` (bool): Whether this TOO has been dispatched. Set to True once it becomes the current observation
 * ``trigger`` (:class:`~conops.targets.SunAngleTrigger` or None): A condition on the run that submits the TOO, in place of a ``submit_time`` (see `TOOs triggered by the Sun angle`_)
 * ``deadline_after_trigger_seconds`` (float or None): For a TOO with a trigger, the deadline as a number of seconds after the time the trigger submits the TOO
+* ``earliest_start_after_trigger_seconds`` (float or None): For a TOO with a trigger, the request's earliest start as a number of seconds after the time the trigger submits the TOO
 * ``released`` (bool): Whether the trigger has submitted the TOO
 
 Submitting TOOs
@@ -157,7 +158,7 @@ A TOO can be submitted when the run reaches a stated attitude relative to the Su
 
 At each step the simulation computes the angle from the attitude at the start of the step. It does so in every ACS mode, so the attitude during a slew counts in the same way as the attitude held during an observation. At the first step at which the angle is within the range, and the time is at or after ``not_before``, the TOO is submitted: its ``submit_time`` is set to the time of that step, ``released`` is set, and the log records the angle. From that step the TOO is handled as a TOO with that ``submit_time``. It joins the queue at that step and can interrupt the observation in progress under the rules described below. A TOO whose condition is never met is never submitted.
 
-A TOO with a trigger does not set ``submit_time``, and the trigger's ``not_before`` takes its place. The deadline can be given relative to the trigger with ``deadline_after_trigger_seconds``, which sets ``deadline`` to that many seconds after the time the trigger submits the TOO. An absolute ``deadline`` can be given in its place, and the two cannot be combined.
+A TOO with a trigger does not set ``submit_time``, and the trigger's ``not_before`` takes its place. The deadline can be given relative to the trigger with ``deadline_after_trigger_seconds``, which sets ``deadline`` to that many seconds after the time the trigger submits the TOO. An absolute ``deadline`` can be given in its place, and the two cannot be combined. A visit that follows the trigger by a set time gives ``earliest_start_after_trigger_seconds``, which sets the request's ``earliest_start`` to that many seconds after the time the trigger submits the TOO. Several TOOs with the same trigger are submitted at the same step, so a first visit and its later visits can be written as separate TOOs that share a trigger.
 
 In a program file the trigger is a mapping inside the TOO:
 
