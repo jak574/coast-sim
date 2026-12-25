@@ -37,6 +37,7 @@ from ..simulation.attitude import AttitudeState, AttitudeTrajectory
 from ..simulation.passes import Pass
 from ..simulation.slew import Slew
 from ..targets import Plan, PlanEntry, Pointing, ScheduledActivity, assign_obsids
+from ..targets.activity import refuse_dispatch_only
 from ..targets.merit import MeritModel
 from ..targets.plan_entry import ParallelActivity
 from ..targets.too import PLAIN_SNAPSHOT_MIN_S, UNBOUNDED_SNAPSHOT_S, TOORequest
@@ -292,6 +293,7 @@ class RollingHorizonDITL(DITL):
             calculate_field_of_regard=calculate_field_of_regard,
         )
         self.targets = list(targets)
+        refuse_dispatch_only(activities)
         self.activities = assign_obsids(activities)
         """Fixed-time activities every plan reserves."""
         self.horizon = horizon

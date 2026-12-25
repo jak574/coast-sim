@@ -46,6 +46,55 @@ has to wait for its firing attitude, in the order of the dumps. They lie
 below the dumps' own, so the two never meet however many dumps there are."""
 
 
+class ActivityExclusion(BaseModel):
+    """Times a scheduled activity keeps clear of, measured from the start of
+    a named request or of the requests of an observation category."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    request: str | None = Field(
+        default=None, description="The name of the request the times belong to"
+    )
+    category: str | None = Field(
+        default=None,
+        description="The observation category whose requests the times belong to",
+    )
+    before_seconds: float = Field(
+        default=0.0,
+        ge=0.0,
+        allow_inf_nan=False,
+        description=(
+            "No part of the activity falls within this many seconds before "
+            "the start of such a request. The start counted is the "
+            "request's earliest_start; a request without one has no start "
+            "that is known ahead, and the activity is not kept from it"
+        ),
+    )
+    inside: bool = Field(
+        default=False,
+        description=(
+            "Whether a parallel activity is kept from being taken beside "
+            "such a request's observation, in the slew into it included"
+        ),
+    )
+
+    @model_validator(mode="after")
+    def _names_one_owner_and_one_time(self) -> ActivityExclusion:
+        if (self.request is None) == (self.category is None):
+            raise ValueError("give request or category, not both")
+        if not self.before_seconds and not self.inside:
+            raise ValueError("give before_seconds or inside")
+        return self
+
+    def applies_to(self, name: str, category: str) -> bool:
+        """Whether a request with this name, in this category, is meant."""
+        return (
+            self.request == name
+            if self.request is not None
+            else (self.category == category)
+        )
+
+
 class ScheduledActivity(BaseModel):
     """A fixed-time block during which no science is observed."""
 
@@ -104,6 +153,30 @@ class ScheduledActivity(BaseModel):
             "latest start, then begins and ends what is under way, and the "
             "planners let science before the activity run into the window. "
             "The activity keeps its length. 0: it begins at its start"
+        ),
+    )
+    repeat_interval_seconds: tuple[float, float] | None = Field(
+        default=None,
+        description=(
+            "Repeats the activity: the shortest and longest time from the "
+            "start of one repeat to the start of the next. Dispatch gives "
+            "each repeat a start that many seconds (the shortest) after the "
+            "one before it began, and lets it slide to the longest; the "
+            "first is held at begin, with slide_seconds. Repeats are made "
+            "while they would start before the run ends. Dispatch applies "
+            "it; the planners do not accept it. None: the activity is held "
+            "once"
+        ),
+    )
+    exclusions: tuple[ActivityExclusion, ...] = Field(
+        default=(),
+        description=(
+            "Times the activity keeps clear of, measured from the start of "
+            "named requests or of the requests of a category. Dispatch moves "
+            "the activity's start, within the time it may slide, to where no "
+            "part of the activity falls in them, and takes no part of a "
+            "parallel activity in them. Dispatch applies it; the planners do "
+            "not accept it"
         ),
     )
 
@@ -217,6 +290,22 @@ class ScheduledActivity(BaseModel):
             raise ValueError("a safe hold cannot also be a desaturation")
         if self.fixed and self.slide_seconds > 0.0:
             raise ValueError("a fixed activity begins at its start and cannot slide")
+        if self.repeat_interval_seconds is not None:
+            shortest, longest = self.repeat_interval_seconds
+            if not 0.0 < shortest <= longest < float("inf"):
+                raise ValueError(
+                    "repeat_interval_seconds is a shortest and a longest "
+                    "interval, both positive, the shortest first"
+                )
+            if self.fixed and longest > shortest:
+                raise ValueError(
+                    "a fixed activity repeats at one interval: give the "
+                    "shortest and the longest the same"
+                )
+            if self.desaturation or self.safe_hold:
+                raise ValueError("a thruster dump or a safe hold does not repeat")
+        if self.exclusions and self.fixed:
+            raise ValueError("a fixed activity cannot be moved clear of exclusions")
         if self.skip_if_unused_seconds is not None and self.for_instrument is None:
             raise ValueError("skip_if_unused_seconds needs for_instrument")
         if self.for_instrument is not None and not (self.skippable or self.parallel):
@@ -297,6 +386,32 @@ class ScheduledActivity(BaseModel):
             unused_from <= self.begin <= unused_to
             and unused_to - unused_from >= self.skip_if_unused_seconds
         )
+
+    def clear_of(self, starts: Sequence[tuple[float, float]]) -> ScheduledActivity:
+        """The activity with its start moved, within the time it may slide,
+        to the earliest time from which no part of it falls within
+        ``before`` seconds before any ``start``, given as ``(start,
+        before)`` pairs; it may then slide as far as it stays clear, and
+        no later than it could before. Where no such time is left in the
+        time it may slide, it begins at the first one after, without sliding."""
+        length = self.duration_seconds
+        closed = sorted((s - before - length, s) for s, before in starts if before > 0)
+        begin = self.begin
+        for low, high in closed:
+            if low < begin < high:
+                begin = high
+        if begin > self.latest_start:
+            return self.model_copy(update={"begin": begin, "slide_seconds": 0.0})
+        latest = min([self.latest_start, *(low for low, _ in closed if low >= begin)])
+        return self.model_copy(update={"begin": begin, "slide_seconds": latest - begin})
+
+    @staticmethod
+    def kept_from(
+        starts: Sequence[tuple[float, float]], begin: float, end: float
+    ) -> bool:
+        """Whether a part of an activity taken from ``begin`` to ``end``
+        would fall within ``before`` seconds before any ``start``."""
+        return any(s - before < end and begin < s for s, before in starts)
 
     @property
     def hold_mode(self) -> ACSMode:
@@ -401,6 +516,18 @@ def assign_obsids(
             activity = activity.model_copy(update={"obsid": ACTIVITY_OBSID + n})
         assigned.append(activity)
     return assigned
+
+
+def refuse_dispatch_only(activities: Sequence[ScheduledActivity]) -> None:
+    """Raise where an activity uses a setting that only a dispatch run
+    applies, for the planners, which would otherwise ignore it."""
+    for activity in activities:
+        for setting in ("repeat_interval_seconds", "exclusions"):
+            if getattr(activity, setting):
+                raise ValueError(
+                    f"activity {activity.name!r} sets {setting}, which a "
+                    "dispatch run applies and a planned or rolling run does not"
+                )
 
 
 def periodic_activities(
