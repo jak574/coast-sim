@@ -1910,6 +1910,13 @@ where that is later. Dispatch then does the following:
   at once and collects when it is ready.
 
 A request with ``collect_at_opening`` can set its ``deadline`` equal to its opening.
+
+Where dispatch may take a thruster dump before an observation
+(``thruster_dump.before_observation`` or ``before_every_slew``, see :doc:`momentum`),
+the time kept before the opening also covers one dump and the two steps on which the
+dump begins and the request is selected again. The request is then selected that much
+earlier. Where no dump is taken, it reaches its target early and waits there until the
+opening.
 The planners place a request's collection at its opening already, so the setting
 changes nothing in a planned or rolling run.
 

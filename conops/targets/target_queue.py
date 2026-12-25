@@ -668,8 +668,30 @@ class TargetQueue:
     def _opening_lead(self, target: Pointing, allowance: float | None) -> float:
         """How long before its opening dispatch keeps time for a target that
         collects at its opening: the slew ``allowance`` (see
-        :meth:`_slew_allowance`) and its setup."""
-        return (allowance or 0.0) + self._timing(target).setup_seconds
+        :meth:`_slew_allowance`), its setup, and the time of a thruster dump
+        that dispatch may take before the observation (see
+        :meth:`_dump_lead`)."""
+        return (
+            (allowance or 0.0) + self._timing(target).setup_seconds + self._dump_lead()
+        )
+
+    def _dump_lead(self) -> float:
+        """The time a thruster dump taken before an observation adds ahead of
+        its slew, where the configuration has dispatch take such dumps
+        (``thruster_dump.before_observation`` or ``before_every_slew``): the
+        dump and the two steps on which it begins and the target is selected
+        again. Zero otherwise."""
+        bus = getattr(self.config, "spacecraft_bus", None)
+        momentum = getattr(
+            getattr(bus, "attitude_control", None), "stored_momentum", None
+        )
+        dump = getattr(momentum, "thruster_dump", None)
+        if dump is None or not (
+            getattr(dump, "before_observation", False) is True
+            or getattr(dump, "before_every_slew", False) is True
+        ):
+            return 0.0
+        return float(dump.duration_seconds) + 2.0 * self._dispatch_step()
 
     def _dispatch_step(self) -> float:
         """The step dispatch selects on, where the ephemeris gives one; else 0."""
@@ -1403,9 +1425,11 @@ class TargetQueue:
                 + self._dispatch_step()
                 + float(target.slewtime)
                 + self._timing(target).setup_seconds
+                + self._dump_lead()
                 <= start
             ):
-                # A slew begun a step later still has it collecting at its
+                # A slew begun a step later, after a thruster dump where
+                # dispatch may take one first, still has it collecting at its
                 # opening: it is selected then.
                 continue
             if (
