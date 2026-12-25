@@ -1583,6 +1583,7 @@ Otherwise, every visible candidate is scored as:
        target.merit
        - slew_distance_weight * slew_distance_degrees
        - slew_time_weight * slew_minutes
+       - sun_vector_change_weight * sun_vector_change_degrees
        + collection_time_weight * collection_minutes
        - data_volume_weight * snapshot_gigabits
        - radiator_sun_exposure_weight * sun_exposure
@@ -1598,6 +1599,19 @@ The available weights are:
   ACS slew-time curve, so it does not have to build the full slew path for every
   candidate. Once a target is selected, ``QueueDITL`` computes the full
   attitude-aware :class:`~conops.simulation.Slew` before enqueueing the command.
+* ``config.targets.sun_vector_change_weight`` - Merit penalty per degree of change
+  of the Sun's direction in the body frame between the attitude the slew to the
+  candidate starts from and the attitude it ends at. The body frame is the frame
+  fixed to the spacecraft, so this angle measures how far the sunlight moves across
+  the structure. It is zero for a rotation about the line to the Sun, however large
+  that rotation is, and it is the angle that the ``thermal_settling`` table of the
+  ACS is written in (see `spacecraft_bus`_). A positive weight therefore favors the
+  candidates whose slews have short thermal settles, and it does so without a
+  table as well. ``QueueDITL`` works the angle out from the same start attitude,
+  target roll and time as its slew-time estimate, for every candidate, including
+  those of a category with ``skip_thermal_settling``. The weight is used in
+  dispatch only: the planning schedulers do not read it, as they do not read the
+  other weights in this list.
 * ``config.targets.collection_time_weight`` - Merit reward per minute of useful
   science collection. Collection time is capped by the target visibility window,
   remaining target exposure, and ``ss_max``, the target's maximum snapshot

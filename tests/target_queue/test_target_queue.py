@@ -750,6 +750,7 @@ class TestCollectionTimeWeight:
         [
             "slew_distance_weight",
             "slew_time_weight",
+            "sun_vector_change_weight",
             "collection_time_weight",
             "radiator_sun_exposure_weight",
             "radiator_earth_exposure_weight",
@@ -1178,3 +1179,86 @@ class TestRequestLookAhead:
             assert queue_instance.get(ra=0, dec=0, utime=utime) == best
         assert best.end == pytest.approx(utime + 100.0)
         request.next_vis.assert_called_with(utime + 50.0)
+
+
+class TestSunVectorChangeWeight:
+    """The merit weight on the change of the Sun's direction in the body
+    frame that the slew to a candidate makes."""
+
+    UTIME = 1762924800.0
+
+    def _two_candidates(self, queue_instance):
+        far, near = queue_instance.targets[:2]
+        far.merit = near.merit = 100
+        for target in queue_instance.targets[2:]:
+            target.visible.return_value = False
+        return far, near
+
+    def test_smaller_change_is_preferred(self, queue_instance):
+        queue_instance.sun_vector_change_weight = 0.5
+        far, near = self._two_candidates(queue_instance)
+
+        def estimate(target):
+            change = 90.0 if target is far else 4.0
+            return TargetSlewEstimate(
+                slewtime=30.0, slewdist=10.0, sun_vector_change_deg=change
+            )
+
+        with patch.object(queue_instance, "meritsort"):
+            selected = queue_instance.get(
+                ra=0, dec=0, utime=self.UTIME, slew_estimator=estimate
+            )
+
+        assert selected == near
+        assert selected.merit_breakdown.sun_vector_change == pytest.approx(-2.0)
+        assert selected.merit_breakdown.score == pytest.approx(98.0)
+
+    def test_the_weight_alone_turns_scoring_on(self, queue_instance):
+        queue_instance.sun_vector_change_weight = 0.5
+        self._two_candidates(queue_instance)
+        estimator = Mock(return_value=TargetSlewEstimate(slewtime=0.0, slewdist=0.0))
+        with patch.object(queue_instance, "meritsort"):
+            queue_instance.get(ra=0, dec=0, utime=self.UTIME, slew_estimator=estimator)
+        # Without any weight the first visible target is taken unscored.
+        estimator.assert_called()
+
+    def test_a_larger_merit_gap_outweighs_the_change(self, queue_instance):
+        queue_instance.sun_vector_change_weight = 0.5
+        far, near = self._two_candidates(queue_instance)
+        far.merit = 200
+
+        def estimate(target):
+            change = 90.0 if target is far else 4.0
+            return TargetSlewEstimate(
+                slewtime=30.0, slewdist=10.0, sun_vector_change_deg=change
+            )
+
+        with patch.object(queue_instance, "meritsort"):
+            selected = queue_instance.get(
+                ra=0, dec=0, utime=self.UTIME, slew_estimator=estimate
+            )
+        assert selected == far
+
+    def test_without_an_estimator_the_queue_works_out_the_change(self, queue_instance):
+        queue_instance.sun_vector_change_weight = 0.5
+        far, near = self._two_candidates(queue_instance)
+        far.target_body_attitude.return_value = (90.0, 0.0, 0.0)
+        near.target_body_attitude.return_value = (4.0, 0.0, 0.0)
+        for target in (far, near):
+            target.uses_mounted_attitude.return_value = False
+
+        def change(ephem, utime, start, end):
+            assert ephem is queue_instance.ephem
+            assert utime == self.UTIME
+            assert start == (0, 0, 15.0)
+            return float(end[0])
+
+        with (
+            patch.object(queue_instance, "meritsort"),
+            patch("conops.targets.target_queue.sun_vector_change_deg", change),
+        ):
+            selected = queue_instance.get(ra=0, dec=0, utime=self.UTIME, roll=15.0)
+            assert selected == near
+            assert selected.merit_breakdown.sun_vector_change == pytest.approx(-2.0)
+            with pytest.raises(ValueError, match="sun_vector_change_weight needs"):
+                queue_instance.get(ra=0, dec=0, utime=self.UTIME)
