@@ -169,7 +169,10 @@ class AttitudeControlSystem(ConfigModel):
             "'quaternion' (default): full SO(3) SLERP coupling pointing and roll. "
             "'constraint_avoiding': quaternion SLERP with automatic detour around "
             "any configured slew constraint (uses slew_constraint if set, otherwise "
-            "falls back to the spacecraft's general pointing constraint)."
+            "falls back to the spacecraft's general pointing constraint). "
+            "'sun_line_two_leg': two rest-to-rest rotations with a stop between "
+            "them, the first moving the Sun's direction in the body frame to its "
+            "final value and the second a rotation about the line to the Sun."
         ),
     )
     slew_constraint: ConstraintConfig | None = Field(

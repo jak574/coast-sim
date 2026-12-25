@@ -22,7 +22,7 @@ from ..common import (
     whole_steps,
 )
 from ..common.enums import ACSCommandType, SlewAlgorithm
-from ..common.ephemeris import position_vectors, sun_vector_change_deg
+from ..common.ephemeris import position_vectors, sun_direction, sun_vector_change_deg
 from ..common.numerics import TIME_TOLERANCE_S
 from ..common.vector import (
     attitude_to_quat,
@@ -58,7 +58,7 @@ from ..simulation.momentum_planning import (
 from ..simulation.passes import Pass, pass_slew_trigger_buffer
 from ..simulation.roll import optimum_body_roll, optimum_instrument_roll
 from ..simulation.safe_hold import holds_power_positive
-from ..simulation.slew import Slew
+from ..simulation.slew import Slew, boresight_body, legs_seconds, sun_line_legs
 from ..targets import (
     DESATURATION_OBSID,
     Plan,
@@ -6056,6 +6056,18 @@ class QueueDITL(DITLMixin, DITLStats):
             if sun_change is None
             else attitude_control.slew_time(slewdist, rotation_axis_body, sun_change)
         )
+        if attitude_control.slew_algorithm == SlewAlgorithm.SUN_LINE_TWO_LEG:
+            # The legs the slew will fly, so that the estimate is its time.
+            legs = sun_line_legs(
+                attitude_to_quat(startra, startdec, startroll),
+                attitude_to_quat(endra, enddec, body_roll),
+                sun_direction(self.ephem, execution_time),
+                boresight_body(self.config),
+            )
+            slewdist = sum(leg.distance_deg for leg in legs)
+            slewtime = scheduled_slew_time(
+                legs_seconds(attitude_control, legs, sun_change)
+            )
         mounted_telescope = (
             issubclass(type(target), PlanEntry) and target.uses_mounted_attitude()
         )

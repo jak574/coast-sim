@@ -578,6 +578,42 @@ The :class:`~conops.config.AttitudeControlSystem` defines slew performance and p
 
   - ``QUATERNION`` (default): Full 3-DOF SLERP coupling pointing and roll changes
   - ``CONSTRAINT_AVOIDING``: Routes around any configured constraints (Sun, Earth, Moon, etc.)
+  - ``SUN_LINE_TWO_LEG``: Flies the slew as two rotations with a stop between them.
+    The first leg is one rotation that moves the Sun's direction in the body frame
+    (the frame fixed to the spacecraft) to where it is at the end attitude. The
+    second leg is the rotation that remains, which is about the line from the
+    spacecraft to the Sun and so leaves the Sun's direction in the body frame
+    unchanged. This order puts the whole change of solar illumination on the first leg.
+
+    The first leg is chosen so that the angle between the science boresight and the
+    Sun changes in one direction only, from its value at the start to its value at
+    the end. The shortest rotation between the two Sun directions is used when it has
+    that property. Otherwise the axis of rotation is tilted toward the bisector of the
+    two directions by the smallest amount that gives it, which makes the leg longer.
+    Between two attitudes with equal Sun angles, for example, the first leg is a roll
+    about the boresight. The boresight is the one declared by ``spacecraft_bus.frame``.
+
+    Each leg is timed from rest to rest with the configured rate and acceleration. The
+    spacecraft stops at the waypoint between the legs and starts the second leg at
+    once. The slew time is the sum of the two legs and one settle after the second
+    leg. A waypoint that is passed without stopping is not modeled. The slew distance
+    recorded on a plan entry is the sum of the two legs, which is longer than the
+    single rotation between the same attitudes.
+
+    A slew that needs only one of the legs is identical to the ``QUATERNION`` slew.
+    The path uses the Sun's direction at the ephemeris step in which the slew starts.
+    It does not route around constraints: the attitudes along both legs are checked
+    against the constraints in the same way as those of any other slew, and
+    ``slew_constraint`` is not used.
+
+    The attitude executed during the slew, the attitude telemetry, the slew estimate
+    that ``QueueDITL`` makes at target selection, the planners' shared slew model
+    (:class:`~conops.schedulers.context.SchedulingContext`) and the CP-SAT slew table
+    all follow the two legs. The time reserved before a ground-station pass and the
+    idle-safety reserve allow for two rotations of 180 degrees. The estimates that
+    do not have both rolls still assume a single rotation: the queue's own estimate
+    when it is used without ``QueueDITL``, the sequential planner's estimate, and
+    the arrival time used to point at a moving target.
 
 * ``slew_constraint`` (ConstraintConfig | None): Optional rust-ephem constraint for slew path planning. When it is set and ``slew_algorithm`` is ``CONSTRAINT_AVOIDING``, this constraint is used in place of the spacecraft's general pointing constraint, so that slewing and science pointing can have different safety margins.
 * ``gsp_tracking_phase_step_deg`` (float, default 5): The increment, in degrees, of the search over roll phase for a ground-station pass's tracking attitude. A smaller value tries more candidate tracking attitudes and takes more computing time.
@@ -1965,7 +2001,8 @@ and fixes its timing.
 * With ``QUATERNION`` slews, admission uses the exact duration for the
   attitudes involved.
 * With ``CONSTRAINT_AVOIDING`` slews, a path evaluated at admission may change
-  before ingress as the constraints move. Admission therefore reserves an
+  before ingress as the constraints move, and with ``SUN_LINE_TWO_LEG`` slews it
+  may change as the Sun moves. Admission therefore reserves an
   upper bound that does not depend on time. The bound is two rest-to-rest
   rotations of at most 180 degrees each, at the slowest configured rate and
   acceleration, plus one settling period, one second of headroom for numerical

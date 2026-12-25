@@ -937,6 +937,9 @@ Slews:
 * A constraint-avoiding path is decided at the slew's start rounded to the ephemeris
   step. It is therefore predicted once per pair of attitudes and step, and retimed
   within the step.
+* A Sun-line path (``SUN_LINE_TWO_LEG``) takes the Sun's direction at the ephemeris
+  step in which the slew starts. It is predicted once per pair of attitudes and step
+  in the same way.
 * The samples along each arc that a constraint-avoiding path checks are evaluated in
   one call to ``rust_ephem``. The steps of a held attitude are evaluated the same
   way when the context scans a hold.
