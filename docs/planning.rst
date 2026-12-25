@@ -761,6 +761,47 @@ scheduler that builds one plan ahead of the run raises ``ValueError`` when given
 a parallel-only activity, because the run that follows such a plan takes nothing
 beside its observations.
 
+A parallel activity is taken only while an observation collects, so the time the
+spacecraft spends slewing, waiting to settle and firing thrusters is not used for
+it. ``parallel_during`` names which of those times the activity may also use::
+
+    ScheduledActivity(
+        name="Dark frames",
+        begin=start,
+        duration_seconds=1800,
+        instrument_modes={"Spectrograph": "dark"},
+        for_instrument="Spectrograph",
+        parallel_lead_seconds=12 * 3600,
+        parallel_during=("slew", "settle"),
+    )
+
+``"slew"`` is the time the spacecraft turns toward an observation, ``"settle"`` is
+the settling wait that ends that slew (``PlanEntry.settle_seconds``), and
+``"dump"`` is the time a thruster dump activity fires. Dispatch takes the activity
+in those times under the same conditions as beside an observation: from
+``parallel_lead_seconds`` before its start, and only where the slew or the dump
+does not put ``for_instrument`` in an observing mode. For the time taken,
+``for_instrument`` is in the activity's mode in place of the mode it would have
+had (see ``slew_instrument_modes`` for the modes during a slew), the payload draws
+that mode's power, and the activity's share of its data goes on the recorder. A
+stretch taken in a slew or its settling wait is recorded on the plan entry of the
+observation slewed to, and a stretch taken in a dump on the dump's plan entry, in
+``PlanEntry.parallel_activities``. An activity that may be taken in both the slew
+and the settling wait continues from one into the other. Only the slew into an
+observation counts; a slew to a charging attitude, to a ground contact or to an
+activity's own attitude is not used. An activity with ``settled_seconds`` cannot
+name ``"slew"`` or ``"settle"``, and for ``"dump"`` the settled condition applies
+as it does beside an observation.
+
+A thruster dump that is a step of an observation sequence (``momentum_dump``) is a
+step of the observation, so a parallel activity is taken beside it without
+``parallel_during``.
+
+``parallel_during`` is applied by dispatch only. A rolling planned run takes the
+activity beside collecting observations as before. The power of a stretch is drawn
+when the stretch is taken, and the battery ledger the planners keep does not count
+it, as it does not count a stretch taken beside an observation.
+
 Sliding and fixed activities
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
