@@ -1079,6 +1079,216 @@ class TestAntennaRepoints:
         assert "(0 in observations that forbid them)" in out
 
 
+class TestRepointPauses:
+    """An observation whose category pauses for antenna repoints collects
+    nothing from a repoint's start until the re-acquisition time after the
+    antenna stops, and then goes on."""
+
+    WAIT = 120.0
+
+    @classmethod
+    def _config(cls, hours: int = HOURS) -> MissionConfig:
+        config = TestAntennaRepoints._config(hours)
+        config.observation_categories = ObservationCategories(
+            categories=[
+                ObservationCategory(
+                    name="Paused",
+                    obsid_min=1,
+                    obsid_max=4,
+                    antenna_repoints="pauses",
+                    repoint_reacquisition_seconds=cls.WAIT,
+                )
+            ]
+        )
+        return config
+
+    def test_admission_adds_the_paused_time_to_the_observation(self) -> None:
+        from conops.simulation.coverage import Repoint
+
+        config = self._config(hours=2)
+        ditl = QueueDITL(config, begin=BEGIN, end=BEGIN + timedelta(hours=2))
+        ditl.ustart, ditl.uend = T0, T0 + 2 * HOUR
+        target = _data_target(config, 1, 105.0, 10.0, LOW_RATE, minutes=20)
+        target.visibility()
+        ditl.queue.targets = [target]
+        assert ditl.coverage is not None
+        coverage = ditl.coverage
+        coverage.repoints = []
+        coverage._repoint_times = []
+        coverage._repoint_ends = []
+        slew = ditl._fetch_new_ppt_inner(T0, 0.0, 0.0, enqueue_slew=False)
+        assert slew is not None and ditl.ppt is not None
+        begin = float(ditl.ppt.collection_begin)
+        free_end = float(ditl.ppt.end)
+        assert ditl.ppt.collection_pauses == []
+        assert free_end - begin == pytest.approx(20 * MIN)
+
+        # Two repoints a minute long in the observation, and one after it
+        # would have ended that the added time reaches.
+        times = [begin + 5 * MIN, begin + 10 * MIN, free_end + 2 * MIN]
+        coverage.repoints = [Repoint(t, t + 60, "MAL", "tracking") for t in times]
+        coverage._repoint_times = times
+        coverage._repoint_ends = [t + 60 for t in times]
+        ditl.ppt = None
+        target.done = False
+        slew = ditl._fetch_new_ppt_inner(T0, 0.0, 0.0, enqueue_slew=False)
+        assert slew is not None and ditl.ppt is not None
+        paused = ditl.ppt
+        assert float(paused.collection_begin) == begin
+        assert paused.collection_pauses == [(t, t + 60 + self.WAIT) for t in times]
+        assert float(paused.end) == pytest.approx(free_end + 3 * (60 + self.WAIT))
+        assert paused.exposure == 20 * MIN
+        assert paused.collection_seconds_between(
+            begin, begin + 6 * MIN
+        ) == pytest.approx(5 * MIN)
+
+    @pytest.fixture(scope="class")
+    @classmethod
+    def paused_dispatch(cls) -> QueueDITL:
+        config = cls._config()
+        ditl = create_ditl(
+            config, _targets(config), BEGIN, BEGIN + timedelta(hours=HOURS)
+        )
+        assert isinstance(ditl, QueueDITL)
+        ditl.step_size = STEP
+        assert ditl.calc()
+        return ditl
+
+    def test_dispatch_collects_nothing_during_a_pause(
+        self, paused_dispatch: QueueDITL
+    ) -> None:
+        ditl = paused_dispatch
+        assert ditl.coverage is not None
+        entries = [e for e in _science(ditl.plan) if e.collection_pauses]
+        assert entries
+        collected: dict[float, float] = {
+            hk.timestamp.timestamp(): float(hk.collection_seconds or 0.0)
+            for hk in ditl.telemetry.housekeeping
+        }
+        for entry in entries:
+            begin, end = float(entry.collection_begin), float(entry.collection_end)
+            for start, stop in entry.collection_pauses:
+                assert begin <= start < stop <= end
+                # A repoint begins the pause, which lasts the re-acquisition
+                # time past the antenna's stop at least.
+                assert any(
+                    r.time == start or r.time < begin <= r.end + self.WAIT
+                    for r in ditl.coverage.repoints
+                )
+                if start > begin:
+                    assert stop - start >= min(self.WAIT, end - start)
+            paused = entry.paused_seconds_between(begin, end)
+            assert entry.exposure == int(end - begin - paused)
+            # The steps of the run collected what the entry reports.
+            steps = sum(
+                seconds
+                for time, seconds in collected.items()
+                if float(entry.begin) <= time < float(entry.end)
+            )
+            assert steps == pytest.approx(end - begin - paused)
+            for start, stop in entry.collection_pauses:
+                inside = [
+                    seconds
+                    for time, seconds in collected.items()
+                    if start <= time and time + STEP <= stop
+                ]
+                assert all(seconds == 0.0 for seconds in inside)
+        settings = {setting for _, _, setting in ditl.repoints_in_observations}
+        assert settings == {"pauses"}
+        assert any(
+            e.event_type == "ANTENNA" and "(pauses)" in e.description
+            for e in ditl.log.events
+        )
+
+    def test_a_paused_observation_collects_its_request(
+        self, paused_dispatch: QueueDITL
+    ) -> None:
+        # A 20-minute snapshot that contains a pause still collects 20
+        # minutes where nothing else ended it.
+        entries = [e for e in _science(paused_dispatch.plan) if e.collection_pauses]
+        assert any(e.exposure == 20 * MIN for e in entries)
+        for entry in entries:
+            assert entry.exposure <= 20 * MIN
+
+    def test_the_plan_file_keeps_the_pauses(self, paused_dispatch: QueueDITL) -> None:
+        entry = next(e for e in _science(paused_dispatch.plan) if e.collection_pauses)
+        dumped = entry.model_dump(mode="json")
+        assert [tuple(p) for p in dumped["collection_pauses"]] == (
+            entry.collection_pauses
+        )
+        free = next(
+            e for e in _science(paused_dispatch.plan) if not e.collection_pauses
+        )
+        assert "collection_pauses" not in free.model_dump(mode="json")
+
+    def test_a_replayed_plan_pauses_where_dispatch_did(
+        self, paused_dispatch: QueueDITL
+    ) -> None:
+        def per_step(ditl: DITL | QueueDITL) -> list[float]:
+            return [
+                float(hk.collection_seconds or 0.0)
+                for hk in ditl.telemetry.housekeeping
+            ]
+
+        replay = _execute(self._config(), paused_dispatch.plan, HOURS, STEP)
+        assert any(e.collection_pauses for e in replay.plan)
+        assert per_step(replay) == pytest.approx(per_step(paused_dispatch))
+
+    def test_a_sequence_step_keeps_its_duration_through_a_pause(self) -> None:
+        from conops.targets import ObservationSequence, SequenceStep
+
+        config = self._config()
+        config.observation_categories.categories[0].repoint_reacquisition_seconds = 0
+        durations = {"first": 30 * MIN, "second": 30 * MIN}
+        target = Pointing(
+            config=config,
+            obsid=1,
+            name="Campaign",
+            ra=105.0,
+            dec=10.0,
+            merit=95.0,
+            sequence=ObservationSequence(
+                steps=[
+                    SequenceStep(name=name, duration_seconds=seconds)
+                    for name, seconds in durations.items()
+                ]
+            ),
+            visits=14,
+        )
+        ditl = create_ditl(config, [target], BEGIN, BEGIN + timedelta(hours=HOURS))
+        assert isinstance(ditl, QueueDITL)
+        ditl.step_size = STEP
+        assert ditl.calc()
+        steps = [e for e in ditl.plan if e.obsid == 1 and e.step is not None]
+        paused = [e for e in steps if e.collection_pauses]
+        assert paused
+        for entry in paused:
+            begin, end = float(entry.collection_begin), float(entry.collection_end)
+            lost = entry.paused_seconds_between(begin, end)
+            assert lost >= STEP
+            assert end - begin == pytest.approx(durations[entry.step], abs=STEP)
+            assert entry.exposure == int(end - begin - lost)
+        descriptions = [e.description for e in ditl.log.events]
+        assert "Sequence visit of Campaign complete" in descriptions
+        assert not any("cut short" in d for d in descriptions)
+
+    def test_the_planners_refuse_the_setting(self) -> None:
+        config = self._config()
+        with pytest.raises(ValueError, match="pauses"):
+            PriorityScheduler(
+                config,
+                _targets(config),
+                BEGIN,
+                BEGIN + timedelta(hours=HOURS),
+                step_size=STEP,
+            )
+
+    def test_the_reacquisition_time_defaults_to_zero(self) -> None:
+        category = ObservationCategory(name="A", obsid_min=1, obsid_max=2)
+        assert category.antenna_repoints == "allowed"
+        assert category.repoint_reacquisition_seconds == 0.0
+
+
 def test_a_ditl_without_coverage_has_the_legacy_downlink() -> None:
     config = _recorder_config(None)
     ditl = DITL(
