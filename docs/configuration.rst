@@ -2684,6 +2684,10 @@ one redshift bin, or of one field, are examples. Each
   member's own earliest start and deadline, and is applied in the same way. A member
   that cannot reach its pointing and begin collecting by ``window_deadline`` is not
   selected
+* ``start_deadline`` (Unix seconds, a datetime or an ISO string, optional): For a
+  consecutive group, the time by which the group's first member must begin
+  collecting. It bounds no later observation of the group, so the rest of the group
+  runs to its end after it (see the consecutive groups section of :doc:`planning`)
 * ``time_budget_seconds`` (float, optional): The most science the group's targets may
   collect together over a run, counting what they had collected before it. Dispatch,
   the planners and the allocator apply it beside the budgets of the targets'

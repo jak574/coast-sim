@@ -479,6 +479,121 @@ class TestTimeBoundRequestsKeepTheirWindows:
         )
 
 
+class TestStartDeadline:
+    """A group's ``start_deadline`` bounds when the group begins and none of
+    its later observations."""
+
+    DEADLINE = T0 + 10 * MIN
+
+    @staticmethod
+    def _collected(plan: Plan, obsid: int) -> float:
+        return sum(float(e.exposure or 0) for e in plan if int(e.obsid) == obsid)
+
+    def test_a_window_deadline_bounds_every_member(self) -> None:
+        """The window's deadline is each member's deadline: a window that
+        closes soon after the group begins leaves the later members out."""
+        config = _config()
+        config.observation_groups.groups[0].window_deadline = self.DEADLINE
+        ditl = _dispatch(config, _targets(config))
+        assert self._collected(ditl.plan, ORDER[0]) > 0
+        assert self._collected(ditl.plan, ORDER[1]) < 40 * MIN
+        assert self._collected(ditl.plan, ORDER[2]) == 0
+
+    def test_dispatch_begins_the_group_by_the_deadline_and_finishes_it(self) -> None:
+        config = _config()
+        config.observation_groups.groups[0].start_deadline = self.DEADLINE
+        ditl = _dispatch(config, _targets(config))
+        science = _science(ditl.plan)
+        first = next(e for e in science if int(e.obsid) == ORDER[0])
+        assert float(first.collection_begin) <= self.DEADLINE
+        _assert_consecutive(ditl.plan, ORDER)
+        for obsid in ORDER:
+            assert self._collected(ditl.plan, obsid) == 40 * MIN
+        # Every member has two snapshots, and all but the first begin after
+        # the deadline.
+        late = [e for e in science if float(e.collection_begin) > self.DEADLINE]
+        assert {int(e.obsid) for e in late} >= set(ORDER)
+
+    def test_the_group_does_not_begin_after_the_deadline(self) -> None:
+        # The first member opens after the group's start deadline.
+        config = _config()
+        config.observation_groups.groups[0].start_deadline = self.DEADLINE
+        targets = _targets(config)
+        first = next(t for t in targets if int(t.obsid) == ORDER[0])
+        first.earliest_start = self.DEADLINE + HOUR
+        ditl = _dispatch(config, targets)
+        assert _order(ditl.plan) == [FILLER]
+
+    def test_a_group_with_a_start_deadline_is_not_held_for_a_closing_window(
+        self,
+    ) -> None:
+        config = _config()
+        config.observation_groups.groups[0].start_deadline = self.DEADLINE
+        ditl = _dispatch(config, _timed_against_group(config))
+        order = _order(ditl.plan)
+        assert order[:3] == ORDER
+        assert not any(
+            "has no window and waits for" in e.description for e in ditl.log.events
+        )
+
+    @pytest.mark.parametrize("kind", KINDS)
+    def test_the_planners_begin_the_group_by_the_deadline(self, kind: str) -> None:
+        config = _config()
+        config.observation_groups.groups[0].start_deadline = self.DEADLINE
+        plan = _planner(kind, config, _targets(config)).schedule()
+        first = next(e for e in _science(plan) if int(e.obsid) == ORDER[0])
+        assert float(first.collection_begin) <= self.DEADLINE
+        _assert_consecutive(plan, ORDER)
+        for obsid in ORDER:
+            assert self._collected(plan, obsid) == 40 * MIN
+        # The first member's second snapshot begins after the deadline.
+        assert [
+            float(e.collection_begin) > self.DEADLINE
+            for e in _science(plan)
+            if int(e.obsid) == ORDER[0]
+        ] == [False, True]
+        run = DITL(config=config, plan=plan, begin=BEGIN, end=END)
+        run.step_size = 60
+        assert run.calc()
+        assert run.validate_plan_matches_execution() == []
+
+    @pytest.mark.parametrize("kind", KINDS)
+    def test_the_planners_do_not_begin_the_group_after_the_deadline(
+        self, kind: str
+    ) -> None:
+        config = _config()
+        config.observation_groups.groups[0].start_deadline = self.DEADLINE
+        targets = _targets(config)
+        first = next(t for t in targets if int(t.obsid) == ORDER[0])
+        first.earliest_start = self.DEADLINE + HOUR
+        plan = _planner(kind, config, targets).schedule()
+        assert _order(plan) == [FILLER]
+
+    def test_configuration(self) -> None:
+        group = ObservationGroup(
+            name="c", members=[1, 2], consecutive=True, start_deadline=self.DEADLINE
+        )
+        assert group.has_window
+        assert group.deadline_for(1, begun=False) == self.DEADLINE
+        assert group.deadline_for(1, begun=True) is None
+        assert group.deadline_for(2, begun=False) is None
+        group.window_deadline = self.DEADLINE + HOUR
+        assert group.deadline_for(1, begun=False) == self.DEADLINE
+        assert group.deadline_for(2, begun=False) == self.DEADLINE + HOUR
+        loaded = ObservationGroup.model_validate_json(group.model_dump_json())
+        assert loaded.start_deadline == self.DEADLINE
+        with pytest.raises(ValueError, match="consecutive"):
+            ObservationGroup(name="p", members=[1], start_deadline=self.DEADLINE)
+        with pytest.raises(ValueError, match="before its window_start"):
+            ObservationGroup(
+                name="c",
+                members=[1],
+                consecutive=True,
+                window_start=self.DEADLINE + 1,
+                start_deadline=self.DEADLINE,
+            )
+
+
 def _gaps_in_group(plan: Plan) -> list[float]:
     """The idle time, in seconds, between each two science entries from the
     group's first observation to its last."""

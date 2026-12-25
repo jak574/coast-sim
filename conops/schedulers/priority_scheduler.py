@@ -338,7 +338,14 @@ class _Request(BaseModel):
             if self.timed and self.visit is not None
             else self.target.deadline
         )
-        group_deadline = self.group.window_deadline if self.group is not None else None
+        group_deadline = (
+            self.group.deadline_for(
+                int(self.target.obsid),
+                self.placed_before or self.target.collected_seconds > 0,
+            )
+            if self.group is not None
+            else None
+        )
         if group_deadline is None:
             return own
         return group_deadline if own is None else min(own, group_deadline)
