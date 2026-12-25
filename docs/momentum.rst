@@ -233,7 +233,9 @@ The settings below are under ``spacecraft_bus.attitude_control.stored_momentum``
   dump is fired at. Its ``kind`` is ``inherited`` (the default), which holds the
   attitude the spacecraft already has, or ``fixed``, which takes ``ra_deg``,
   ``dec_deg`` and ``roll_deg`` (see `Dumps`_). The ``power_positive`` kind is
-  rejected for a dump. A dump needs a capacity. None means the spacecraft has no
+  rejected for a dump. ``before_observation`` and ``inside_interruptible`` (both
+  false by default) let dispatch take a dump before an observation or inside one
+  instead of after it (see `Dispatch`_). A dump needs a capacity. None means the spacecraft has no
   thrusters, and nothing empties the wheels. The telemetry shows the stored
   momentum as it grows, a planner logs where its forecast passes the capacity,
   and a planned simulation records a ``momentum_capacity`` event at the capacity
@@ -474,6 +476,33 @@ what the forecast reaches.
   cut. The wheels are emptied first if the visit fits from empty wheels. If it
   does not fit even then, the visit is rejected and marked done, and the reason
   is logged.
+
+With ``thruster_dump.before_observation`` set, dispatch takes the dump before an
+observation whose forecast reaches the planning level while it collects, instead
+of after it. It does so only where a second forecast over the same observation,
+started from what the dump would leave in the wheels, stays under the planning
+level. An observation that reaches the level even from emptied wheels is handled
+as it is without the setting, because a dump before it would not keep it under
+the level.
+
+With ``thruster_dump.inside_interruptible`` set, a dump that is called for at the
+planning level during an observation begins without waiting for the observation
+to end, provided the observation's category has ``interruptible`` set (see
+:doc:`configuration`) and the observation is not a visit of an observation
+sequence. The observation's collection stops, its cleanup and handoff budget is
+paid, and the dump is held. At the first selection after the dump, dispatch
+offers only the interrupted target, so that target is observed again for the
+exposure it has left where it can still be admitted. Where it cannot, the
+selection is made among all targets. Each part of the observation is a plan entry
+of its own. With this setting on, an interruptible observation whose forecast
+reaches the capacity is not shortened to end at the planning level, because the
+dump is taken inside it when the level is reached. An observation of a category
+that is not interruptible is handled as it is without the setting, and the dump
+follows it.
+
+Both settings apply to dispatch only. ``create_ditl`` raises an error for a
+planned or rolling run that sets either of them, because the planners place their
+dumps from their own forecast (see `Planners`_).
 
 At the capacity
 ^^^^^^^^^^^^^^^
