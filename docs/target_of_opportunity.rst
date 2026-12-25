@@ -131,6 +131,7 @@ A TOO can be submitted when the run reaches a stated attitude relative to the Su
 
 * ``min_sun_angle_deg`` and ``max_sun_angle_deg`` (float): The range of angles that submits the TOO, in degrees. Both ends are included
 * ``not_before`` (optional): The earliest time at which the trigger can submit the TOO, as a Unix timestamp, a ``datetime`` or an ISO string
+* ``not_after`` (optional): The latest time at which the trigger can submit the TOO, in the same forms. It must be later than ``not_before`` when both are given
 
 .. code-block:: python
 
@@ -157,6 +158,8 @@ A TOO can be submitted when the run reaches a stated attitude relative to the Su
    )
 
 At each step the simulation computes the angle from the attitude at the start of the step. It does so in every ACS mode, so the attitude during a slew counts in the same way as the attitude held during an observation. At the first step at which the angle is within the range, and the time is at or after ``not_before``, the TOO is submitted: its ``submit_time`` is set to the time of that step, ``released`` is set, and the log records the angle. From that step the TOO is handled as a TOO with that ``submit_time``. It joins the queue at that step and can interrupt the observation in progress under the rules described below. A TOO whose condition is never met is never submitted.
+
+With ``not_after``, the trigger submits the TOO only at a step whose time is at or before ``not_after``. A TOO that has not been submitted by then is never submitted, even if the angle enters the range later in the run, so it never joins the queue and interrupts nothing. The log records this once, at the first step after ``not_after``, with the TOO's name and observation ID. This is for an alert that is only worth following if it arrives early enough, for example no later than a stated time before the end of the window in which the follow-up can be observed.
 
 A TOO with a trigger does not set ``submit_time``, and the trigger's ``not_before`` takes its place. The deadline can be given relative to the trigger with ``deadline_after_trigger_seconds``, which sets ``deadline`` to that many seconds after the time the trigger submits the TOO. An absolute ``deadline`` can be given in its place, and the two cannot be combined. A visit that follows the trigger by a set time gives ``earliest_start_after_trigger_seconds``, which sets the request's ``earliest_start`` to that many seconds after the time the trigger submits the TOO. Several TOOs with the same trigger are submitted at the same step, so a first visit and its later visits can be written as separate TOOs that share a trigger.
 

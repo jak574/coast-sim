@@ -101,6 +101,31 @@ class TestModel:
         assert not trigger.holds(T0 + HOUR, 79.9)
         assert not trigger.holds(T0 + HOUR, 95.1)
 
+    def test_the_condition_has_a_latest_time(self) -> None:
+        trigger = SunAngleTrigger(
+            min_sun_angle_deg=80.0,
+            max_sun_angle_deg=95.0,
+            not_before=T0 + HOUR,
+            not_after="2025-11-01T02:00:00Z",
+        )
+        assert trigger.not_after == T0 + 2 * HOUR
+        assert trigger.holds(T0 + 2 * HOUR, 90.0)
+        assert not trigger.holds(T0 + 2 * HOUR + 1, 90.0)
+        assert not trigger.expired(T0 + 2 * HOUR) and trigger.expired(T0 + 2 * HOUR + 1)
+        loaded = SunAngleTrigger.model_validate_json(trigger.model_dump_json())
+        assert loaded == trigger
+        plain = SunAngleTrigger(min_sun_angle_deg=80.0, max_sun_angle_deg=95.0)
+        assert "not_after" not in plain.model_dump(mode="json")
+        assert not plain.expired(T0 + 100 * HOUR)
+        for latest in (T0 + HOUR, T0 + HOUR - 1):
+            with pytest.raises(ValidationError, match="not_after"):
+                SunAngleTrigger(
+                    min_sun_angle_deg=80.0,
+                    max_sun_angle_deg=95.0,
+                    not_before=T0 + HOUR,
+                    not_after=latest,
+                )
+
     def test_invalid_settings_are_refused(self) -> None:
         with pytest.raises(ValidationError, match="max_sun_angle_deg"):
             SunAngleTrigger(min_sun_angle_deg=90.0, max_sun_angle_deg=80.0)
@@ -234,6 +259,47 @@ class TestDispatch:
         begins = [float(e.begin) for e in ditl.plan if int(e.obsid) == TOO]
         assert begins and min(begins) >= T0 + 3 * HOUR
 
+    def test_a_trigger_that_holds_by_not_after_submits_the_too(self) -> None:
+        config = make_config(HOURS)
+        too = _too(
+            config,
+            trigger={
+                "min_sun_angle_deg": RANGE[0],
+                "max_sun_angle_deg": RANGE[1],
+                "not_after": T0 + 3 * HOUR,
+            },
+        )
+        ditl = _run(config, too)
+        assert T0 + 2 * HOUR <= too.submit_time <= T0 + 2 * HOUR + 15 * MIN
+        assert too.executed and not too.trigger_expired
+        assert not any("not submitted" in e.description for e in ditl.log.events)
+
+    def test_a_trigger_that_has_not_held_by_not_after_never_does(self) -> None:
+        """The boresight enters the range about two hours into the run, after
+        the trigger's latest time of one hour."""
+        config = make_config(HOURS)
+        too = _too(
+            config,
+            trigger={
+                "min_sun_angle_deg": RANGE[0],
+                "max_sun_angle_deg": RANGE[1],
+                "not_after": T0 + HOUR,
+            },
+        )
+        ditl = _run(config, too)
+        assert too.pending_trigger and too.trigger_expired and not too.executed
+        assert too.submit_time == 0.0
+        assert all(int(e.obsid) != TOO for e in ditl.plan)
+        assert all(int(t.obsid) != TOO for t in ditl.queue.targets)
+        assert not any("triggered" in e.description for e in ditl.log.events)
+        expired = [e for e in ditl.log.events if "not submitted" in e.description]
+        # Logged once, at the first step after the latest time.
+        assert [e.time for e in expired] == [T0 + HOUR + STEP]
+        assert expired[0].obsid == TOO
+        # The angle was in the range later in the run.
+        angles = ditl.telemetry.housekeeping.sun_angle_deg
+        assert any(RANGE[0] <= angle <= RANGE[1] for angle in angles)
+
     def test_a_condition_never_met_never_submits_the_too(self) -> None:
         config = make_config(HOURS)
         too = _too(config, trigger={"min_sun_angle_deg": 170, "max_sun_angle_deg": 180})
@@ -272,6 +338,34 @@ class TestRolling:
         )
         response = ditl.too_response_times()[TOO]
         assert response is not None and response <= 30 * MIN
+        assert ditl.validate_plan_matches_execution() == []
+
+    def test_a_rolling_run_does_not_submit_the_too_after_not_after(self) -> None:
+        """The condition holds at every step, and the latest time is before
+        the run begins."""
+        config = make_config(HOURS)
+        too = _too(
+            config,
+            trigger={
+                "min_sun_angle_deg": 0,
+                "max_sun_angle_deg": 180,
+                "not_after": T0 - HOUR,
+            },
+        )
+        ditl = RollingHorizonDITL(
+            config,
+            _targets(config),
+            begin=BEGIN,
+            end=BEGIN + timedelta(hours=4),
+            replan_interval=timedelta(hours=4),
+        )
+        ditl.step_size = STEP
+        ditl.submit_too(too)
+        assert ditl.calc()
+        assert too.pending_trigger and too.trigger_expired
+        assert all(int(e.obsid) != TOO for e in ditl.plan)
+        expired = [e for e in ditl.log.events if "not submitted" in e.description]
+        assert [e.time for e in expired] == [T0]
         assert ditl.validate_plan_matches_execution() == []
 
 
