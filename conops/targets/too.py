@@ -38,6 +38,62 @@ _REQUEST_FIELDS = (
 )
 
 
+class SunAngleTrigger(BaseModel):
+    """A condition on the run that submits a Target of Opportunity when it
+    first holds: the angle between the spacecraft boresight and the Sun,
+    which the telemetry records as ``sun_angle_deg``, is within a range,
+    at or after an optional earliest time."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    min_sun_angle_deg: float = Field(
+        ge=0.0,
+        le=180.0,
+        description="The least boresight-to-Sun angle that releases the ToO, in degrees",
+    )
+    max_sun_angle_deg: float = Field(
+        ge=0.0,
+        le=180.0,
+        description=(
+            "The greatest boresight-to-Sun angle that releases the ToO, in degrees"
+        ),
+    )
+    not_before: float | None = Field(
+        default=None,
+        exclude_if=lambda v: v is None,
+        description=(
+            "The earliest time the ToO may be released, in Unix seconds, a "
+            "datetime or an ISO string; None for any time in the run"
+        ),
+    )
+
+    @field_validator("not_before", mode="before")
+    @classmethod
+    def _coerce_time(cls, v: float | int | str | datetime | None) -> float | None:
+        return None if v is None else unixtime_from(v)
+
+    @field_serializer("not_before", when_used="json")
+    def _serialize_time(self, v: float | None) -> str | None:
+        if v is None:
+            return None
+        return datetime.fromtimestamp(v, tz=timezone.utc).isoformat()
+
+    @model_validator(mode="after")
+    def _ordered(self) -> SunAngleTrigger:
+        if self.max_sun_angle_deg < self.min_sun_angle_deg:
+            raise ValueError(
+                "max_sun_angle_deg must not be less than min_sun_angle_deg"
+            )
+        return self
+
+    def holds(self, utime: float, sun_angle_deg: float) -> bool:
+        """Whether the condition holds at ``utime`` with the boresight
+        ``sun_angle_deg`` from the Sun."""
+        if self.not_before is not None and utime < self.not_before:
+            return False
+        return self.min_sun_angle_deg <= sun_angle_deg <= self.max_sun_angle_deg
+
+
 class TOORequest(BaseModel):
     """A Target of Opportunity: any request, with the time it is submitted,
     the latest time its collection may begin, and whether it may cut short
@@ -74,8 +130,35 @@ class TOORequest(BaseModel):
             "it waits for that observation to end"
         ),
     )
+    trigger: SunAngleTrigger | None = Field(
+        default=None,
+        exclude_if=lambda v: v is None,
+        description=(
+            "A condition on the run that submits the ToO: at the first step "
+            "at which it holds, submit_time is set to that step's time. Not "
+            "with a submit_time. None for a ToO submitted at submit_time"
+        ),
+    )
+    deadline_after_trigger_seconds: float | None = Field(
+        default=None,
+        ge=0.0,
+        exclude_if=lambda v: v is None,
+        description=(
+            "With a trigger, the deadline as seconds after the time the "
+            "trigger submits the ToO, in place of deadline"
+        ),
+    )
     executed: bool = Field(default=False, exclude=True)
     """Run state: whether the ToO has been taken up. Not written to a file."""
+    released: bool = Field(
+        default=False,
+        exclude_if=lambda v: v is False,
+        description=(
+            "Run state: whether the trigger has submitted the ToO. Once it "
+            "has, submit_time is the time it did, and both are written to a "
+            "file, so that the ToO loads again as one submitted at that time"
+        ),
+    )
 
     @model_validator(mode="before")
     @classmethod
@@ -126,6 +209,43 @@ class TOORequest(BaseModel):
         if self.deadline is None and getattr(request, "deadline", None) is not None:
             self.deadline = float(request.deadline)  # type: ignore[attr-defined]
         return self
+
+    @model_validator(mode="after")
+    def _trigger_sets_the_submit_time(self) -> TOORequest:
+        if self.trigger is None:
+            if self.deadline_after_trigger_seconds is not None:
+                raise ValueError("deadline_after_trigger_seconds needs a trigger")
+            return self
+        if self.released:
+            # Its trigger set the submit time and the deadline in a run.
+            return self
+        if self.submit_time:
+            raise ValueError(
+                "a ToO with a trigger is submitted when the trigger holds; give "
+                "the trigger's not_before in place of submit_time"
+            )
+        if (
+            self.deadline_after_trigger_seconds is not None
+            and self.deadline is not None
+        ):
+            raise ValueError(
+                "give deadline or deadline_after_trigger_seconds, not both"
+            )
+        return self
+
+    @property
+    def pending_trigger(self) -> bool:
+        """Whether the ToO has a trigger that has not submitted it yet."""
+        return self.trigger is not None and not self.released
+
+    def release(self, utime: float) -> None:
+        """Submit the ToO at ``utime``, when its trigger first holds: its
+        ``submit_time`` is ``utime`` and a deadline given relative to the
+        trigger counts from it."""
+        self.released = True
+        self.submit_time = utime
+        if self.deadline_after_trigger_seconds is not None:
+            self.deadline = utime + self.deadline_after_trigger_seconds
 
     # The request's fields, as the dispatch and rolling runs read them, and
     # set on the request when a caller changes a ToO before a run.
