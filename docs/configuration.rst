@@ -1684,7 +1684,10 @@ score:
 * A target with an ``earliest_start`` (``queue.add(..., earliest_start=...)``),
   the earliest time science collection may begin, cannot be selected before
   that time. Dispatch ends a lower-merit snapshot when such a target's window
-  opens, so the target can be selected then (see :doc:`planning`).
+  opens, so the target can be selected then (see :doc:`planning`). With
+  ``collect_at_opening`` (``queue.add(..., collect_at_opening=True)``) the target
+  is selected a slew and its setup before that time, so that it is collecting
+  when the window opens.
 * A target with ``visit_windows`` is selected only while one of its windows is
   open and not yet visited. Each window opens in the same way as an earliest
   start.

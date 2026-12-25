@@ -74,6 +74,20 @@ class Pointing(PlanEntry):
             "without a deadline is not protected"
         ),
     )
+    collect_at_opening: bool = Field(
+        default=False,
+        exclude_if=lambda v: v is False,
+        description=(
+            "Whether dispatch has the target collecting when its window "
+            "opens: the opening is its earliest start, its visit window's "
+            "start or its group's. Dispatch selects the target one slew and "
+            "its setup before the opening, and ends the observation before it "
+            "the longest slew the ACS can take, a step and the setup before "
+            "the opening. False: dispatch selects the target when its window "
+            "opens, and collection begins a slew and the setup later. The "
+            "planners begin collection at the opening with either value"
+        ),
+    )
     sequence: ObservationSequence | None = Field(
         default=None,
         exclude_if=lambda v: v is None,
@@ -382,6 +396,7 @@ class Pointing(PlanEntry):
             earliest_start=window.start,
             deadline=window.deadline,
             protect_opening=self.protect_opening,
+            collect_at_opening=self.collect_at_opening,
             visit=index,
             roll_deg=roll_deg,
             roll_offset_deg=roll_offset,
