@@ -232,16 +232,19 @@ class ScheduledActivity(BaseModel):
             "plan built once ahead of the run does not accept it"
         ),
     )
-    parallel_during: tuple[Literal["slew", "settle", "dump"], ...] = Field(
+    parallel_during: tuple[Literal["slew", "settle", "setup", "dump"], ...] = Field(
         default=(),
         description=(
             "For a parallel activity: the times without a collecting "
             "observation in which it may also be taken. 'slew': while the "
             "spacecraft turns toward an observation. 'settle': the settling "
             "wait that ends that slew, before the observation's setup and "
-            "collection. 'dump': while a thruster dump activity fires. "
-            "for_instrument is put in the activity's mode for the time taken, "
-            "in place of its mode for the slew or the dump. Dispatch applies "
+            "collection. 'setup': the observation's setup time "
+            "(ObservationTiming.setup_seconds), from the end of the settling "
+            "wait until collection begins. 'dump': while a thruster dump "
+            "activity fires. for_instrument is put in the activity's mode "
+            "for the time taken, in place of its mode for the slew, the "
+            "setup step or the dump. Dispatch applies "
             "it; planned and rolling runs take the activity only beside "
             "collecting observations. Empty: only beside a collecting "
             "observation"
@@ -548,7 +551,7 @@ def periodic_activities(
     skip_if_unused_seconds: float | None = None,
     parallel_lead_seconds: float | None = None,
     parallel_only: bool = False,
-    parallel_during: Sequence[Literal["slew", "settle", "dump"]] = (),
+    parallel_during: Sequence[Literal["slew", "settle", "setup", "dump"]] = (),
     settled_seconds: float = 0.0,
     settled_sun_vector_change_deg: float = 0.0,
 ) -> list[ScheduledActivity]:
