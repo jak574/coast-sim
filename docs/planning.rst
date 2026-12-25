@@ -1039,6 +1039,10 @@ a parallel activity is also not taken beside an observation of the named request
 or category, or in the slew into it. ``inside`` has no effect on a block, which
 waits for the observation under way whatever its category.
 
+Where dispatch chooses the start of the request, the rule is given on the request
+instead: ``wait_after`` holds the request until a stated time after the activity
+last ended (see `A wait after an activity or another observation`_).
+
 A ``fixed`` activity cannot have exclusions.
 
 ``repeat_interval_seconds`` and ``exclusions`` are applied by dispatch. The
@@ -1480,6 +1484,75 @@ A member of a consecutive group that names a request outside its group can stop
 dispatch from selecting any target: once the group is under way it holds back the
 outside request, and the member waits for that request. The order inside a
 consecutive group is given by the group's ``members``.
+
+A wait after an activity or another observation
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+A request can be kept from starting soon after something that would affect its data,
+such as a faint exposure that must not come within hours of a lamp calibration or of
+a bright star on the same detector. ``wait_after`` on a
+:class:`~conops.targets.Pointing` is a list of
+:class:`~conops.targets.pointing.WaitAfter` entries. Each entry gives ``seconds`` and
+names what the request waits after: a scheduled activity by its name (``activity``),
+another request by its observation ID (``request``), or every request of an
+observation category (``category``).
+
+.. code-block:: python
+
+   from conops.targets import Pointing, WaitAfter
+
+   faint = Pointing(
+       config=config, obsid=100, name="faint field", ra=40, dec=-10,
+       merit=60, ss_max=4 * 3600,
+       wait_after=[
+           WaitAfter(activity="Lamp calibration", seconds=4 * 3600),
+           WaitAfter(category="Standard stars", seconds=2 * 3600),
+       ],
+   )
+
+Dispatch does not select the request until the stated seconds have passed since what
+the entry names last ended. For an activity, the end counted is the end of a block's
+hold or of a stretch taken beside an observation (``parallel_lead_seconds``), and
+the repeats of an activity count because they have its name. For a request or a
+category, the end counted is the time an observation of it stopped collecting,
+whether it finished or was cut short. A request with several entries waits until
+every one of them has passed. Other targets are selected by merit in the meantime,
+and dispatch logs the targets it holds back for this reason, with the time the wait
+ends and the entry that sets it. A Target of Opportunity with ``wait_after`` does not
+interrupt the observation under way before its wait has passed.
+
+The wait counts from ends that have already happened in the run, so an activity or a
+request that comes later holds nothing back: the faint request above can be observed
+shortly before a lamp block that is scheduled after it. ``exclusions`` on the
+activity (see `Keeping an activity clear of requests`_) keeps a block away from a
+request whose ``earliest_start`` is given.
+
+The request's own ``earliest_start``, ``deadline`` and visit windows apply as usual.
+Dispatch selects a request with ``collect_at_opening`` a slew and its setup before
+its opening, and for such a request the wait has to have passed by the opening, which
+is when it begins collecting. Dispatch keeps time for a request with
+``protect_opening``, ``collect_at_opening`` or a deadline while it waits, as it does
+without ``wait_after``. If the wait has not passed when the request would be
+selected, the request stays held until it has: a request with ``collect_at_opening``
+or ``protect_opening`` then begins after its opening, and a request whose deadline
+or visit window passes during the wait is not observed in that window. Dispatch does
+not shorten or move an observation or an activity block that has already been taken
+to prevent this.
+
+A parallel activity is taken one step at a time, so dispatch can leave steps of it
+untaken for a request that waits after it. Dispatch takes no step of the activity
+beside an observation of such a request, or in the slew into one. For a request with
+``protect_opening`` or ``collect_at_opening``, dispatch also takes no step of the
+activity that would end less than the wait before the request's opening. It takes
+none after the opening either until the request has used its exposure or can no
+longer be observed. The log has an entry the first time a step of an activity is
+left untaken for a request's opening. What is left of a parallel activity at its
+start is held as a block unless the activity is ``parallel_only``, and a block is
+held at its time whatever waits after it, so a block inside that time delays the
+request as described above.
+
+``wait_after`` is honored by dispatch only. A planning scheduler raises an error
+when it is given a target that sets it, in a planned run and in rolling replanning.
 
 Time budgets
 ^^^^^^^^^^^^

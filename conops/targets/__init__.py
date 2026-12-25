@@ -35,7 +35,7 @@ from .plan_metadata import (
     attach_tle_plan_metadata,
 )
 from .plan_schema import PlanEntrySchema, PlanSchema
-from .pointing import MovingPointing, Pointing
+from .pointing import MovingPointing, Pointing, WaitAfter
 from .program import Program
 from .sequence import ObservationSequence, SequenceStep
 from .target_queue import Queue, TargetQueue, TargetSlewEstimate
@@ -56,6 +56,7 @@ __all__ = [
     "TrackPoint",
     "VisitSeries",
     "VisitWindow",
+    "WaitAfter",
     "cadence_windows",
     "visit_windows",
     "track_from_table",

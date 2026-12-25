@@ -392,6 +392,9 @@ class QueueDITL(DITLMixin, DITLStats):
         self._exclusion_starts: dict[int, list[tuple[float, float]]] = {}
         """The request starts each activity with exclusions keeps clear of,
         by its obsid, as ``(start, seconds before it)``."""
+        self._activities_kept_for: set[tuple[int, int]] = set()
+        """Each parallel activity and timed request, by their obsids, for
+        which the event that the activity is not taken has been logged."""
         self._dump_stretches: list[ParallelActivity] = []
         """The stretches of parallel activities taken during the thruster
         dump under way, recorded on its plan entry when it ends."""
@@ -606,11 +609,12 @@ class QueueDITL(DITLMixin, DITLStats):
             within_budget = getattr(self.queue, "_within_budget", None)
             if within_budget is not None and not within_budget(target):
                 continue
-            # Nor is a request that follows one not yet observed, which
-            # admission refuses as well.
-            if (
-                isinstance(self.queue, Queue)
-                and int(target.obsid) in self.queue.order_holds()
+            # Nor is a request that follows one not yet observed, or that
+            # waits after something that has ended, which admission refuses
+            # as well.
+            if isinstance(self.queue, Queue) and (
+                int(target.obsid) in self.queue.order_holds()
+                or int(target.obsid) in self.queue.wait_holds(utime)
             ):
                 continue
             visibility_window = target.visible(utime, utime)
@@ -1103,6 +1107,9 @@ class QueueDITL(DITLMixin, DITLStats):
             self._gsp_slew_plan_entries.clear()
             self._synced_executed_slew_count = 0
             self._ppt_unavailable = None
+        if isinstance(self.queue, Queue):
+            self.queue.last_ended.clear()
+        self._activities_kept_for.clear()
         self._ppt_optimum_roll_cache.clear()
         self._momentum_recovery = None
         self._momentum_idle_certificate = None
@@ -1169,6 +1176,9 @@ class QueueDITL(DITLMixin, DITLStats):
                 ra, dec, roll, obsid = self.acs.pointing(utime)
                 self._sync_acs_slew_metadata()
                 mode = self.acs.get_mode(utime)
+
+            # Record what is under way for the requests that wait after it
+            self._note_ends(utime)
 
             # Submit a ToO whose trigger holds at this step's attitude
             self._release_triggered_toos(utime, ra, dec)
@@ -1455,6 +1465,12 @@ class QueueDITL(DITLMixin, DITLStats):
                 utime,
             ):
                 continue
+            if self._kept_for_waiting_request(
+                activity,
+                host if host is not None else span.host if span else None,
+                utime,
+            ):
+                continue
             if activity.skippable:
                 since, until = self._instrument_unused(name, utime)
                 if activity.model_copy(update={"begin": utime}).skipped_in(
@@ -1697,6 +1713,80 @@ class QueueDITL(DITLMixin, DITLStats):
             for exclusion in activity.exclusions
         )
 
+    def _kept_for_waiting_request(
+        self,
+        activity: ScheduledActivity,
+        host: Pointing | ScheduledActivity | None,
+        utime: float,
+    ) -> bool:
+        """Whether a step of the parallel ``activity`` from ``utime`` is not
+        taken because of a request that waits after it
+        (``Pointing.wait_after``): ``host`` is an observation of such a
+        request, or the step would hold a timed request past its opening."""
+        if not isinstance(self.queue, Queue):
+            return False
+        if isinstance(host, Pointing):
+            run = self._sequence
+            request = run.parent if run is not None else self._request_of(host)
+            waits = getattr(request, "wait_after", None)
+            # A test double's target waits for nothing.
+            if isinstance(waits, list) and any(
+                wait.activity == activity.name for wait in waits
+            ):
+                return True
+        obsid = self.queue.timed_request_delayed_by(
+            activity.name, utime + self.step_size, utime
+        )
+        if obsid is None:
+            return False
+        assert activity.obsid is not None
+        if (activity.obsid, obsid) not in self._activities_kept_for:
+            self._activities_kept_for.add((activity.obsid, obsid))
+            self.log.log_event(
+                utime=utime,
+                event_type="ACTIVITY",
+                description=(
+                    f"Scheduled activity {activity.name} not taken beside "
+                    f"observations: request {obsid} waits after it and "
+                    "would begin late"
+                ),
+                obsid=activity.obsid,
+                acs_mode=self.acs.acsmode,
+            )
+        return True
+
+    def _note_ends(self, utime: float) -> None:
+        """Tell the queue what is under way on the step from ``utime``, for
+        the requests that wait after it (``Pointing.wait_after``): the block
+        of a scheduled activity during its hold, or the collecting
+        observation's request and category. Each is recorded as ended at
+        the end of the step, or at its own end where that is sooner, so the
+        record is its last end once it has stopped."""
+        if not isinstance(self.queue, Queue):
+            return
+        step_end = utime + self.step_size
+        active = self._active_activity
+        if active is not None:
+            if self._activity_hold_begin <= utime < self._activity_end:
+                self.queue.note_ended(
+                    "activity", active.name, min(step_end, self._activity_end)
+                )
+            return
+        ppt = self.ppt
+        if (
+            ppt is None
+            or ppt == self.charging_ppt
+            or ppt.collection_begin is None
+            or ppt.collection_end is None
+            or not float(ppt.collection_begin) <= utime < float(ppt.collection_end)
+        ):
+            return
+        end = min(step_end, float(ppt.collection_end))
+        run = self._sequence
+        request = run.parent if run is not None else self._request_of(ppt)
+        self.queue.note_ended("request", int(request.obsid), end)
+        self.queue.note_ended("category", self.merit_model.category(request).name, end)
+
     def _make_repeats(self, utime: float) -> None:
         """Make the next repeat of each repeating activity that no longer
         waits (``ScheduledActivity.repeat_interval_seconds``): it has begun
@@ -1876,6 +1966,8 @@ class QueueDITL(DITLMixin, DITLStats):
             )
         done = self._parallel_done.get(activity.obsid, 0.0) + taken
         self._parallel_done[activity.obsid] = done
+        if isinstance(self.queue, Queue):
+            self.queue.note_ended("activity", activity.name, end)
         if left <= taken:
             record["completed"] = True
             self._replace_activity(activity, None)
