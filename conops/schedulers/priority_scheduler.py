@@ -585,6 +585,13 @@ class PriorityScheduler:
         config.recorder_views(refresh=True)
         self.config = config
         self.targets = list(targets)
+        for target in self.targets:
+            if getattr(target, "any_visit_window", False) is True:
+                raise ValueError(
+                    f"target {target.obsid} is visited in any one of its visit "
+                    "windows (any_visit_window), which the planning schedulers "
+                    "do not support; use dispatch"
+                )
         self._targets_by_obsid: dict[int, Pointing] = {
             int(target.obsid): target for target in self.targets
         }
