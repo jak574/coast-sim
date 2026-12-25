@@ -2,6 +2,7 @@ from .activity import (
     ACTIVITY_OBSID,
     DESATURATION_OBSID,
     ActivityExclusion,
+    ActivitySlew,
     ScheduledActivity,
     assign_obsids,
 )
@@ -46,6 +47,7 @@ __all__ = [
     "ACTIVITY_OBSID",
     "DESATURATION_OBSID",
     "ActivityExclusion",
+    "ActivitySlew",
     "ScheduledActivity",
     "assign_obsids",
     "ObservationSequence",

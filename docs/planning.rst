@@ -848,6 +848,67 @@ activity beside collecting observations as before. The power of a stretch is dra
 when the stretch is taken, and the battery ledger the planners keep does not count
 it, as it does not count a stretch taken beside an observation.
 
+Activities tied to a slew
+^^^^^^^^^^^^^^^^^^^^^^^^^
+
+A calibration can belong to a slew and have no time of its own, such as a set of
+dark frames taken while the spacecraft turns away from each observation of one
+category, or a calibration taken on the way to a named target. ``during_slew``
+ties an activity to such slews, and the activity then needs no ``begin``::
+
+    ScheduledActivity(
+        name="Dark frames",
+        duration_seconds=300,
+        instrument_modes={"Spectrograph": "dark"},
+        data_gb=0.5,
+        for_instrument="Spectrograph",
+        during_slew=ActivitySlew(category="Deep", side="leaving"),
+    )
+
+An :class:`~conops.targets.activity.ActivitySlew` names one request (``request``,
+the request's name) or one observation category (``category``), and a ``side``.
+With ``side="into"`` the activity is taken in each slew that brings the spacecraft
+to an observation of that request or category. With ``side="leaving"`` it is taken
+in the slew into the next observation that dispatch makes after an observation of
+that request or category. Where a ground contact, a charging hold or the block of
+another activity came between the two observations, the slew used is still the one
+into the next observation. As with ``parallel_during``, a slew to a charging
+attitude, to a ground contact or to an activity's own attitude is not used. A step
+of a sequence visit counts as an observation of the visit's request, and a slew
+between two observations of the same request is not used. The roll between two
+steps of a visit and the return to a request whose observation was interrupted are
+such slews.
+
+Dispatch takes the activity once in each matching slew, starting at the simulation
+step at which the slew begins. For the time taken, ``for_instrument`` is in the
+activity's mode, which must be one of its internal modes
+(``InstrumentMode.internal``), the payload draws that mode's power, and the
+activity's share of its data goes on the recorder. The stretch is recorded on the
+plan entry of the observation slewed to (``PlanEntry.parallel_activities``) and in
+``parallel_activities`` on the run. The activity is not taken in a slew whose own
+modes (``slew_instrument_modes``) put ``for_instrument`` in an observing mode. No
+block is held for the activity, and no observation is delayed, ended or passed
+over for it.
+
+The slew keeps its length whatever the activity's duration. Where the slew is
+shorter than the activity, the activity is taken until the spacecraft stops moving
+and the rest is left undone for that slew: the data stored is the share of
+``data_gb`` for the time taken, ``untaken_activities`` on the run lists what was
+left, and the log has an entry for it. An activity that sets
+``parallel_during=("settle",)`` runs on through the settling wait that ends the
+slew. Each matching slew starts the activity again at its full duration. Activities
+tied to the same slew are taken one after the other, because dispatch takes one
+parallel activity at a time.
+
+Where ``begin`` is given, slews that begin before it are not used. An activity with
+``during_slew`` cannot set ``parallel_lead_seconds``, ``parallel_only``, ``fixed``,
+``slide_seconds``, ``repeat_interval_seconds``, ``exclusions``,
+``skip_if_unused_seconds`` or ``settled_seconds``, and ``"settle"`` is the only
+time ``parallel_during`` can add to the slew.
+
+``during_slew`` is applied by dispatch. The planners and a rolling planned run
+raise ``ValueError`` when given an activity that sets it.
+
 Sliding and fixed activities
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 

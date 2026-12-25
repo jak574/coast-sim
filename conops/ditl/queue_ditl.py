@@ -336,8 +336,17 @@ class QueueDITL(DITLMixin, DITLStats):
         self._activity_slew: Slew | None = None
         self._activity_context: SchedulingContext | None = None
         self._activities_left: list[ScheduledActivity] = [
-            a for a in self.activities if not a.parallel_only
+            a for a in self.activities if not a.parallel_only and a.during_slew is None
         ]
+        self._slew_activities_left: list[ScheduledActivity] = []
+        """What is left, for the slew under way, of each activity tied to
+        it (``ScheduledActivity.during_slew``)."""
+        self._has_slew_activities = any(a.during_slew for a in self.activities)
+        self._slew_activities_until: float = 0.0
+        """When the slew those activities are taken in ends."""
+        self._slew_from: tuple[int, str, str] | None = None
+        """The obsid, request name and category of the last observation
+        slewed to, which the next slew leaves."""
         self._parallel_only_left: list[ScheduledActivity] = [
             a for a in self.activities if a.parallel_only
         ]
@@ -347,7 +356,9 @@ class QueueDITL(DITLMixin, DITLStats):
         delayed for them."""
         self.untaken_activities: list[ScheduledActivity] = []
         """What was left of each parallel-only activity when the time in
-        which it could be taken ended, in time order."""
+        which it could be taken ended, and of each activity tied to a slew
+        (``ScheduledActivity.during_slew``) when that slew ended, in time
+        order."""
         self.skipped_activities: list[ScheduledActivity] = []
         """Activities not held because the instrument each serves observed
         nothing around it (``ScheduledActivity.skip_if_unused_seconds``)."""
@@ -1177,6 +1188,10 @@ class QueueDITL(DITLMixin, DITLStats):
                 mode, utime, ra, dec, roll, obsid
             )
 
+            # Offer a slew that began at this step to the activities tied to it
+            if self._has_slew_activities and self.ppt is not self._parallel_host:
+                self._take_activities_in_parallel(utime, mode, slew_began=True)
+
             # Record pointing and mode
             self._record_pointing_data(ra, dec, roll, obsid, mode)
 
@@ -1339,6 +1354,8 @@ class QueueDITL(DITLMixin, DITLStats):
         self._activities_left = kept
         swapped = [new if a is old else a for a in self._parallel_only_left]
         self._parallel_only_left = [a for a in swapped if a is not None]
+        swapped = [new if a is old else a for a in self._slew_activities_left]
+        self._slew_activities_left = [a for a in swapped if a is not None]
         if self._activity_waiting is old:
             self._activity_waiting = new
 
@@ -1370,14 +1387,18 @@ class QueueDITL(DITLMixin, DITLStats):
             return None
         return ppt
 
-    def _take_activities_in_parallel(self, utime: float, mode: ACSMode) -> None:
+    def _take_activities_in_parallel(
+        self, utime: float, mode: ACSMode, *, slew_began: bool = False
+    ) -> None:
         """Take a step of the first parallel activity that can be taken beside
         the observation collecting now (``ScheduledActivity.
         parallel_lead_seconds``): its instrument, in a non-observing mode in
         the observation, is put in the activity's mode for the step, the
         activity's data for the step is stored, and the block the activity
         would hold is shortened by the step, or dropped once nothing is left
-        of it."""
+        of it. ``slew_began``: the call follows the start of a slew at this
+        step, and only the activities tied to that slew
+        (``ScheduledActivity.during_slew``) are taken."""
         if not self._parallel_whole:
             return
         self._drop_untaken_activities(utime)
@@ -1393,6 +1414,9 @@ class QueueDITL(DITLMixin, DITLStats):
                         float(getattr(ppt, "sun_vector_change_deg", 0.0) or 0.0),
                     )
                 )
+            self._end_slew_activities(utime, slew_over=True)
+            self._begin_slew_activities(ppt)
+        self._end_slew_activities(utime)
         host = self._parallel_host_at(utime, mode)
         span = None if host is not None else self._parallel_span_at(utime, mode)
         if host is not None:
@@ -1402,13 +1426,19 @@ class QueueDITL(DITLMixin, DITLStats):
         else:
             return
         payload = self.config.payload
-        for activity in (*self._parallel_only_left, *self._activities_left):
+        others = (
+            () if slew_began else (*self._parallel_only_left, *self._activities_left)
+        )
+        for activity in (*self._slew_activities_left, *others):
             if activity.parallel_from > utime:
                 continue
             name = activity.for_instrument
             if not activity.parallel or name is None or activity.obsid is None:
                 continue
-            if span is not None and span.kind not in activity.parallel_during:
+            during = activity.parallel_during
+            if activity.during_slew is not None:
+                during = ("slew", *during)
+            if span is not None and span.kind not in during:
                 continue
             host_mode = host_modes.get(name)
             if host_mode is not None and payload.observes_in(name, host_mode):
@@ -1491,6 +1521,58 @@ class QueueDITL(DITLMixin, DITLStats):
             modes=ppt.slew_instrument_modes() or {},
             stretches=ppt.parallel_activities,
         )
+
+    def _begin_slew_activities(self, ppt: Pointing) -> None:
+        """Offer, for the slew into ``ppt``, each activity tied to it
+        (``ScheduledActivity.during_slew``): the slew is into an observation
+        of the request or category the activity names, or follows one. A
+        slew between two observations of one request is not used, and
+        neither is a slew to a charging attitude."""
+        if ppt == self.charging_ppt:
+            return
+        run = self._sequence
+        # A step of a sequence visit belongs to the visit's request.
+        name = (
+            run.parent.name
+            if run is not None and run.parent.obsid == ppt.obsid
+            else ppt.name
+        )
+        into = (int(ppt.obsid), name, self.merit_model.category(ppt).name)
+        left, self._slew_from = self._slew_from, into
+        begin, slewtime = float(ppt.begin), float(ppt.slewtime or 0.0)
+        if slewtime <= 0.0 or (left is not None and left[0] == into[0]):
+            return
+        self._slew_activities_until = begin + slewtime
+        for given in self.activities:
+            anchor = given.during_slew
+            if anchor is None or given.begin > begin:
+                continue
+            side = into if anchor.side == "into" else left
+            if side is not None and anchor.applies_to(side[1], side[2]):
+                self._slew_activities_left.append(
+                    given.model_copy(update={"begin": begin})
+                )
+
+    def _end_slew_activities(self, utime: float, *, slew_over: bool = False) -> None:
+        """Stop offering the activities tied to the slew under way once it
+        is over, and record what was left of each."""
+        if not slew_over and utime < self._slew_activities_until:
+            return
+        for activity in self._slew_activities_left:
+            whole = self._parallel_whole.get(activity.obsid or 0, activity)
+            self.untaken_activities.append(activity)
+            self.log.log_event(
+                utime=utime,
+                event_type="ACTIVITY",
+                description=(
+                    f"Scheduled activity {activity.name} not completed in "
+                    f"its slew: {activity.duration_seconds:.0f}s of "
+                    f"{whole.duration_seconds:.0f}s left undone"
+                ),
+                obsid=activity.obsid,
+                acs_mode=self.acs.acsmode,
+            )
+        self._slew_activities_left = []
 
     def _clear_of_requests(
         self, activity: ScheduledActivity, utime: float
