@@ -3,7 +3,7 @@ from collections.abc import Callable, Mapping, Sequence
 from copy import copy, deepcopy
 from datetime import datetime, timezone
 from math import ceil, floor
-from typing import Protocol, TypedDict
+from typing import Literal, NamedTuple, Protocol, TypedDict
 
 import numpy as np
 import numpy.typing as npt
@@ -116,6 +116,22 @@ class _ScienceWindow(BaseModel):
     deadline: float
     requested: float
     collection_begin: float
+
+
+class _ParallelSpan(NamedTuple):
+    """A time without a collecting observation in which a parallel activity
+    may be taken (``ScheduledActivity.parallel_during``)."""
+
+    kind: Literal["slew", "settle", "dump"]
+    host: Pointing | ScheduledActivity
+    """The observation slewed to, or the thruster dump."""
+    stopped: float
+    """When a slew stops moving and its settling wait begins."""
+    end: float
+    modes: dict[str, str]
+    """The instrument modes the slew or the dump names."""
+    stretches: list[ParallelActivity]
+    """Where the stretches taken are recorded."""
 
 
 class _PausedActivity(BaseModel):
@@ -341,6 +357,9 @@ class QueueDITL(DITLMixin, DITLStats):
         """When each observation's slew stopped moving and how far it moved
         the Sun's direction in the body frame, in degrees."""
         self._parallel_host: object | None = None
+        self._dump_stretches: list[ParallelActivity] = []
+        """The stretches of parallel activities taken during the thruster
+        dump under way, recorded on its plan entry when it ends."""
         self._check_parallel_activities()
         self._activity_end: float = 0.0
         self._activity_attitude: tuple[float, float, float] = (0.0, 0.0, 0.0)
@@ -1330,15 +1349,21 @@ class QueueDITL(DITLMixin, DITLStats):
                     )
                 )
         host = self._parallel_host_at(utime, mode)
-        if host is None:
+        span = None if host is not None else self._parallel_span_at(utime, mode)
+        if host is not None:
+            host_modes = host.instrument_modes_at(utime)
+        elif span is not None:
+            host_modes = span.modes
+        else:
             return
-        host_modes = host.instrument_modes_at(utime)
         payload = self.config.payload
         for activity in (*self._parallel_only_left, *self._activities_left):
             if activity.parallel_from > utime:
                 continue
             name = activity.for_instrument
             if not activity.parallel or name is None or activity.obsid is None:
+                continue
+            if span is not None and span.kind not in activity.parallel_during:
                 continue
             host_mode = host_modes.get(name)
             if host_mode is not None and payload.observes_in(name, host_mode):
@@ -1351,8 +1376,68 @@ class QueueDITL(DITLMixin, DITLStats):
                     since, until
                 ):
                     continue
-            self._take_parallel_step(activity, host, utime)
+            if host is not None:
+                assert host.collection_end is not None
+                self._take_parallel_step(
+                    activity,
+                    host,
+                    utime,
+                    until=float(host.collection_end),
+                    stretches=host.parallel_activities,
+                )
+            elif span is not None:
+                self._take_parallel_step(
+                    activity,
+                    span.host,
+                    utime,
+                    # A slew's stretch runs on through the settling wait
+                    # where the activity may be taken in both.
+                    until=span.end
+                    if span.kind != "slew" or "settle" in activity.parallel_during
+                    else span.stopped,
+                    stretches=span.stretches,
+                )
             return
+
+    def _parallel_span_at(self, utime: float, mode: ACSMode) -> _ParallelSpan | None:
+        """The time without a collecting observation that ``utime`` is in,
+        for an activity that may be taken there (``ScheduledActivity.
+        parallel_during``): the slew into an observation, the settling wait
+        that ends the slew, or a thruster dump activity that is firing.
+        None at any other time, and in safe mode."""
+        if self.acs.in_safe_mode:
+            return None
+        active = self._active_activity
+        if active is not None:
+            if (
+                not active.desaturation
+                or mode != ACSMode.DESAT
+                or not self._activity_hold_begin <= utime < self._activity_end
+            ):
+                return None
+            return _ParallelSpan(
+                kind="dump",
+                host=active,
+                stopped=self._activity_end,
+                end=self._activity_end,
+                modes=active.instrument_modes,
+                stretches=self._dump_stretches,
+            )
+        ppt = self.ppt
+        if ppt is None or mode != ACSMode.SLEWING or ppt == self.charging_ppt:
+            return None
+        end = float(ppt.begin) + float(ppt.slewtime or 0.0)
+        if not float(ppt.begin) <= utime < end:
+            return None
+        stopped = end - float(getattr(ppt, "settle_seconds", 0.0) or 0.0)
+        return _ParallelSpan(
+            kind="slew" if utime < stopped else "settle",
+            host=ppt,
+            stopped=stopped,
+            end=end,
+            modes=ppt.slew_instrument_modes() or {},
+            stretches=ppt.parallel_activities,
+        )
 
     def _drop_untaken_activities(self, utime: float) -> None:
         """Stop offering each parallel-only activity whose time has ended,
@@ -1376,12 +1461,21 @@ class QueueDITL(DITLMixin, DITLStats):
             )
 
     def _take_parallel_step(
-        self, activity: ScheduledActivity, host: Pointing, utime: float
+        self,
+        activity: ScheduledActivity,
+        host: Pointing | ScheduledActivity,
+        utime: float,
+        *,
+        until: float,
+        stretches: list[ParallelActivity],
     ) -> None:
-        assert activity.obsid is not None and host.collection_end is not None
+        """Take ``activity`` from ``utime`` for a step, or to ``until`` or
+        its own end where that is sooner, and record the stretch in
+        ``stretches``, the list kept for ``host``."""
+        assert activity.obsid is not None
         whole = self._parallel_whole.get(activity.obsid, activity)
         left = float(activity.duration_seconds)
-        taken = min(float(self.step_size), left, float(host.collection_end) - utime)
+        taken = min(float(self.step_size), left, until - utime)
         if taken <= 0.0:
             return
         data_gb = float(activity.data_gb) * taken / left
@@ -1396,7 +1490,6 @@ class QueueDITL(DITLMixin, DITLStats):
                 ),
             )
         end = utime + taken
-        stretches = host.parallel_activities
         last = stretches[-1] if stretches else None
         record = self.parallel_activities[-1] if self.parallel_activities else None
         if (
@@ -2828,6 +2921,8 @@ class QueueDITL(DITLMixin, DITLStats):
             self.config, self._activity_attitude, begin=self._activity_started
         )
         entry.end = min(utime, self._activity_end)
+        entry.parallel_activities = self._dump_stretches
+        self._dump_stretches = []
         entry.activity_resumed = self._activity_continuation
         if self._activity_continuation:
             entry.activity_requires_stationary = True
