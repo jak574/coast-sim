@@ -539,6 +539,8 @@ under way. The capacity still
 applies inside the group: a forecast that would reach the capacity during one of
 its observations is handled as described above for any observation, and a dump
 at the capacity is taken when the capacity is reached (see `At the capacity`_).
+A dump that such a forecast puts before one of the group's observations fires
+before that observation and does not wait for the group's last one.
 The setting is for dispatch, and ``create_ditl`` raises an error for a planned or
 rolling run with such a group.
 

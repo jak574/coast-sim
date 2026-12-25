@@ -102,6 +102,9 @@ class TargetQueue:
         """The requests behind those openings."""
         self._due_requests: list[Pointing] = []
         self._held_outside_group: frozenset[int] = frozenset()
+        self.passed_over: set[int] = set()
+        """Identities of targets marked done for one selection only, because
+        they cannot begin now. A consecutive group still waits for them."""
         """The requests whose protected start had come when the openings
         were computed."""
         self._openings: list[tuple[float, float, int]] | None = None
@@ -712,6 +715,8 @@ class TargetQueue:
     def _finished(self, target: Pointing) -> bool:
         """Whether ``target`` takes no more science: done, or with less
         exposure left than its minimum snapshot."""
+        if id(target) in self.passed_over:
+            return False
         if target.done:
             return True
         left = getattr(target, "exptime", None)
