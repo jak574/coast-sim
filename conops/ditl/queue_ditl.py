@@ -105,6 +105,8 @@ _ROOM_BISECTIONS = 40
 schedulers' ledger does: the recorder's red alert fires at the threshold."""
 
 _SAFE_HOLD_CANDIDATES = 50
+_SAME_POINTING_DEG = 1e-3
+"""The separation, in degrees, within which two pointings are the same one."""
 """Idle hold attitudes tried for an activity whose own attitude cannot be
 held, as the planners try (see ``priority_scheduler._SAFE_HOLD_CANDIDATES``)."""
 
@@ -404,6 +406,10 @@ class QueueDITL(DITLMixin, DITLStats):
         self._dump_pending = False
         """A thruster dump called for at the planning level, to begin once the
         observation under way has ended and before another starts."""
+        self._dumps_not_deferred: set[int] = set()
+        """The dumps called for ahead of an observation at whose pointing none
+        is taken (see ``ObservationCategory.thruster_dumps_at_pointing``): a
+        group that takes no dump inside does not hold them back."""
         """How many thruster dumps dispatch has called for."""
         self._sequence: _SequenceRun | None = None
         """The sequence visit under way, if the observation is one of its steps."""
@@ -2183,6 +2189,7 @@ class QueueDITL(DITLMixin, DITLStats):
         fixed = activity.attitude.fixed_pointing
         if (
             activity.obsid in self._automatic_dumps
+            and activity.obsid not in self._dumps_not_deferred
             and not self.acs.in_safe_mode
             and self._group_deferring_dumps(utime) is not None
             and not self._wheels_at_capacity()
@@ -2443,6 +2450,7 @@ class QueueDITL(DITLMixin, DITLStats):
                 description=(
                     f"{reached}: emergency thruster dump"
                     + (f" interrupts observation {obsid}" if obsid is not None else "")
+                    + self._no_dump_pointing_note(observing=True)
                 ),
                 obsid=obsid,
                 acs_mode=self.acs.acsmode,
@@ -2489,9 +2497,184 @@ class QueueDITL(DITLMixin, DITLStats):
                 self._resume_after_dump = self._request_of(self.ppt)
                 self._add_dump(self._dump_begin(utime))
                 return
-        if self._dump_pending and self.ppt is None and deferring is None:
+        if (
+            self._dump_pending
+            and self.ppt is None
+            and deferring is None
+            # At a pointing where none is taken, it waits for the next slew.
+            and self._no_dump_pointing(observing=False) is None
+        ):
             self._dump_pending = False
             self._add_dump(utime)
+
+    def _takes_no_dump(self, target: Pointing) -> bool:
+        """Whether no thruster dump is taken at the pointing of ``target``
+        (see ``ObservationCategory.thruster_dumps_at_pointing``)."""
+        obsid = getattr(target, "obsid", None)
+        return (
+            isinstance(obsid, (int, float))
+            and not self.merit_model.category(target).thruster_dumps_at_pointing
+        )
+
+    def _no_dump_pointing(self, *, observing: bool) -> Pointing | None:
+        """The target at whose pointing the spacecraft is, where its
+        category takes no thruster dump there (see
+        ``ObservationCategory.thruster_dumps_at_pointing``); None where a
+        dump may be taken at the attitude the spacecraft has.
+
+        The spacecraft is at a target's pointing while its boresight is at
+        the target's right ascension and declination, whether or not the
+        target is being observed, and, with ``observing``, from the slew to
+        an observation of the target until that observation ends. A dump
+        with a fixed firing attitude is fired there and is not at any
+        target's pointing."""
+        dump = self.config.spacecraft_bus.attitude_control.stored_momentum.thruster_dump
+        # A test double's configuration sets nothing.
+        if (
+            not isinstance(dump, ThrusterDumpConfig)
+            or dump.attitude.kind != "inherited"
+            or all(
+                category.thruster_dumps_at_pointing
+                for category in self.merit_model.categories.categories
+            )
+        ):
+            return None
+        if observing and self.ppt is not None and self.ppt is not self.charging_ppt:
+            request = self._observed_request()
+            if self._takes_no_dump(request):
+                return request
+        return next(
+            (
+                target
+                for target in self.queue.targets
+                if self._takes_no_dump(target)
+                and angular_separation(self.acs.ra, self.acs.dec, target.ra, target.dec)
+                <= _SAME_POINTING_DEG
+            ),
+            None,
+        )
+
+    def _no_dump_pointing_note(self, *, observing: bool) -> str:
+        """What a logged dump adds where it is taken at a pointing whose
+        category takes none, because no earlier dump kept the wheels within
+        their capacity; empty otherwise."""
+        target = self._no_dump_pointing(observing=observing)
+        if target is None:
+            return ""
+        return (
+            f", at the pointing of {target.obsid}, whose category takes no "
+            "thruster dump there"
+        )
+
+    def _dump_before_no_dump_pointing(
+        self,
+        utime: float,
+        end: float,
+        attitude_at: Callable[[float], tuple[float, float, float]],
+        motions: Sequence[Slew],
+        unloads: Sequence[float],
+    ) -> str | None:
+        """Why a dump goes before the slew to the observation just selected,
+        because none can be taken from that slew until the end of an
+        observation at whose pointing none is taken (see
+        ``ObservationCategory.thruster_dumps_at_pointing``); None where none
+        does.
+
+        The time without a dump is the observation selected, where its own
+        category takes none, and the members of its consecutive group that
+        follow it for as long as no dump can go between one and the next:
+        the earlier of the two takes none at its pointing, or the later one
+        takes none and has the same pointing. It ends with the last such
+        observation. The stored momentum is forecast over it from the
+        wheels as they are, at the attitude of the observation selected and
+        held there after it, for the time the following members still take:
+        the slews between members and any wait between them are not
+        counted. The dump goes first where that forecast reaches the
+        capacity and the same forecast from the wheels as the dump leaves
+        them does not."""
+        capacity = self.config.spacecraft_bus.attitude_control.stored_momentum.total_capacity_n_m_s
+        dump = self.config.spacecraft_bus.attitude_control.stored_momentum.thruster_dump
+        if (
+            capacity is None
+            or not isinstance(dump, ThrusterDumpConfig)
+            or dump.attitude.kind != "inherited"
+            or self._dump_called_for() is not None
+        ):
+            return None
+        request = self._observed_request()
+        stretch = self._no_dump_stretch(request)
+        if not stretch:
+            return None
+        seconds = getattr(self.queue, "_member_seconds", None)
+        if len(stretch) > 1:
+            assert callable(seconds)  # the queue gave the group's members
+            end += sum(float(seconds(target)) for target in stretch[1:])
+        begin = self._momentum_forecast_begin(utime)
+        state = self._momentum_forecast_state(attitude_at(begin))
+
+        def peak(start: npt.NDArray[np.float64]) -> float:
+            norms = self._forecast_momentum_with_dumps(
+                begin,
+                end,
+                attitude_at,
+                start_eci_n_m_s=start,
+                slew=motions,
+                unloads=unloads,
+            ).norms
+            return float(norms.max()) if len(norms) else 0.0
+
+        if peak(state) < capacity:
+            return None
+        last = stretch[-1]
+        if peak(state * dump.residual_fraction) >= capacity:
+            self.log.log_event(
+                utime=utime,
+                event_type="MOMENTUM",
+                description=(
+                    f"Stored momentum would reach the {capacity} N m s capacity "
+                    f"by the end of observation {last.obsid}, whose category "
+                    "takes no thruster dump at its pointing, and a dump before "
+                    f"the slew to {request.obsid} does not prevent it"
+                ),
+                obsid=request.obsid,
+                acs_mode=self.acs.acsmode,
+            )
+            return None
+        return (
+            f"Stored momentum would reach the {capacity} N m s capacity by the "
+            f"end of observation {last.obsid}, whose category takes no thruster "
+            f"dump at its pointing: thruster dump before the slew to {request.obsid}"
+        )
+
+    def _no_dump_stretch(self, request: Pointing) -> list[Pointing]:
+        """The observations from ``request`` on through which dispatch can
+        take no dump because of a pointing at which none is taken (see
+        :meth:`_dump_before_no_dump_pointing`), ending with the last whose
+        category takes none; empty where there is none."""
+        following: list[Pointing] = []
+        obsid = int(request.obsid)
+        group = self.merit_model.groups.group_of(obsid)
+        finished = getattr(self.queue, "_finished", None)
+        if group is not None and group.consecutive and callable(finished):
+            queued = {int(target.obsid): target for target in self.queue.targets}
+            following = [
+                queued[member]
+                for member in group.members[group.members.index(obsid) + 1 :]
+                if member in queued and not finished(queued[member])
+            ]
+        chain = [request]
+        for later in following:
+            earlier = chain[-1]
+            if not self._takes_no_dump(earlier) and not (
+                self._takes_no_dump(later)
+                and angular_separation(earlier.ra, earlier.dec, later.ra, later.dec)
+                <= _SAME_POINTING_DEG
+            ):
+                break
+            chain.append(later)
+        while chain and not self._takes_no_dump(chain[-1]):
+            chain.pop()
+        return chain
 
     def _wheels_at_capacity(self) -> bool:
         """Whether what the wheels hold has reached their capacity, without
@@ -2607,6 +2790,7 @@ class QueueDITL(DITLMixin, DITLStats):
             and ppt.collection_begin is not None
             and ppt.collection_begin <= utime < ppt.end
             and self.merit_model.category(ppt).interruptible
+            and self._no_dump_pointing(observing=True) is None
         )
 
     def _fetch_interrupted_ppt(self, utime: float, ra: float, dec: float) -> None:
@@ -2757,8 +2941,29 @@ class QueueDITL(DITLMixin, DITLStats):
             slew=motions,
             unloads=unloads,
         )
-        before_group = self._dump_before_group(
-            utime, slew, attitude_at, motions, unloads
+        # Where the spacecraft is at a pointing at which no dump is taken, no
+        # dump goes before this observation short of the capacity: the one
+        # the level calls for waits for the slew away.
+        held = self._no_dump_pointing(observing=False) is not None
+        if held and (len(norms) == 0 or norms.max() < capacity):
+            return True
+        ahead = (
+            None
+            if held
+            else self._dump_before_no_dump_pointing(
+                utime, end, attitude_at, motions, unloads
+            )
+        )
+        if ahead is not None:
+            self._dump_first(utime, ahead)
+            called = self._dump_called_for()
+            if called is not None and called.obsid is not None:
+                self._dumps_not_deferred.add(called.obsid)
+            return False
+        before_group = (
+            None
+            if held
+            else self._dump_before_group(utime, slew, attitude_at, motions, unloads)
         )
         if before_group is not None:
             if self._dump_called_for() is not None:
@@ -2800,6 +3005,7 @@ class QueueDITL(DITLMixin, DITLStats):
             return True
         if (
             not deferred
+            and not held
             and at_level > collects
             and dump.before_observation
             and self._forecast_momentum_with_dumps(
@@ -2827,7 +3033,7 @@ class QueueDITL(DITLMixin, DITLStats):
             # The dump begins inside the observation where the level is
             # reached, and the observation is taken up again after it.
             return True
-        elif at_level <= collects:
+        elif at_level <= collects and not held:
             reached = (
                 f"Fullest wheel at {norms[0] / capacity:.1%} of its capacity "
                 f"reaches the planning level {level / capacity:.1%}"
@@ -2960,6 +3166,7 @@ class QueueDITL(DITLMixin, DITLStats):
             or self._slew_dump_taken
             or self._observed_request() is self._slewed_to
             or self._group_deferring_dumps(utime) is not None
+            or self._no_dump_pointing(observing=False) is not None
         ):
             return False
         self._dump_first(
@@ -2975,7 +3182,7 @@ class QueueDITL(DITLMixin, DITLStats):
         self.log.log_event(
             utime=utime,
             event_type="MOMENTUM",
-            description=reason,
+            description=reason + self._no_dump_pointing_note(observing=False),
             obsid=ppt.obsid,
             acs_mode=self.acs.acsmode,
         )
@@ -3124,7 +3331,7 @@ class QueueDITL(DITLMixin, DITLStats):
             description=(
                 f"Stored momentum leaves the slew to {name} no room within the "
                 f"{capacity} N m s capacity at {fractions[-1]:g} of the slew rate: "
-                "thruster dump first"
+                "thruster dump first" + self._no_dump_pointing_note(observing=False)
             ),
             obsid=ppt.obsid,
             acs_mode=self.acs.acsmode,
@@ -4852,7 +5059,9 @@ class QueueDITL(DITLMixin, DITLStats):
             self.ppt is None
             and self._active_activity is None
             and (
-                not self._dump_pending or self._group_deferring_dumps(utime) is not None
+                not self._dump_pending
+                or self._group_deferring_dumps(utime) is not None
+                or self._no_dump_pointing(observing=False) is not None
             )
             and self._activity_pending(utime) is None
         ):
