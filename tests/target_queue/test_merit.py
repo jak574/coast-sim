@@ -59,6 +59,13 @@ class TestMeritBreakdown:
         assert breakdown.value == pytest.approx(12.5)
         assert breakdown.score == pytest.approx(12.25)
 
+    def test_the_sun_vector_change_is_a_cost_term(self) -> None:
+        breakdown = MeritBreakdown(base=10.0, sun_vector_change=-1.5)
+
+        assert breakdown.value == pytest.approx(10.0)
+        assert breakdown.score == pytest.approx(8.5)
+        assert "sun_vector_change=-1.500" in breakdown.describe()
+
     def test_describe_lists_nonzero_terms_only(self) -> None:
         text = MeritBreakdown(base=10.0, urgency=2.5).describe()
 
