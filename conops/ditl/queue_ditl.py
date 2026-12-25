@@ -2217,19 +2217,22 @@ class QueueDITL(DITLMixin, DITLStats):
             # The observation is the visit's first step: the forecast runs
             # over the whole visit, which is taken whole or not at all.
             end, attitude_at, motions = self._visit_forecast(ppt, slew)
+            unloads = self._visit_unloads(motions)
         else:
             end = float(ppt.end)
             attitude_at = self._observation_attitude(slew, [])
             motions = [slew]
+            unloads = []
 
         # The tracker holds the momentum at its last sample, a step ago.
         begin = self._momentum_forecast_begin(utime)
-        times, norms, _, _ = self._forecast_momentum(
+        times, norms, _, _ = self._forecast_momentum_with_dumps(
             begin,
             end,
             attitude_at,
             start_eci_n_m_s=self._momentum_forecast_state(attitude_at(begin)),
             slew=motions,
+            unloads=unloads,
         )
         if len(norms) == 0 or norms.max() < level:
             return True
@@ -2333,8 +2336,13 @@ class QueueDITL(DITLMixin, DITLStats):
                 f"{name} collects its minimum snapshot: thruster dump first"
             )
         else:
-            from_empty = self._forecast_momentum(
-                begin, end, attitude_at, start_eci_n_m_s=None, slew=motions
+            from_empty = self._forecast_momentum_with_dumps(
+                begin,
+                end,
+                attitude_at,
+                start_eci_n_m_s=None,
+                slew=motions,
+                unloads=unloads,
             ).norms
             if len(from_empty) and from_empty.max() >= capacity:
                 assert self._sequence is not None
@@ -2419,15 +2427,22 @@ class QueueDITL(DITLMixin, DITLStats):
         begin = self._momentum_forecast_begin(utime)
 
         def forecast(start: npt.ArrayLike | None) -> MomentumProfile:
+            unloads: list[float] = []
             if self._sequence is not None:
                 end, attitude_at, motions = self._visit_forecast(ppt, slew)
                 motion: Slew | Sequence[Slew] = motions
+                unloads = self._visit_unloads(motions)
             else:
                 end = float(slew.slewend)
                 attitude_at = self._observation_attitude(slew, [])
                 motion = slew
-            return self._forecast_momentum(
-                begin, end, attitude_at, start_eci_n_m_s=start, slew=motion
+            return self._forecast_momentum_with_dumps(
+                begin,
+                end,
+                attitude_at,
+                start_eci_n_m_s=start,
+                slew=motion,
+                unloads=unloads,
             )
 
         fractions = momentum_config.slew_rate_fractions
@@ -2600,6 +2615,61 @@ class QueueDITL(DITLMixin, DITLStats):
             return slew.startra, slew.startdec, slew.startroll
 
         return end, attitude_at, motions
+
+    def _visit_unloads(self, motions: Sequence[Slew]) -> list[float]:
+        """When each remaining ``momentum_dump`` step of the visit under way
+        ends and unloads the wheels, given the slews ``_visit_forecast``
+        returns: the slew into the step that follows a dump step starts at
+        the execution step at which the dump step ends. A dump step that
+        ends the visit is left out, and none is listed where no thruster
+        dump is configured."""
+        run = self._sequence
+        assert run is not None
+        if (
+            self.config.spacecraft_bus.attitude_control.stored_momentum.thruster_dump
+            is None
+        ):
+            return []
+        steps = run.sequence.steps[run.index :]
+        return [
+            float(following.slewstart)
+            for step, following in zip(steps, motions[1:], strict=False)
+            if step.momentum_dump
+        ]
+
+    def _forecast_momentum_with_dumps(
+        self,
+        begin: float,
+        end: float,
+        attitude_at: Callable[[float], tuple[float, float, float]],
+        *,
+        start_eci_n_m_s: npt.ArrayLike | None,
+        slew: Slew | Sequence[Slew],
+        unloads: Sequence[float],
+    ) -> MomentumProfile:
+        """Forecast the stored momentum as ``_forecast_momentum`` does, with
+        the wheels unloaded at each of ``unloads``, as a visit's
+        ``momentum_dump`` step does when it ends: the stretch up to each dump
+        and the stretch after the last are forecast one after another, each
+        from the residual the dump before it leaves."""
+        dump = self.config.spacecraft_bus.attitude_control.stored_momentum.thruster_dump
+        start = start_eci_n_m_s
+        profiles: list[MomentumProfile] = []
+        cursor = begin
+        for stop in [*(at for at in unloads if begin < at < end), end]:
+            profile = self._forecast_momentum(
+                cursor, stop, attitude_at, start_eci_n_m_s=start, slew=slew
+            )
+            profiles.append(profile)
+            if profile.end_eci_n_m_s is not None and dump is not None:
+                start = profile.end_eci_n_m_s * dump.residual_fraction
+            cursor = stop
+        return MomentumProfile(
+            np.concatenate([p.times for p in profiles]),
+            np.concatenate([p.norms for p in profiles]),
+            np.concatenate([p.demands for p in profiles]),
+            profiles[-1].end_eci_n_m_s,
+        )
 
     def _dump_begin(self, utime: float) -> float:
         """When a dump called for at ``utime`` begins: now, unless the
