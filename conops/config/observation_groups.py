@@ -98,6 +98,20 @@ class ObservationGroup(ConfigModel):
         ),
     )
 
+    momentum_dumps_inside: bool = Field(
+        default=True,
+        description=(
+            "Whether a thruster dump that dispatch calls for at the momentum "
+            "planning level may be taken between the group's first observation "
+            "and its last. False is for a consecutive group only: a dump the "
+            "forecast calls for during the group is taken before the group's "
+            "first observation where the group then stays under the level, and "
+            "a dump called for once the group is under way waits for its last "
+            "observation to end. A dump at the wheels' capacity is taken where "
+            "it falls. A dispatch setting: a planned or rolling run refuses it"
+        ),
+    )
+
     @field_validator("window_start", "window_deadline", "start_deadline", mode="before")
     @classmethod
     def _as_unix(cls, value: float | int | str | datetime | None) -> float | None:
@@ -136,6 +150,12 @@ class ObservationGroup(ConfigModel):
                 raise ValueError(
                     f"group {self.name!r}'s start_deadline is before its window_start"
                 )
+        if not self.momentum_dumps_inside and not self.consecutive:
+            raise ValueError(
+                f"group {self.name!r} sets momentum_dumps_inside to false, which "
+                "needs consecutive: only a consecutive group has a first "
+                "observation and a last with no other science between them"
+            )
         return self
 
     @property

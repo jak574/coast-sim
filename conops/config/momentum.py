@@ -41,6 +41,37 @@ class ThrusterDumpConfig(ConfigModel):
             "0 unloads them fully"
         ),
     )
+    before_observation: bool = Field(
+        default=False,
+        description=(
+            "Whether dispatch takes a dump before an observation during which "
+            "its forecast reaches the planning level, where the observation "
+            "then stays under the level from the wheels as the dump leaves "
+            "them. Off, such an observation runs and the dump follows it. A "
+            "dispatch setting: a planned or rolling run refuses it"
+        ),
+    )
+    before_every_slew: bool = Field(
+        default=False,
+        description=(
+            "Whether dispatch takes a dump before each slew to an observation "
+            "of a target other than the one it observed last, whatever the "
+            "wheels hold, unless a dump has ended since the last such slew. A "
+            "dispatch setting: a planned or rolling run refuses it"
+        ),
+    )
+    inside_interruptible: bool = Field(
+        default=False,
+        description=(
+            "Whether a dump that dispatch calls for at the planning level "
+            "during an observation whose category is interruptible begins "
+            "once the observation's cleanup and handoff budget is paid, and "
+            "the observation is taken up again after the dump. Off, the dump "
+            "waits for the observation to end. A visit of an observation "
+            "sequence is never interrupted this way. A dispatch setting: a "
+            "planned or rolling run refuses it"
+        ),
+    )
 
 
 class MomentumWheel(ConfigModel):

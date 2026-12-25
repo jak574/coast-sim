@@ -233,7 +233,11 @@ The settings below are under ``spacecraft_bus.attitude_control.stored_momentum``
   dump is fired at. Its ``kind`` is ``inherited`` (the default), which holds the
   attitude the spacecraft already has, or ``fixed``, which takes ``ra_deg``,
   ``dec_deg`` and ``roll_deg`` (see `Dumps`_). The ``power_positive`` kind is
-  rejected for a dump. A dump needs a capacity. None means the spacecraft has no
+  rejected for a dump. ``before_observation`` and ``inside_interruptible`` (both
+  false by default) let dispatch take a dump before an observation or inside one
+  instead of after it, and ``before_every_slew`` (false by default) has dispatch
+  take a dump before each slew to a new target (see `Dispatch`_). A dump needs a
+  capacity. None means the spacecraft has no
   thrusters, and nothing empties the wheels. The telemetry shows the stored
   momentum as it grows, a planner logs where its forecast passes the capacity,
   and a planned simulation records a ``momentum_capacity`` event at the capacity
@@ -451,7 +455,11 @@ Dispatch also looks ahead. Before it begins an observation, it forecasts the
 momentum over that observation, starting from the wheels as they are. A visit of
 an observation sequence (see :doc:`planning`) is forecast whole: every step at its
 own pointing, with the slews between the steps and the cleanup after the last.
-What dispatch does next depends on what the forecast reaches.
+A step with ``momentum_dump`` set unloads the wheels in the forecast when it ends,
+as it does when the visit runs, so a visit that stores more than the capacity over
+its whole length is admitted when the stretch before each dump step and the
+stretch after it each stay under the capacity. What dispatch does next depends on
+what the forecast reaches.
 
 * Where the forecast reaches the planning level before the observation would
   collect, the wheels are emptied first: the dump goes before the observation.
@@ -470,6 +478,69 @@ What dispatch does next depends on what the forecast reaches.
   cut. The wheels are emptied first if the visit fits from empty wheels. If it
   does not fit even then, the visit is rejected and marked done, and the reason
   is logged.
+
+With ``thruster_dump.before_observation`` set, dispatch takes the dump before an
+observation whose forecast reaches the planning level while it collects, instead
+of after it. It does so only where a second forecast over the same observation,
+started from what the dump would leave in the wheels, stays under the planning
+level. An observation that reaches the level even from emptied wheels is handled
+as it is without the setting, because a dump before it would not keep it under
+the level.
+
+With ``thruster_dump.inside_interruptible`` set, a dump that is called for at the
+planning level during an observation begins without waiting for the observation
+to end, provided the observation's category has ``interruptible`` set (see
+:doc:`configuration`) and the observation is not a visit of an observation
+sequence. The observation's collection stops, its cleanup and handoff budget is
+paid, and the dump is held. At the first selection after the dump, dispatch
+offers only the interrupted target, so that target is observed again for the
+exposure it has left where it can still be admitted. Where it cannot, the
+selection is made among all targets. Each part of the observation is a plan entry
+of its own. With this setting on, an interruptible observation whose forecast
+reaches the capacity is not shortened to end at the planning level, because the
+dump is taken inside it when the level is reached. An observation of a category
+that is not interruptible is handled as it is without the setting, and the dump
+follows it.
+
+With ``thruster_dump.before_every_slew`` set, dispatch takes a dump before each
+slew to an observation of a target other than the one it observed last, whatever
+the wheels hold. The dump is held at the attitude ``thruster_dump.attitude``
+gives, and the observation is selected again when the dump has ended. No second
+dump is taken where one has already ended since the last slew to an observation,
+for example a dump called for at the planning level after the observation before.
+A further snapshot of the target observed last gets no dump, and neither do the
+slews between the steps of a visit. A Target of Opportunity that interrupts an
+observation is slewed to without a dump. The dumps called for at the planning
+level and at the capacity are taken as they are without the setting.
+
+``before_observation``, ``inside_interruptible`` and ``before_every_slew`` apply
+to dispatch only. ``create_ditl`` raises an error for a planned or rolling run
+that sets any of them, because the planners place their dumps from their own
+forecast (see `Planners`_).
+
+A consecutive observation group (see :doc:`planning`) with
+``momentum_dumps_inside`` set to false keeps the dumps called for at the planning
+level out of the time between its first observation and its last. When the
+group's first observation is selected, dispatch forecasts the momentum over the
+time the group's members still take: their remaining science, their setup and
+cleanup, and the calibration steps of a member that is an observation sequence.
+This forecast holds the first observation's attitude throughout and leaves out
+the slews and the waits between members, so it is an estimate of what the group
+stores. Where it reaches the planning level, and the same forecast started from
+what a dump would leave in the wheels does not, the dump goes before the first
+observation. Once the group has collected science, a dump called for at the
+planning level waits until the group's last observation has ended, or until the
+group ends early at a member that can no longer be observed, and the group's
+observations are selected while the dump waits. A dump with a fixed firing
+attitude that was called for before the group began and has not yet fired waits
+in the same way. ``before_observation``, ``inside_interruptible`` and
+``before_every_slew`` do not apply to the group's observations while the group is
+under way. The capacity still
+applies inside the group: a forecast that would reach the capacity during one of
+its observations is handled as described above for any observation, and a dump
+at the capacity is taken when the capacity is reached (see `At the capacity`_).
+The setting is for dispatch, and ``create_ditl`` raises an error for a planned or
+rolling run with such a group.
 
 At the capacity
 ^^^^^^^^^^^^^^^

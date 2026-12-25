@@ -1252,6 +1252,13 @@ This differs from a single observation sequence, which is one indivisible visit:
 dump cannot be placed inside a sequence visit, but it can be placed between two
 members of a consecutive group.
 
+A consecutive group with ``momentum_dumps_inside`` set to false takes no thruster
+dump that dispatch calls for at the momentum planning level between its first
+observation and its last. The dump goes before the group or after it (see
+:doc:`momentum`, Dispatch). The setting is rejected on a group that is not
+consecutive, and ``create_ditl`` raises an error for a planned or rolling run with
+such a group, because the planners do not read it.
+
 The group ends early at a member that can no longer be observed. The members after
 it are then not observed, because they follow it in the order. Members that are not
 among the run's targets are ignored when the order is applied.
