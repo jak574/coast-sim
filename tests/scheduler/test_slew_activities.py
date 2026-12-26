@@ -372,6 +372,55 @@ def test_an_activity_leaving_a_pointing_is_taken_in_the_dump_that_flies_the_slew
     assert ditl.untaken_activities == []
 
 
+def test_an_activity_longer_than_the_dump_that_flies_its_slew_ends_with_the_dump() -> (
+    None
+):
+    """The activity is longer than the firing, and the run is too short for
+    the next observation to begin after the dump. What the dump leaves of the
+    activity is recorded as not taken when the dump ends, and is no longer
+    offered."""
+    config = _config(thruster_dumps_at_pointing=False)
+    config.spacecraft_bus.inertia_tensor_body_kg_m2 = np.diag([1000.0, 1200.0, 800.0])
+    config.spacecraft_bus.attitude_control.stored_momentum = StoredMomentumConfig(
+        linear_buildup_rate_n_m=100.0 / (80 * MIN),
+        capacity_n_m_s=100.0,
+        planning_level=0.9,
+        thruster_dump=ThrusterDumpConfig(duration_seconds=5 * MIN),
+    )
+    targets = [t for t in _targets(config) if t.name in ("Deep field", "T3")]
+    ditl = create_ditl(
+        config,
+        targets,
+        BEGIN,
+        BEGIN + timedelta(minutes=105),
+        activities=[_darks(LEAVING_FAINT)],
+    )
+    assert isinstance(ditl, QueueDITL)
+    ditl.step_size = 60
+    assert ditl.calc()
+
+    # The dump is the last thing the run does.
+    assert [e.name for e in ditl.plan] == ["Deep field", "Desaturation"]
+    dump = ditl.plan[-1]
+    assert float(dump.end) < ditl.uend
+    stretches = _stretches(ditl)
+    assert [(host, done) for host, _, _, done in stretches] == [("Desaturation", False)]
+    _, begin, end, _ = stretches[0]
+    assert float(dump.begin) <= begin and end <= float(dump.end)
+    taken = end - begin
+    assert 0 < taken < 10 * MIN
+    assert [(a.name, a.duration_seconds) for a in ditl.untaken_activities] == [
+        (NAME, 10 * MIN - taken)
+    ]
+    assert ditl._slew_activities_left == []
+    undone = [
+        event
+        for event in ditl.log.events
+        if event.description.startswith(f"Scheduled activity {NAME} not completed")
+    ]
+    assert len(undone) == 1
+
+
 def test_a_slew_that_passes_its_waypoint_hosts_the_activity() -> None:
     """A two-leg slew flown without a stop at its waypoint
     (``stop_at_slew_waypoint``) is one slew: an activity tied to it is taken

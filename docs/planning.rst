@@ -902,7 +902,9 @@ the observation's category takes no dump at its pointing
 dump slews to the next observation's attitude and fires there (see :doc:`momentum`,
 Dispatch), and only the settling wait is left of the slew into that observation.
 An activity with ``side="leaving"`` is then taken while that dump fires, for the
-activity's full duration or until the firing ends.
+activity's full duration or until the firing ends or is interrupted. What is left of
+the activity at that time is recorded in ``QueueDITL.untaken_activities`` and is not
+taken in a later dump.
 
 Dispatch takes the activity once in each matching slew, starting at the simulation
 step at which the slew begins. For the time taken, ``for_instrument`` is in the
