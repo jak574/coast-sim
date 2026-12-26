@@ -144,6 +144,13 @@ def create_ditl(
             "are dispatch settings: the planners place their dumps from a forecast "
             "and do not read them"
         )
+    for group in config.observation_groups.groups:
+        if not group.momentum_dumps_inside:
+            raise ValueError(
+                f"group {group.name!r} sets momentum_dumps_inside to false, a "
+                "dispatch setting: the planners place their dumps from a forecast "
+                "and do not read it"
+            )
     scheduler = scheduler_class(settings.kind)
     options = settings.scheduler_options()
     if start_plan is not None and settings.mode is SchedulerMode.PLANNED:
