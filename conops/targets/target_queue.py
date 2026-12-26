@@ -375,7 +375,8 @@ class TargetQueue:
         )
 
     def _visible_now(self, target: Pointing) -> bool:
-        """Whether ``target`` is visible at the queue's current time."""
+        """Whether ``target`` is visible at the queue's current time, or at
+        the later time its visibility has to begin (:meth:`_visible_from`)."""
         # Cached per utime: the same utime is checked many times per fetch.
         utime = self.utime
         if getattr(target, "_vis_cache_utime", None) != utime:
@@ -387,7 +388,8 @@ class TargetQueue:
                 if isinstance(getattr(target, "visit_windows", None), list)
                 else target
             )
-            target._vis_cache_result = visit.visible(utime, utime)  # type: ignore[attr-defined]
+            at = self._visible_from(visit, utime)
+            target._vis_cache_result = visit.visible(at, at)  # type: ignore[attr-defined]
         return getattr(target, "_vis_cache_result", None) is not False
 
     def _target_tie_breaker(self, target: Pointing) -> int:
@@ -452,6 +454,8 @@ class TargetQueue:
         This is only an impossibility filter. If zero slew cannot fit the
         immediate visibility/deadline window, any nonnegative slew also cannot.
         """
+        dispatch_time = utime
+        utime = self._visible_from(target, utime)
         zero_slew_endtime = (
             utime
             + float(snapshot_min_seconds(target))
@@ -473,7 +477,7 @@ class TargetQueue:
             return False
         if collection_deadline is None:
             return True
-        deadline = collection_deadline(target, utime)
+        deadline = collection_deadline(target, dispatch_time)
         collection_seconds = self._candidate_collection_seconds(
             target=target,
             visibility_window=visibility_window,
@@ -506,6 +510,7 @@ class TargetQueue:
         optimistic score cannot beat the current best score, the real score
         cannot either.
         """
+        utime = self._visible_from(target, utime)
         zero_slew_endtime = (
             utime
             + float(snapshot_min_seconds(target))
@@ -672,6 +677,19 @@ class TargetQueue:
         return self._collects_at_opening(target) and utime >= start - (
             self._opening_lead(target, self._slew_allowance())
         )
+
+    def _visible_from(self, target: Pointing, utime: float) -> float:
+        """The time from which ``target`` has to be visible when it is
+        selected at ``utime``: ``utime``, or for a target that collects at
+        an opening still ahead, the time its setup begins where that is
+        later. The slew to such a target may begin before the target is
+        visible."""
+        if not self._collects_at_opening(target):
+            return utime
+        start = self._bounds(target, utime)[0]
+        if start is None:
+            return utime
+        return max(utime, float(start) - self._timing(target).setup_seconds)
 
     @staticmethod
     def _collects_at_opening(target: Pointing) -> bool:
