@@ -146,8 +146,9 @@ class Pointing(PlanEntry):
             "the time its setup begins. False: dispatch selects the target "
             "when its window "
             "opens, and collection begins a slew and the setup later. The "
-            "planners place a request that sets it and has an earliest "
-            "start at its opening before they place other science"
+            "planners place a request that sets it at its earliest start, "
+            "or at the start of each visit window that has yet to open, "
+            "before they place other science"
         ),
     )
     observe_after: list[int] = Field(
