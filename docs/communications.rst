@@ -263,8 +263,8 @@ one of its observations means:
   the category's ``repoint_reacquisition_seconds`` (default 0) after the antenna
   stops moving, and then collects again in the same observation. The
   re-acquisition time is for an instrument that loses fine pointing while the
-  antenna moves and takes some time to regain it. Dispatch applies this setting
-  and the planners refuse it (see :doc:`planning`).
+  antenna moves and takes some time to regain it. Dispatch and the planners
+  apply this setting (see :doc:`planning`).
 
 Reporting
 """""""""

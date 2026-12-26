@@ -766,6 +766,39 @@ class SchedulingContext:
             return windows
         return cut_windows(windows, coverage.repoint_cuts(self.ustart, self.uend))
 
+    def repoint_pauses(
+        self, obsid: int, begin: float, end: float
+    ) -> list[tuple[float, float]]:
+        """When an observation of ``obsid`` collecting over ``[begin, end)``
+        is paused by antenna repoints (see
+        :meth:`~conops.simulation.coverage.StationCoverage.collection_pauses`).
+        Empty unless the category pauses for repoints."""
+        categories = self.config.observation_categories
+        if categories.antenna_repoints(obsid) != "pauses":
+            return []
+        coverage = self.coverage
+        if coverage is None or not coverage.repoints:
+            return []
+        return coverage.collection_pauses(
+            begin, end, categories.repoint_reacquisition_seconds(obsid)
+        )
+
+    def paused_span(
+        self, obsid: int, begin: float, seconds: float, limit: float
+    ) -> float:
+        """How long an observation of ``obsid`` that begins collecting at
+        ``begin`` takes to collect ``seconds``, with its pauses for antenna
+        repoints before ``limit``: ``seconds`` itself without any."""
+        categories = self.config.observation_categories
+        if categories.antenna_repoints(obsid) != "pauses":
+            return seconds
+        coverage = self.coverage
+        if coverage is None or not coverage.repoints:
+            return seconds
+        return coverage.paused_span(
+            begin, seconds, limit, categories.repoint_reacquisition_seconds(obsid)
+        )
+
     # ── Ground passes ─────────────────────────────────────────────────────
 
     @property

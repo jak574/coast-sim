@@ -2734,8 +2734,7 @@ Each :class:`~conops.config.ObservationCategory` also has:
 * ``antenna_repoints`` (``allowed``, ``reported``, ``forbidden`` or ``pauses``,
   default ``allowed``): How an antenna repoint during one of the category's
   observations is treated. ``forbidden`` keeps the category's snapshots between
-  repoints. ``pauses`` stops collection for each repoint and is applied in dispatch
-  mode only (see :doc:`communications`)
+  repoints. ``pauses`` stops collection for each repoint (see :doc:`communications`)
 * ``repoint_reacquisition_seconds`` (float, default 0): With ``antenna_repoints:
   pauses``, the seconds after the antenna stops moving before the observation
   collects again

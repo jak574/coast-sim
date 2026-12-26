@@ -594,16 +594,6 @@ class PriorityScheduler:
         # Revalidate reused configurations before building an ephemeris.
         config.recorder_views(refresh=True)
         self.config = config
-        if any(
-            category.antenna_repoints == "pauses"
-            for category in config.observation_categories.categories
-        ):
-            raise ValueError(
-                "antenna_repoints 'pauses' is not planned: the planners do not "
-                "place the pauses in an observation. Run the configuration in "
-                "dispatch mode, or set the category to 'allowed', 'reported' "
-                "or 'forbidden'"
-            )
         self.targets = list(targets)
         for target in self.targets:
             if getattr(target, "any_visit_window", False) is True:
@@ -5193,8 +5183,16 @@ class PriorityScheduler:
                         return None
                 start += self.ctx.step_size
                 continue
+            # A category that pauses for antenna repoints adds the paused
+            # time to the snapshot's length, where the gap leaves room.
             collection_end = min(
-                collection_begin + snapshot,
+                collection_begin
+                + self.ctx.paused_span(
+                    int(target.obsid),
+                    collection_begin,
+                    snapshot,
+                    latest_end - timing.post_collection_seconds,
+                ),
                 latest_end - timing.post_collection_seconds,
             )
 
@@ -5215,7 +5213,10 @@ class PriorityScheduler:
                     continue
                 collection_end = min(collection_end, cadence_end)
 
-            if not _long_enough(collection_end - collection_begin, ss_min):
+            if not _long_enough(
+                self._unpaused(int(target.obsid), collection_begin, collection_end),
+                ss_min,
+            ):
                 # Use the successor's actual reservation, without subtracting
                 # this attempt's return slew: that slew can shorten later too.
                 # Stop only when even an optimistic later arrival cannot fit.
@@ -5358,12 +5359,31 @@ class PriorityScheduler:
         # End the observation at the step the attitude stops being allowed.
         assert entry.collection_begin is not None
         collection_end = violation - self.ctx.post_collection_for(int(entry.obsid))
-        if not _long_enough(collection_end - entry.collection_begin, ss_min):
+        collected = self._unpaused(
+            int(entry.obsid), entry.collection_begin, collection_end
+        )
+        if not _long_enough(collected, ss_min):
             return None
         entry.collection_end = collection_end
+        entry.collection_pauses = self.ctx.repoint_pauses(
+            int(entry.obsid), entry.collection_begin, collection_end
+        )
+        entry.exptime = collected
         entry.end = violation
         block.end = violation
         return self._science_departure(block, slew)
+
+    def _unpaused(self, obsid: int, begin: float, end: float) -> float:
+        """The seconds an observation of ``obsid`` collects over
+        ``[begin, end)``: the interval less its pauses for antenna repoints."""
+        return (
+            end
+            - begin
+            - sum(
+                stop - start
+                for start, stop in self.ctx.repoint_pauses(obsid, begin, end)
+            )
+        )
 
     def _science_departure(self, block: _Block, slew: Slew) -> _Block | None:
         """Finish a science block at the tracked departure state, after braking."""
@@ -5550,6 +5570,11 @@ class PriorityScheduler:
                 visit=request.visit if request.timed else None,
             )
             entry.exptime = step.duration_seconds
+            # A step keeps its duration: a pause for an antenna repoint is
+            # taken from what it collects.
+            entry.collection_pauses = self.ctx.repoint_pauses(
+                int(target.obsid), step_begin, step_end
+            )
             steps.append(entry)
             slews.append(step_slew)
             rest = self.ctx.science_rest(entry, step_slew)
@@ -5640,7 +5665,12 @@ class PriorityScheduler:
             ss_max=target.ss_max,
             visit=request.visit if request.timed else None,
         )
-        entry.exptime = collection_end - collection_begin
+        entry.collection_pauses = self.ctx.repoint_pauses(
+            int(target.obsid), collection_begin, collection_end
+        )
+        entry.exptime = self._unpaused(
+            int(target.obsid), collection_begin, collection_end
+        )
         return entry
 
     # ── Charging ─────────────────────────────────────────────────────────

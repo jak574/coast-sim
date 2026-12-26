@@ -1755,12 +1755,13 @@ such an observation only when its minimum snapshot fits before the next repoint,
 ends the observation at that repoint.
 
 A target whose category sets ``antenna_repoints: pauses`` is observed through the
-repoints in dispatch mode. Each repoint that overlaps the observation's collection
+repoints. Each repoint that overlaps the observation's collection
 window pauses it from the repoint's start until the category's
 ``repoint_reacquisition_seconds`` after the antenna stops. When dispatch admits the
-observation it adds the paused time to the observation's length, so the observation
-still collects the exposure asked of it where its deadline, its visibility and the
-next required activity leave room, and collects less where they do not. The pauses
+observation, or a planner places it, the paused time is added to the observation's
+length, so the observation still collects the exposure asked of it where its deadline,
+its visibility and whatever follows it leave room, and collects less where they do
+not. The pauses
 are written to the plan entry as ``collection_pauses``, a list of ``(begin, end)``
 Unix times, and the entry's ``exposure`` leaves them out. No exposure is credited,
 no science data is generated and the housekeeping record's ``collection_seconds`` is
@@ -1772,9 +1773,18 @@ taken from what the step collects, and the visit goes on to its next step. A pla
 entry that carries ``collection_pauses`` executes with the same pauses when the plan
 is run by :class:`~conops.ditl.DITL`.
 
-``PriorityScheduler`` and the schedulers derived from it raise a ``ValueError`` for a
-configuration with a category that sets ``pauses``, because they do not place the
-pauses in the observations they plan.
+``PriorityScheduler`` and the schedulers derived from it place the pauses when they
+fit a snapshot into a gap, so planned and rolling runs of every scheduler kind apply
+the setting. The plan's exposure, budget and recorder accounts count the seconds a
+snapshot collects and leave the pauses out. A rolling replan keeps an observation that
+is under way with the pauses it was planned with, and reserves only the collection
+that remains after them. The time network that ``time_network``, ``mip``,
+``mip_only`` and ``cp_sat_only`` select from does not place pauses. For a request
+with an earliest start it adds the pauses of a stay that begins there to the time
+before the next slew, and the decoder then places each observation with the pauses it
+has where it is put.
+``mip_only`` selects a request at set lengths only, so it does not shorten a paused
+exposure to end before a target that must follow it, and selects one of the two.
 
 The recorder in dispatch
 ^^^^^^^^^^^^^^^^^^^^^^^^
