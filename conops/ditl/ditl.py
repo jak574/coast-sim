@@ -154,6 +154,13 @@ class DITL(DITLMixin, DITLStats):
         self.acs.log = self.log
         # Per-step attitude constraint violation, recorded by calc()
         self._attitude_constraint_violations: list[tuple[str, str] | None] = []
+        self.parallel_activities: list[dict[str, object]] = []
+        """Each stretch of a scheduled activity flown in parallel with a plan
+        entry (``PlanEntry.parallel_activities``), in time order: the
+        activity's name and obsid, the host entry's obsid and name, when the
+        stretch begins and ends, and whether it completed the activity."""
+        self._parallel_done: dict[int, float] = {}
+        """Seconds of each parallel activity flown so far, by its obsid."""
 
     def calc(self) -> bool:
         """Execute the plan, retaining diagnostics if momentum capacity fails."""
@@ -300,6 +307,7 @@ class DITL(DITLMixin, DITLStats):
 
             # Get current mode from ACS (it now determines mode internally)
             mode = self.acs.get_mode(self.utime[i])
+            self._take_planned_stretches(self.utime[i])
 
             if (
                 self.ppt is not None
@@ -743,6 +751,64 @@ class DITL(DITLMixin, DITLStats):
         DITL executes a fixed plan, so nothing needs crediting. Subclasses that
         track the requests behind a plan override this.
         """
+
+    def _take_planned_stretches(self, utime: float) -> None:
+        """Take, for the step from ``utime``, the part of each stretch of a
+        parallel activity the plan put on the entry under way
+        (``PlanEntry.parallel_activities``): its share of the stretch's data
+        goes on the recorder and its seconds count toward the activity. The
+        instrument's mode over the stretch is read from the entry where the
+        payload's power is drawn. Each step is taken once, so a stretch is
+        counted once however often the plan is rebuilt around its entry."""
+        entry = self._active_entry
+        if entry is None or not entry.parallel_activities or self.acs.in_safe_mode:
+            return
+        for stretch in entry.parallel_activities:
+            begin = max(float(stretch.begin), utime)
+            end = min(float(stretch.end), utime + self.step_size, float(entry.end))
+            if end <= begin or stretch.obsid is None:
+                continue
+            data_gb = stretch.data_gb * (end - begin) / (stretch.end - stretch.begin)
+            if data_gb > 0.0:
+                piece = PlanEntry(config=self.config)
+                piece.name, piece.obsid = stretch.name, stretch.obsid
+                piece.obstype = ObsType.ACTIVITY
+                piece.instrument_modes = dict(stretch.instrument_modes)
+                piece.fixed_data_gb = data_gb
+                piece.begin, piece.end = begin, end
+                self._add_activity_data(data_gb, piece)
+            done = self._parallel_done.get(stretch.obsid, 0.0) + end - begin
+            self._parallel_done[stretch.obsid] = done
+            record = self.parallel_activities[-1] if self.parallel_activities else None
+            if (
+                record is None
+                or record["obsid"] != stretch.obsid
+                or record["host_obsid"] != entry.obsid
+                or record["end"] != begin
+            ):
+                record = {
+                    "name": stretch.name,
+                    "obsid": stretch.obsid,
+                    "host_obsid": entry.obsid,
+                    "host_name": entry.name,
+                    "begin": begin,
+                    "end": end,
+                    "completed": False,
+                }
+                self.parallel_activities.append(record)
+                self.log.log_event(
+                    utime=utime,
+                    event_type="ACTIVITY",
+                    description=(
+                        f"Scheduled activity {stretch.name} taken beside "
+                        f"{entry.name} (obsid={entry.obsid})"
+                    ),
+                    obsid=stretch.obsid,
+                    acs_mode=self.acs.acsmode,
+                )
+            record["end"] = end
+            if stretch.completes and end >= float(stretch.end):
+                record["completed"] = True
 
     def _start_plan_execution(self) -> None:
         """Order the plan entries for commanding and predict the passes they use."""

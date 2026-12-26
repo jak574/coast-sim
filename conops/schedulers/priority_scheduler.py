@@ -12,6 +12,7 @@ from collections import defaultdict
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from datetime import datetime
 from enum import Enum, auto
+from functools import wraps
 from math import ceil, inf, nextafter
 from typing import NamedTuple
 
@@ -55,6 +56,7 @@ from .allocator import AllocatedTime
 from .battery import MIN_CHARGE_SECONDS, Addition, Additions, Angles, BatteryLedger
 from .context import Attitude, SchedulingContext
 from .momentum import MomentumForecast, SpanCache
+from .parallel import Owner, parallel_stretches
 from .recorder import RecorderAmount, RecorderLedgers, combine_amounts
 
 """Obsid of the first planned charge; the rest follow."""
@@ -215,6 +217,18 @@ class StartState(BaseModel):
     ``time``, in Unix seconds, keyed as :attr:`WaitAfter.key` is, for the
     requests that wait after it (``Pointing.wait_after``); one that has not
     ended in the run is absent."""
+    parallel_taken: dict[int, float] = Field(default_factory=dict)
+    """Seconds of each activity that is never held as a block
+    (``ScheduledActivity.parallel_only``) taken before ``time`` or in the
+    entries committed before it, by the activity's obsid."""
+    last_observed: Owner | None = None
+    """The request of the last observation flown or committed before
+    ``time``: its obsid, name and category, for the activities tied to the
+    slew that leaves an observation (``ScheduledActivity.during_slew``)."""
+    parallel_slews: tuple[tuple[float, float], ...] = ()
+    """When each slew flown or committed before ``time`` ends, and the change
+    of the Sun vector in the body frame over it, for the activities that
+    wait for the spacecraft to settle (``settled_seconds``)."""
 
 
 class _Request(BaseModel):
@@ -485,6 +499,64 @@ def _long_enough(collection_seconds: float, ss_min: float) -> bool:
     return collection_seconds > 0 and collection_seconds >= ss_min
 
 
+def _attaching_parallel(
+    schedule: Callable[["PriorityScheduler"], Plan],
+) -> Callable[["PriorityScheduler"], Plan]:
+    """``schedule`` followed, where it is the outermost call, by
+    :meth:`PriorityScheduler._attach_parallel_activities`."""
+
+    @wraps(schedule)
+    def attaching(self: "PriorityScheduler") -> Plan:
+        depth = self._schedule_depth
+        self._schedule_depth = depth + 1
+        try:
+            plan = schedule(self)
+            if depth:
+                return plan
+            plan = self._attach_parallel_activities(plan)
+            beside = self._parallel_beside
+            if not beside:
+                return plan
+            # Stretches took part of a block. Build the plan again with the
+            # block shortened by that part, so that science is planned in
+            # the time the block no longer holds.
+            whole = self.activities
+            self._parallel_prior = {
+                a.obsid: (a, beside[a.obsid]) for a in whole if a.obsid in beside
+            }
+            self.activities = [
+                a
+                if a.obsid not in beside
+                else a.model_copy(
+                    update={
+                        "duration_seconds": a.duration_seconds - beside[a.obsid],
+                        "data_gb": a.data_gb
+                        * (1.0 - beside[a.obsid] / a.duration_seconds),
+                    }
+                )
+                for a in whole
+                if a.obsid not in beside
+                or beside[a.obsid] < a.duration_seconds - TIME_TOLERANCE_S
+            ]
+            try:
+                again = self._attach_parallel_activities(schedule(self))
+                met = self._parallel_prior_met
+            except ActivitySchedulingError:
+                met = False
+            finally:
+                self.activities = whole
+                self._parallel_prior = {}
+            if met:
+                return again
+            # The plan built around the shortened block has less room for
+            # the stretches, so keep the whole block and shorten its entry.
+            return self._attach_parallel_activities(schedule(self))
+        finally:
+            self._schedule_depth = depth
+
+    return attaching
+
+
 class PriorityScheduler:
     """Build a plan by placing requests in priority order at their earliest fit.
 
@@ -585,6 +657,17 @@ class PriorityScheduler:
 
     scheduler_name = "priority"
     """Recorded in the plan's metadata."""
+    _schedule_depth = 0
+    """How many ``schedule`` calls of this scheduler are under way."""
+    _parallel_beside: dict[int | None, float] = {}
+    """Seconds the stretches of the last plan take of each activity that
+    has a block, by the activity's obsid."""
+    _parallel_prior: dict[int | None, tuple[ScheduledActivity, float]] = {}
+    """While the plan is built again around shortened blocks: each activity
+    whose block was shortened, as given, and the seconds its stretches took
+    in the plan before, which this plan has to take again."""
+    _parallel_prior_met = True
+    """Whether the plan built around shortened blocks took those seconds."""
 
     def __init__(
         self,
@@ -626,13 +709,7 @@ class PriorityScheduler:
         """The targets by obsid (see :meth:`_target_of`)."""
         self.activities = assign_obsids(activities)
         """Fixed-time activities to reserve, in time order."""
-        for activity in self.activities:
-            if activity.parallel_only:
-                raise ValueError(
-                    f"activity {activity.name!r} is parallel_only: it is taken "
-                    "beside observations while a run executes, by dispatch or "
-                    "a rolling run, and a plan cannot reserve it"
-                )
+        self._check_parallel_modes()
         self.dumps: list[ScheduledActivity] = []
         self.skipped_activities: list[ScheduledActivity] = []
         """Activities the plan does not reserve, the instrument each serves
@@ -822,6 +899,16 @@ class PriorityScheduler:
 
     # ── Public API ────────────────────────────────────────────────────────
 
+    def __init_subclass__(cls, **kwargs: object) -> None:
+        # Each planner ends its own ``schedule`` differently, some changing
+        # the plan after ``_finish``, so the stretches of the parallel
+        # activities are attached where the outermost ``schedule`` returns.
+        super().__init_subclass__(**kwargs)
+        own = cls.__dict__.get("schedule")
+        if own is not None:
+            cls.schedule = _attaching_parallel(own)  # type: ignore[method-assign]
+
+    @_attaching_parallel
     def schedule(self) -> Plan:
         """Build and return the plan, within the wheels' momentum where the
         configuration tracks it (see :meth:`_plan_within_momentum`)."""
@@ -1284,8 +1371,150 @@ class PriorityScheduler:
         its firing attitude."""
         reserved = {dump.obsid for dump in self.dumps}
         waits = [wait for obsid, wait in self._dump_waits.items() if obsid in reserved]
-        held = [a for a in self.activities if a.obsid not in self._skipped_activity_ids]
+        held = [
+            a
+            for a in self.activities
+            if a.obsid not in self._skipped_activity_ids
+            and not a.parallel_only
+            and a.during_slew is None
+        ]
         return [*held, *self.dumps, *waits]
+
+    def _check_parallel_modes(self) -> None:
+        """Raise unless each parallel activity puts its instrument in one of
+        that instrument's internal modes, as dispatch requires."""
+        for activity in self.activities:
+            name = activity.for_instrument
+            if not activity.parallel or name is None:
+                continue
+            instrument = next(
+                (i for i in self.config.payload.instruments if i.name == name), None
+            )
+            own = (
+                instrument.mode(activity.instrument_modes[name])
+                if instrument is not None
+                else None
+            )
+            if own is None or not own.internal:
+                raise ValueError(
+                    f"parallel activity {activity.name!r} needs "
+                    f"{activity.instrument_modes[name]!r} to be an internal mode "
+                    f"of {name!r} (InstrumentMode.internal)"
+                )
+
+    def _owner_of(self, entry: PlanEntry) -> Owner:
+        """The request an observation entry belongs to: its obsid, the
+        request's name and its category's. A step of a sequence visit
+        belongs to the visit's request."""
+        obsid = int(entry.obsid)
+        target = self._targets_by_obsid.get(obsid)
+        return (
+            obsid,
+            str(entry.name if target is None else target.name),
+            self.config.observation_categories.get_category(obsid).name,
+        )
+
+    def _attach_parallel_activities(self, plan: Plan) -> Plan:
+        """Write on the entries of the finished ``plan`` the stretches of
+        the parallel activities they have room for (see
+        :func:`~conops.schedulers.parallel.parallel_stretches`), and shorten
+        the block of each activity by what its stretches take: a block
+        taken whole in stretches is left out.
+
+        The stretches follow from the final timings of the entries, so this
+        runs once the plan is finished and nothing moves any more. Science
+        is not shortened and no block is added for a stretch."""
+        prior = self._parallel_prior
+        self._parallel_beside = {}
+        self._parallel_prior_met = True
+        # What the stretches of the plan before took of a shortened block is
+        # taken again as an activity of that length, up to where the block
+        # begins, or would have begun where it is taken whole.
+        wanted = [
+            *(a for a in self.activities if a.parallel and a.obsid not in prior),
+            *(
+                a.model_copy(
+                    update={
+                        "duration_seconds": beside,
+                        "data_gb": a.data_gb * beside / a.duration_seconds,
+                    }
+                )
+                for a, beside in prior.values()
+            ),
+        ]
+        if not wanted:
+            return plan
+        entries = sorted(plan.entries, key=lambda e: float(e.begin))
+        state = self.start_state
+        found = parallel_stretches(
+            entries,
+            [a for a in wanted if a.obsid not in self._skipped_activity_ids],
+            payload=self.config.payload,
+            ceil_step=self.ctx.ceil_step,
+            step_size=float(self.ctx.step_size),
+            run_begin=self.ctx.simulation_start.timestamp(),
+            owner_of=self._owner_of,
+            taken=state.parallel_taken if state is not None else None,
+            slews=state.parallel_slews if state is not None else (),
+            last_owner=state.last_observed if state is not None else None,
+            block_begins={
+                int(a.obsid): a.latest_start
+                for a, _ in prior.values()
+                if a.obsid is not None
+            },
+        )
+        self._parallel_prior_met = all(
+            found.taken.get(int(a.obsid or 0), 0.0) >= beside - TIME_TOLERANCE_S
+            for a, beside in prior.values()
+        )
+        by_obsid = {a.obsid: a for a in wanted}
+        kept: list[PlanEntry] = []
+        held_again = {
+            int(e.obsid) for e in entries if entry_obstype(e) == ObsType.ACTIVITY
+        } & {int(obsid or 0) for obsid in prior}
+        for index, entry in enumerate(entries):
+            if entry_obstype(entry) != ObsType.ACTIVITY or entry.desaturation:
+                # A stretch that ends what a shortened block leaves to be
+                # taken in parallel does not complete the activity.
+                entry.parallel_activities = [
+                    stretch.model_copy(update={"completes": False})
+                    if stretch.obsid in held_again
+                    else stretch
+                    for stretch in found.stretches.get(index, [])
+                ]
+            activity = by_obsid.get(int(entry.obsid))
+            beside = found.taken.get(int(entry.obsid), 0.0)
+            if (
+                entry_obstype(entry) != ObsType.ACTIVITY
+                or activity is None
+                or beside <= 0.0
+                or entry.obsid in prior
+            ):
+                kept.append(entry)
+                continue
+            whole = float(activity.duration_seconds)
+            self._parallel_beside[activity.obsid] = min(beside, whole)
+            if beside >= whole - TIME_TOLERANCE_S:
+                continue
+            held = (
+                float(entry.begin)
+                if entry.activity_hold_begin is None
+                else float(entry.activity_hold_begin)
+            )
+            kept.append(
+                entry.model_copy(
+                    update={
+                        "end": min(float(entry.end), held + whole - beside),
+                        "activity_hold_end": held + whole - beside,
+                        "exptime": whole - beside,
+                        "ss_max": whole - beside,
+                        "fixed_data_gb": float(activity.data_gb)
+                        * (1.0 - beside / whole),
+                    }
+                )
+            )
+        plan.entries = kept
+        return plan
 
     def _skip_unused_activities(self) -> bool:
         """Skip each activity that falls inside a consecutive group which
