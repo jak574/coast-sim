@@ -1382,6 +1382,8 @@ class QueueDITL(DITLMixin, DITLStats):
         whole = self._parallel_whole.get(activity.obsid, activity)
         left = float(activity.duration_seconds)
         taken = min(float(self.step_size), left, float(host.collection_end) - utime)
+        if whole.parallel_only:
+            taken = min(taken, whole.parallel_until - utime)
         if taken <= 0.0:
             return
         data_gb = float(activity.data_gb) * taken / left
