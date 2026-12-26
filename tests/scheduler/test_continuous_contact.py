@@ -1287,17 +1287,6 @@ class TestRepointPauses:
         assert "Sequence visit of Campaign complete" in descriptions
         assert not any("cut short" in d for d in descriptions)
 
-    def test_the_planners_refuse_the_setting(self) -> None:
-        config = self._config()
-        with pytest.raises(ValueError, match="pauses"):
-            PriorityScheduler(
-                config,
-                _targets(config),
-                BEGIN,
-                BEGIN + timedelta(hours=HOURS),
-                step_size=STEP,
-            )
-
     def test_the_reacquisition_time_defaults_to_zero(self) -> None:
         category = ObservationCategory(name="A", obsid_min=1, obsid_max=2)
         assert category.antenna_repoints == "allowed"

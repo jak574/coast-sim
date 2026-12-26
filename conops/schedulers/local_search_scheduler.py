@@ -1081,8 +1081,8 @@ class LocalSearchScheduler(PriorityScheduler):
                     for v in request.visit_candidates
                     if v not in selected_visits[int(request.target.obsid)]
                 ]
-                request.remaining = request.target.per_visit_seconds * len(
-                    request.visit_candidates
+                request.remaining = request.visits_seconds(
+                    bool(selected_visits[int(request.target.obsid)])
                 )
         shares = program_shares(trial._delivered)
         positive = [r for r in requests if r.wants_more and trial._value(r, shares) > 0]

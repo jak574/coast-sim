@@ -637,7 +637,13 @@ class RecorderLedger(ConsumableLedger[RecorderAmount, RecorderAmount]):
                     volumes[segment] = combine_amounts(volumes[segment], volume)
             if entry.collection_begin is None or entry.collection_end is None:
                 continue
-            seconds = float(entry.collection_end) - float(entry.collection_begin)
+            seconds = (
+                float(entry.collection_end)
+                - float(entry.collection_begin)
+                - entry.paused_seconds_between(
+                    float(entry.collection_begin), float(entry.collection_end)
+                )
+            )
             if seconds <= 0.0:
                 continue
             for segment, volume in self.science_additions(

@@ -2120,8 +2120,10 @@ class CpSatScheduler(LocalSearchScheduler):
             arrival = float(block.slew.slewend)
             entry = block.entry
             obsid = int(entry.obsid)
-            seconds = float(entry.collection_end or 0.0) - float(
-                entry.collection_begin or 0.0
+            seconds = (
+                float(entry.collection_end or 0.0)
+                - float(entry.collection_begin or 0.0)
+                - entry.paused_seconds_between(float(entry.begin), float(entry.end))
             )
             for w0, w1 in self._by_obsid[obsid].windows:
                 if w0 <= arrival < w1:

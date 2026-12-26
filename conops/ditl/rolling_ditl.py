@@ -1452,7 +1452,7 @@ class RollingHorizonDITL(DITL):
                 continue
             for segment, volume in ledger.science_additions(
                 entry,
-                end - begin,
+                end - begin - entry.paused_seconds_between(begin, end),
                 begin,
                 # Already collecting: its fixed amount is on the recorder.
                 include_fixed=float(entry.collection_begin) >= utime,
@@ -1808,7 +1808,12 @@ class RollingHorizonDITL(DITL):
             for k, (b0, b1) in enumerate(allocation.bins):
                 if b0 <= begin < b1:
                     per_bin = used.setdefault(int(entry.obsid), {})
-                    per_bin[k] = per_bin.get(k, 0.0) + float(end) - float(begin)
+                    per_bin[k] = (
+                        per_bin.get(k, 0.0)
+                        + float(end)
+                        - float(begin)
+                        - entry.paused_seconds_between(float(begin), float(end))
+                    )
                     break
         return used
 

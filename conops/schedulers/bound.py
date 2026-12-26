@@ -559,6 +559,9 @@ class TimeNetwork:
             )
             # A slew starts on the first step after the cleanup before it.
             tidy = np.ceil(cleanup / step) * step
+            # A stay that pauses for antenna repoints lasts longer than its
+            # science: the paused time is counted before the slew away.
+            tidy = tidy + np.array([_paused_seconds(planner, task) for task in tasks])
             slews[:count] += tidy[:, None] + setup[None, :]
             slews[count:] += setup[None, :]
             reach += tidy[None, :]
@@ -1522,6 +1525,21 @@ def _tasks(
                 )
             )
     return tasks
+
+
+def _paused_seconds(planner: PriorityScheduler, task: _Task) -> float:
+    """Seconds of antenna-repoint pauses in a stay at ``task`` that begins
+    collecting at the task's opening and collects all the task may: zero
+    for a task with no opening, whose stay can begin anywhere, and for a
+    sequence, whose steps keep their length through a pause. The decoder
+    places the pauses a stay has where it is put."""
+    if task.opens is None or task.request.target.sequence is not None:
+        return 0.0
+    seconds = min(float(task.limit), float(task.request.target.ss_max))
+    span = planner.ctx.paused_span(
+        int(task.request.target.obsid), float(task.opens), seconds, float("inf")
+    )
+    return span - seconds
 
 
 def _planned_slews(

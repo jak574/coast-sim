@@ -206,8 +206,7 @@ class Pointing(PlanEntry):
             "Whether the target is visited once, in any one of its "
             "visit_windows: once a whole visit has been collected in one "
             "window, the other windows are dropped. False: one visit in "
-            "every window. Dispatch honors it; the planning schedulers "
-            "refuse a target that sets it"
+            "every window"
         ),
     )
     visit_series: VisitSeries | None = Field(
