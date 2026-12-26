@@ -182,13 +182,16 @@ class Pointing(PlanEntry):
     @model_validator(mode="after")
     def _sequence_sets_the_snapshot(self) -> "Pointing":
         """A sequence target's snapshot is one visit's science: no more and
-        no less, and its exposure is its visits' science unless given."""
+        no less, and its exposure is its visits' science unless given. With
+        a visit series the visits are the series' ``count``."""
         if self.sequence is not None:
             science = self.sequence.science_seconds
             self.ss_min = science
             self.ss_max = science
             if self.exptime is None:
-                self.exptime = self.visits * science
+                series = self.visit_series
+                visits = self.visits if series is None else series.count
+                self.exptime = visits * science
         return self
 
     @model_validator(mode="after")
