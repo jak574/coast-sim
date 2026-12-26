@@ -2138,6 +2138,23 @@ where that is later. Dispatch then does the following:
 
 A request with ``collect_at_opening`` can set its ``deadline`` equal to its opening.
 
+The planning schedulers reserve the opening of a request with ``collect_at_opening``
+before they place other science, in a planned run and at each replan of a rolling
+run. The planner places one snapshot of the request so that its collection begins at
+its ``earliest_start``, or as soon after it as the activities and contacts already
+reserved allow, and every planner kind then plans the other science around that
+snapshot. An observation placed before it ends on the last step from which the slew
+from its own attitude and the request's setup still finish by the opening, so a
+shorter slew to the request leaves more time for the observation before it. The rest
+of the request's exposure is placed with the other science by merit. The opening is
+reserved for a request whose ``earliest_start`` lies after the start of the plan and
+that has not collected yet. A request with visit windows or in a consecutive group
+is placed as it is without the setting, and a request without the setting is placed
+by merit, which can put it after an observation of higher merit that covers its
+opening. The ``mip_only`` planner gives each observation a whole number of slots
+(``slot_seconds``), so the observation before the request can end earlier than the
+slew to the request requires.
+
 Where dispatch may take a thruster dump before an observation
 (``thruster_dump.before_observation`` or ``before_every_slew``, see :doc:`momentum`),
 the time kept before the opening also covers one dump and the two steps on which the

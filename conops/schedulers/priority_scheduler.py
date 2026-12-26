@@ -653,6 +653,9 @@ class PriorityScheduler:
         self._placing_groups = False
         """Whether the requests being placed are those of consecutive
         observation groups, which are placed before the others."""
+        self._placing_openings = False
+        """Whether the pass being built places the requests that collect at
+        their opening (see :meth:`_place_at_openings`)."""
         """Targets whose visit stores more than the wheels' capacity from
         empty, or whose slew asks more of them at the slowest configured
         rate: not planned."""
@@ -1907,6 +1910,7 @@ class PriorityScheduler:
                 )
         self._energy = self._charged_energy(self.timeline)
         self._place_consecutive_groups()
+        self._place_at_openings()
         if self._skip_unused_activities():
             # The group was laid out around an activity that is now skipped:
             # lay the timeline out again without it.
@@ -1928,6 +1932,62 @@ class PriorityScheduler:
             self._place_requests(self._with_allocated_time(self._requests()))
         finally:
             self._placing_groups = False
+
+    def _reserves_opening(self, target: Pointing) -> bool:
+        """Whether the plan places ``target`` at its opening before it
+        places other science: it collects at its opening
+        (``Pointing.collect_at_opening``), the opening is an earliest start
+        of its own after the plan begins, and none of it has been collected,
+        committed or placed. A target with visit windows or in a consecutive
+        group is not placed this way."""
+        obsid = int(target.obsid)
+        return (
+            getattr(target, "collect_at_opening", False) is True
+            and target.earliest_start is not None
+            and float(target.earliest_start) > self.ctx.ustart
+            and not target.visit_windows
+            and not any(
+                obsid in group.members
+                for group in self.config.observation_groups.consecutive
+            )
+            and not target.collected_seconds > 0.0
+            and not self.reserved_seconds.get(obsid, 0.0) > 0.0
+            and not any(
+                int(block.entry.obsid) == obsid
+                for block in self.timeline
+                if not block.is_fixed
+            )
+        )
+
+    def _place_at_openings(self) -> None:
+        """Place one snapshot of each request that collects at its opening
+        (see :meth:`_reserves_opening`) before any other science is planned.
+
+        The snapshot begins collecting at the opening, or as soon after it
+        as the fixed blocks allow, and then stays where it is: every planner
+        plans the remaining science around it, and a snapshot placed before
+        it ends in time for the slew from its own attitude and the setup.
+        The rest of the request's exposure is placed with the other science.
+        """
+        if not any(self._reserves_opening(target) for target in self.targets):
+            return
+        placed = set(self._movable)
+        unplaced = list(self.unplaced)
+        self._placing_openings = True
+        try:
+            requests = self._requests()
+            for request in requests:
+                request.remaining = min(request.remaining, float(request.target.ss_max))
+            self._rest_of = {}
+            self._place_requests(requests)
+        finally:
+            self._placing_openings = False
+        # A request that has no place at its opening is placed with the rest.
+        self.unplaced = unplaced
+        for block in self.timeline:
+            if id(block) not in placed:
+                # It does not move later to make room before it.
+                self._movable.pop(id(block), None)
 
     def _recorder_ledger(self) -> RecorderLedgers:
         return RecorderLedgers(
@@ -3144,6 +3204,8 @@ class PriorityScheduler:
                 remaining = target.per_visit_seconds * len(candidates)
             grouped = merit_model.groups.position(int(target.obsid)) is not None
             if not self._in_this_pass(grouped):
+                continue
+            if self._placing_openings and not self._reserves_opening(target):
                 continue
             if (
                 target.done
