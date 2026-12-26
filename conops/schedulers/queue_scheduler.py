@@ -15,6 +15,7 @@ from functools import partial
 from ..common.ephemeris import sun_vector_change_deg
 from ..config import MissionConfig
 from ..targets import Plan, Pointing, TargetQueue, TargetSlewEstimate
+from ..targets.plan_entry import snapshot_min_seconds
 from .context import SchedulingContext
 from .protocols import DispatchPolicy
 
@@ -28,8 +29,11 @@ class QueueScheduler:
 
     1. Starting at ``begin`` from attitude (0, 0, 0), ask the queue for the
        best target given the current time and attitude.
-    2. Append the returned entry to the plan, mark it done, and advance the
-       clock by its duration and the attitude to its pointing.
+    2. Append the returned entry to the plan, charge its collection to the
+       target's exposure, and advance the clock by its duration and the
+       attitude to its pointing. A target is done when it has less exposure
+       left than its minimum snapshot; until then the queue can select it
+       again.
     3. Stop at ``end``, when the queue has nothing to offer, or when it returns
        an entry with no duration.
 
@@ -86,8 +90,7 @@ class QueueScheduler:
                 break
             utime += duration
             attitude = self._attitude(item)
-            item.done = True
-            self.plan.extend([item])
+            self.plan.extend([self._observed(item)])
 
         return self.plan
 
@@ -139,6 +142,32 @@ class QueueScheduler:
         start = origin.target_body_attitude(roll)
         end = target.target_body_attitude(ctx.instrument_roll(target, utime))
         return float(ctx.slew(start, end, utime, obsid=int(target.obsid)).slewtime)
+
+    @staticmethod
+    def _observed(item: Pointing) -> Pointing:
+        """Charge the selection's collection to its target and return the
+        plan entry for it.
+
+        A :class:`~conops.targets.Pointing` with exposure left for another
+        snapshot stays in the queue, and the entry is a copy of it as
+        selected. Any other selection is marked done and is itself the entry.
+        """
+        if not isinstance(item, Pointing):
+            item.done = True
+            return item
+        entry = item.model_copy()
+        _, collected_by = item.collection_interval_between(item.begin, item.end)
+        seconds = item.collection_seconds_between(item.begin, item.end)
+        item.record_collection(collected_by, seconds)
+        request = item
+        while request.visit_parent is not None:
+            request = request.visit_parent
+        request.done = (
+            seconds <= 0
+            or request.exptime is None
+            or request.exptime < snapshot_min_seconds(request)
+        )
+        return entry
 
     @staticmethod
     def _attitude(item: Pointing) -> Attitude:
