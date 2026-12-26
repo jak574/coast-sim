@@ -9,11 +9,13 @@ by the model :class:`~conops.ditl.DITL` flies it with; the rest of the timing
 comes from the queue's own estimates.
 """
 
+import math
 from datetime import datetime
 from functools import partial
 
 from ..common.ephemeris import sun_vector_change_deg
 from ..config import MissionConfig
+from ..ditl.ditl_log import DITLLog
 from ..targets import Plan, Pointing, TargetQueue, TargetSlewEstimate
 from ..targets.plan_entry import snapshot_min_seconds
 from .context import SchedulingContext
@@ -34,8 +36,11 @@ class QueueScheduler:
        attitude to its pointing. A target is done when it has less exposure
        left than its minimum snapshot; until then the queue can select it
        again.
-    3. Stop at ``end``, when the queue has nothing to offer, or when it returns
-       an entry with no duration.
+    3. When a :class:`~conops.targets.TargetQueue` selects nothing, wait
+       until the next dispatch step and ask again, as long as a target with
+       exposure left can still be selected later.
+    4. Stop at ``end``, when the queue has nothing to offer and nothing to
+       wait for, or when it returns an entry with no duration.
 
     A :class:`~conops.targets.TargetQueue` with a mission configuration is
     given the slew each candidate would fly from the current attitude at the
@@ -68,6 +73,9 @@ class QueueScheduler:
         ctx = self._context()
         if ctx is not None:
             assert isinstance(self.queue, TargetQueue)
+            if self.queue.log is None:
+                # The queue prints each search it makes when it has no log.
+                self.queue.log = DITLLog()
             self.queue.estimate_every_slew = True
             self.queue.slew_seconds_between = lambda origin, target, at: (
                 self._seconds_between(ctx, origin, target, at)
@@ -83,7 +91,16 @@ class QueueScheduler:
                     roll=attitude[2],
                 )
             if item is None:
-                break
+                step = self._idle_step(utime)
+                if step is None:
+                    break
+                # The next dispatch step, counted from the start of the plan.
+                utime = (
+                    self.ustart + (math.floor((utime - self.ustart) / step) + 1) * step
+                )
+                continue
+            if isinstance(self.queue, TargetQueue) and isinstance(item, Pointing):
+                self._hold_to_opening(self.queue, item, utime, uend)
             duration: float = item.end - item.begin
             # Sanity check: avoid infinite loops on zero/negative-duration items
             if duration <= 0:
@@ -171,6 +188,47 @@ class QueueScheduler:
             or request.exptime < snapshot_min_seconds(request)
         )
         return entry
+
+    def _idle_step(self, utime: float) -> float | None:
+        """Seconds to wait before asking a :class:`~conops.targets.TargetQueue`
+        again when it selects nothing at ``utime``: its dispatch step, while
+        a target with exposure left can still be selected later, such as one
+        whose window has not opened or whose wait has not passed. None for
+        any other policy, and when no target is left to wait for."""
+        queue = self.queue
+        if not isinstance(queue, TargetQueue):
+            return None
+        step = queue._dispatch_step()
+        if step <= 0.0 or not any(
+            not queue._finished(target) and queue._observable_later(target, utime)
+            for target in queue.targets
+        ):
+            return None
+        return step
+
+    @staticmethod
+    def _hold_to_opening(
+        queue: TargetQueue, item: Pointing, utime: float, uend: float
+    ) -> None:
+        """Begin the collection of a selection that collects at its opening
+        (``Pointing.collect_at_opening``) at the opening, where its slew and
+        setup end before it, as dispatch does. The collection keeps its
+        length where nothing had shortened it and the target stays visible
+        until the later end; otherwise it ends when it did."""
+        opening = queue.collection_opening(item, utime)
+        begin, end = item.collection_begin, item.collection_end
+        if opening is None or begin is None or end is None or begin >= opening:
+            return
+        wait = opening - begin
+        item.collection_begin = opening
+        wanted = item.ss_max if item.exptime is None else min(item.exptime, item.ss_max)
+        if (
+            end - begin >= wanted
+            and item.end + wait <= uend
+            and item.visible(opening, item.end + wait)
+        ):
+            item.collection_end = end + wait
+            item.end += wait
 
     @staticmethod
     def _note_ended(queue: TargetQueue, entry: Pointing) -> None:

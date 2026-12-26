@@ -110,8 +110,9 @@ class TargetQueue:
         ) = None
         """Estimates the seconds of the slew from the attitude of one target
         to another, begun near a given time; None where it has no estimate.
-        Dispatch sets it, and the time kept before a request that collects
-        at its opening is then the slew from the candidate's own attitude
+        Dispatch and the offline queue scheduler set it, and the time kept
+        before a request that collects at its opening is then the slew from
+        the candidate's own attitude
         (see :meth:`request_cut`)."""
         self.estimate_every_slew = False
         """Whether :meth:`get` times every candidate's slew with the
