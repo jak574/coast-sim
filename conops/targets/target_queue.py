@@ -113,6 +113,11 @@ class TargetQueue:
         Dispatch sets it, and the time kept before a request that collects
         at its opening is then the slew from the candidate's own attitude
         (see :meth:`request_cut`)."""
+        self.estimate_every_slew = False
+        """Whether :meth:`get` times every candidate's slew with the
+        estimator it is given. Dispatch times the slew again when it flies
+        it and leaves this False; the offline queue scheduler plans from
+        the estimate alone and sets it."""
         self._due_requests: list[Pointing] = []
         self._held_outside_group: frozenset[int] = frozenset()
         self.passed_over: set[int] = set()
@@ -1672,6 +1677,7 @@ class TargetQueue:
                 # fly: the attitude-aware estimate, where one is given.
                 slew_estimator
                 if score_candidates
+                or self.estimate_every_slew
                 or target.uses_mounted_attitude() is True
                 or recorder_room_gb is not None
                 else None,
