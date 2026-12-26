@@ -9,8 +9,6 @@ from pydantic import ValidationError
 
 from conops import QueueDITL, create_ditl
 from conops.config import MissionConfig, ObservationGroup, ObservationGroups
-from conops.ditl import RollingHorizonDITL
-from conops.schedulers import PriorityScheduler
 from conops.targets import Plan, Pointing, TargetQueue
 
 from .planning_scenario import BEGIN, HOUR, MIN, PATCH, T0, make_config, make_target
@@ -211,24 +209,3 @@ class TestDispatch:
             "TOO interrupt" in e.description and e.time < first_done
             for e in ditl.log.events
         )
-
-
-class TestPlanners:
-    def test_a_planner_refuses_the_setting(self) -> None:
-        config = make_config(HOURS)
-        with pytest.raises(ValueError, match="observe_after"):
-            PriorityScheduler(config, _targets(config), BEGIN, END)
-
-    def test_rolling_replanning_refuses_the_setting(self) -> None:
-        config = make_config(HOURS)
-        ditl = RollingHorizonDITL(
-            config,
-            _targets(config),
-            begin=BEGIN,
-            end=END,
-            horizon=timedelta(hours=5),
-            replan_interval=timedelta(hours=2),
-        )
-        ditl.step_size = 60
-        with pytest.raises(ValueError, match="observe_after"):
-            ditl.calc()

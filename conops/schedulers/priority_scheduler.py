@@ -703,19 +703,23 @@ class PriorityScheduler:
         """The stored momentum in inertial coordinates when the horizon
         starts; the configured initial momentum if None."""
         self.held = frozenset(int(obsid) for obsid in held)
+        self._follows: dict[int, tuple[int, ...]] = {}
+        """The requests each request follows (``Pointing.observe_after``), by
+        obsid (see :meth:`_may_follow_in`)."""
         for target in self.targets:
-            if getattr(target, "observe_after", None):
-                raise ValueError(
-                    f"target {target.obsid} follows other requests "
-                    "(observe_after), which the planning schedulers do not "
-                    "support; use dispatch"
-                )
+            after = getattr(target, "observe_after", None)
+            # A test double's target follows nothing.
+            if isinstance(after, list) and after:
+                self._follows[int(target.obsid)] = tuple(int(o) for o in after)
             if getattr(target, "wait_after", None):
                 raise ValueError(
                     f"target {target.obsid} waits after something else "
                     "(wait_after), which the planning schedulers do not "
                     "support; use dispatch"
                 )
+        self._rule_timeline: Sequence[_Block] | None = None
+        """The timeline a placement is being tried on where that is not
+        :attr:`timeline`: a decoder's (see :meth:`_may_follow_in`)."""
         self.start_drive_state = start_drive_state
         """Where the solar-array drive is when the horizon starts; its
         configured initial state if None."""
@@ -2320,8 +2324,11 @@ class PriorityScheduler:
         while active:
             shares = program_shares(self._program_seconds)
             pool = active
+            if self._follows:
+                # A request waits for the requests it follows to be placed.
+                pool = [r for r in active if self._may_follow_now(r)]
             if following is not None:
-                members = [r for r in active if r.group is following and r.wants_more]
+                members = [r for r in pool if r.group is following and r.wants_more]
                 if members:
                     pool = members
                 else:
@@ -2331,7 +2338,10 @@ class PriorityScheduler:
             if not pool:
                 # Every remaining request follows a group member that this
                 # plan is not placing, so none of them can be placed.
+                waiting = len(active)
                 self._drop_members_waiting(active)
+                if self._follows and len(active) == waiting:
+                    self._drop_followers_waiting(active)
                 following = None
                 continue
             # The original order breaks ties only; a merge can change value
@@ -2511,6 +2521,30 @@ class PriorityScheduler:
             if left >= snapshot_min_seconds(target, self.ctx.step_size):
                 return obsid
         return None
+
+    def _may_follow_now(self, request: _Request) -> bool:
+        """Whether every request that ``request`` follows
+        (``Pointing.observe_after``) has its exposure used by what is on the
+        timeline, so that ``request`` can be placed after it."""
+        return all(
+            self._observed_before(obsid, self.timeline)
+            for obsid in self._follows.get(int(request.target.obsid), ())
+        )
+
+    def _drop_followers_waiting(self, active: list[_Request]) -> None:
+        """Remove each request that follows a request
+        (``Pointing.observe_after``) whose exposure this plan does not use:
+        it is left for a later plan."""
+        dropped = [r for r in active if not self._may_follow_now(r)]
+        active[:] = [r for r in active if self._may_follow_now(r)]
+        for request in dropped:
+            self._log(
+                self.ctx.ustart,
+                f"Target {request.target.obsid} follows "
+                f"{list(self._follows[int(request.target.obsid)])}, which this "
+                "plan does not observe in full: it is not placed",
+                request.target.obsid,
+            )
 
     def _drop_members_waiting(self, active: list[_Request]) -> None:
         """Remove each request whose consecutive group has an earlier member
@@ -4637,6 +4671,10 @@ class PriorityScheduler:
         request = self._movable.get(id(block))
         if request is None:
             return False
+        if self._follows and self._in_a_rule(request):
+            # Its place among the requests it follows, or that follow it, is
+            # fixed.
+            return False
         if request.group is not None and request.group.consecutive:
             # Its place among its group's blocks is fixed.
             return False
@@ -4646,6 +4684,14 @@ class PriorityScheduler:
         return end is not None and self._last_visit.get(
             int(request.target.obsid)
         ) == float(end)
+
+    def _in_a_rule(self, request: _Request) -> bool:
+        """Whether the request follows another, or another follows it
+        (``Pointing.observe_after``)."""
+        obsid = int(request.target.obsid)
+        return obsid in self._follows or any(
+            obsid in first for first in self._follows.values()
+        )
 
     def _next_visit_after(self, block: _Block, start: int) -> _Block | None:
         """The next placed visit of ``block``'s target from timeline position
@@ -4909,6 +4955,50 @@ class PriorityScheduler:
         begin late does, else when it does."""
         return block.latest_ready if block.latest_ready is not None else block.ready
 
+    def _observed_before(self, obsid: int, before: Sequence[_Block]) -> bool:
+        """Whether the request ``obsid`` has used its exposure once the
+        blocks ``before`` have run: less is left than a visit of its
+        sequence or its minimum snapshot, as dispatch counts a request
+        observed. The exposure it has delivered and the science committed
+        outside the timeline count with the blocks. A request that is not
+        among the targets has not been observed."""
+        target = self._targets_by_obsid.get(obsid)
+        if target is None:
+            return False
+        exptime = target.exptime if target.exptime is not None else target.ss_max
+        left = (
+            float(exptime)
+            - self.reserved_seconds.get(obsid, 0.0)
+            - sum(
+                _collection_seconds(block)
+                for block in before
+                if not block.is_fixed and int(block.entry.obsid) == obsid
+            )
+        )
+        need = (
+            float(target.sequence.science_seconds)
+            if target.sequence is not None
+            else float(snapshot_min_seconds(target))
+        )
+        return left <= TIME_TOLERANCE_S or left < need
+
+    def _may_follow_in(self, request: _Request, gap_start: float) -> bool:
+        """Whether the requests a request follows
+        (``Pointing.observe_after``) allow a snapshot of it in the gap that
+        opens at ``gap_start``: the blocks that end before the gap use the
+        exposure of each one. The timeline is read in time order, whatever
+        order its blocks were placed in."""
+        timeline = (
+            self._rule_timeline if self._rule_timeline is not None else self.timeline
+        )
+        follows = self._follows.get(int(request.target.obsid), ())
+        before = (
+            [b for b in timeline if b.end <= gap_start + TIME_TOLERANCE_S]
+            if follows
+            else []
+        )
+        return all(self._observed_before(first, before) for first in follows)
+
     def _fit_in_gap(
         self,
         request: _Request,
@@ -4978,6 +5068,8 @@ class PriorityScheduler:
             return None
         earliest = self._earliest_start(pred)
         horizon_end = self.ctx.uend if until is None else min(until, self.ctx.uend)
+        if self._follows and not self._may_follow_in(request, earliest):
+            return None
         gap_end = self._reserved_ready(succ) if succ is not None else horizon_end
         start = earliest
         if not_before is not None:

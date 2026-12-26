@@ -1369,16 +1369,52 @@ class LocalSearchScheduler(PriorityScheduler):
 
     def _decode(self, sequence: list[_Snapshot]) -> _Decoded:
         """Decode a whole sequence from the start."""
+        if self._follows:
+            sequence = self._after_followed(sequence)
         states = [self._initial_state()]
         for snapshot in sequence:
             states.append(self._step(states[-1], snapshot))
         return _Decoded.model_construct(sequence=sequence, states=states)
+
+    def _after_followed(self, sequence: list[_Snapshot]) -> list[_Snapshot]:
+        """``sequence`` with each snapshot of a request that follows others
+        (``Pointing.observe_after``) moved to just after the last snapshot
+        of the requests it follows, where it came before that. The decoder
+        places a snapshot after those before it in the sequence, so a
+        request sequenced before one it follows would be left out. The
+        snapshots it is moved past lose their release times, which left
+        room for it before them."""
+        last = {snapshot.obsid: k for k, snapshot in enumerate(sequence)}
+        keyed = []
+        passed: set[int] = set()
+        for k, snapshot in enumerate(sequence):
+            first = self._follows.get(snapshot.obsid, ())
+            at = max([k, *(last[obsid] for obsid in first if obsid in last)])
+            keyed.append((at, at > k, k, snapshot))
+            passed.update(range(k + 1, at + 1))
+        return [
+            item[3].model_copy(update={"release": None})
+            if item[2] in passed and not item[1]
+            else item[3]
+            for item in sorted(keyed, key=lambda item: item[:3])
+        ]
 
     def _step(self, state: _State, snapshot: _Snapshot) -> _State:
         """Place the next snapshot at its earliest fit after the cursor.
 
         Returns ``state`` unchanged if the snapshot does not fit.
         """
+        if not self._follows:
+            return self._step_on(state, snapshot)
+        # The rules on the order of requests read the timeline being decoded.
+        self._rule_timeline = state.timeline
+        try:
+            return self._step_on(state, snapshot)
+        finally:
+            self._rule_timeline = None
+
+    def _step_on(self, state: _State, snapshot: _Snapshot) -> _State:
+        """Place ``snapshot`` on the timeline of ``state`` (see :meth:`_step`)."""
         obsid = snapshot.obsid
         request = self._by_obsid[obsid]
         fragment = (

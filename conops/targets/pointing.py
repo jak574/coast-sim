@@ -158,8 +158,8 @@ class Pointing(PlanEntry):
             "has less exposure left than its minimum snapshot. Other "
             "observations may fall between them. A request named here that "
             "is never observed, or is not in the run, keeps this one from "
-            "being observed. The planning schedulers refuse a target that "
-            "sets it"
+            "being observed. The planning schedulers place it after the "
+            "observations that use each one's exposure"
         ),
     )
     wait_after: list[WaitAfter] = Field(

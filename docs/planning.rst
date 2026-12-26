@@ -1508,8 +1508,17 @@ whose window would close while the group runs, does not wait for a held follower
 follower's own ``earliest_start``, ``deadline`` and visit windows apply as usual, so
 a follower whose deadline passes while it waits is not observed.
 
-``observe_after`` is honored by dispatch only. A planning scheduler raises an error
-when it is given a target that sets it, in a planned run and in rolling replanning.
+The planning schedulers apply ``observe_after`` in a planned run and in rolling
+replanning. A planner places a snapshot of the follower only after the snapshots
+that use the exposure of every request it lists, counting the exposure those
+requests had collected before the plan began, so in a rolling run a request that was
+observed before a replan releases its followers in the new plan. A follower of a
+request that the plan does not observe in full, or that is not among the planner's
+targets, is left out of that plan and reported as unplaced. A planner ranks the
+follower by its own merit and does not raise the rank of the requests it follows.
+The MIP-only and CP-SAT-only planners (``mip_only`` and ``cp_sat_only``) solve a
+model that does not contain the order, so they solve it again without a follower
+that the first solution could not place after the requests it follows.
 
 A member of a consecutive group that names a request outside its group can stop
 dispatch from selecting any target: once the group is under way it holds back the

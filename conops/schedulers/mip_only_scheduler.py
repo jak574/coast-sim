@@ -323,7 +323,7 @@ class MipOnlyScheduler(GroupChoices, LocalSearchScheduler):
         self._greedy_timeline = list(self.timeline)
         self.initial_score = self.start_score = 0.0
         self._kept_priority_plan = False
-        best = self._decoded_from_program()
+        best = self._decoded_in_order()
         if best is None:
             # Nothing selected: the fixed activities alone.
             self.score = 0.0
@@ -333,6 +333,33 @@ class MipOnlyScheduler(GroupChoices, LocalSearchScheduler):
         self.score = self._objective(best.final)
         self._set_unplaced(best.final.remaining)
         return self._finish(best.final.timeline)
+
+    def _decoded_in_order(self) -> _Decoded | None:
+        """The plan decoded from the program (see
+        :meth:`_decoded_from_program`), solved again without each request
+        that follows others (``Pointing.observe_after``) and that the
+        decoder left out. The program does not know the order: it can give
+        such a request time that the decoder then leaves empty, because the
+        requests it follows are not observed before it."""
+        requests = self._by_obsid
+        best = self._decoded_from_program()
+        while best is not None:
+            left_out = {
+                obsid
+                for obsid in self._follows
+                if obsid in self._by_obsid
+                and 0.0 < self._initial_remaining[obsid] <= best.final.remaining[obsid]
+            }
+            if not left_out:
+                break
+            self._by_obsid = {
+                obsid: request
+                for obsid, request in self._by_obsid.items()
+                if obsid not in left_out
+            }
+            best = self._decoded_from_program()
+        self._by_obsid = requests
+        return best
 
     def _decoded_from_program(self) -> _Decoded | None:
         """The best plan decoded from the program's selections; None where
