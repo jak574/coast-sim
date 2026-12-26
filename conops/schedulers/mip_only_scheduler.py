@@ -392,12 +392,36 @@ class MipOnlyScheduler(GroupChoices, LocalSearchScheduler):
                 for stay in stays
             ]
         best: _Decoded | None = None
+        kept: Sequence[Stay] = ()
         for order, placed in candidates:
             decoded = self._decode(_sequence(network, order, placed))
             score = self._objective(decoded.final)
             self.decoded_scores.append(score)
             if best is None or score > self._objective(best.final):
-                best = decoded
+                best, kept = decoded, order
+        return self._exchanged_for_sun_change(network, best, kept)
+
+    def _exchanged_for_sun_change(
+        self, network: TimeNetwork, best: _Decoded | None, order: Sequence[Stay]
+    ) -> _Decoded | None:
+        """``best``, or the plan decoded from its order with neighboring
+        stays exchanged where the decoder scores that higher.
+
+        The program does not know the price of a slew's Sun-vector change
+        (``sun_vector_change_weight``), which the decoder's score includes,
+        so with the weight set each pair of neighbors is tried the other
+        way round, once, from the first to the last.
+        """
+        if best is None or not self._sun_change_weight:
+            return best
+        order = list(order)
+        for n in range(len(order) - 1):
+            trial = [*order[:n], order[n + 1], order[n], *order[n + 2 :]]
+            decoded = self._decode(_sequence(network, trial, None))
+            score = self._objective(decoded.final)
+            if score > self._objective(best.final):
+                self.decoded_scores.append(score)
+                best, order = decoded, trial
         return best
 
 

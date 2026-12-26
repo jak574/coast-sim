@@ -95,7 +95,7 @@ class ConstrainedFirstScheduler(PriorityScheduler):
         """Step first, then merit, then the least room to move."""
         return (
             -float(self._step_of(request)),
-            self._value(request, shares),
+            self._ranking_value(request, shares),
             -self._room(request),
         )
 

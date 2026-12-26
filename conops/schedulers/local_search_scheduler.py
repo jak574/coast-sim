@@ -1320,6 +1320,11 @@ class LocalSearchScheduler(PriorityScheduler):
         # blocks must use their own window, not whichever visit was tried last.
         if request.timed and request.visit != entry.visit:
             request = request.model_copy(update={"visit": entry.visit})
+        cost = self._sun_change_cost(block)
+        if cost:
+            # The price never exceeds the value, so that no snapshot counts
+            # against the plan that holds it.
+            value = max(0.0, value - cost)
         worth = value * _collection_seconds(block)
         deadline = request.deadline
         if deadline is None or self.earliness_weight == 0.0:
