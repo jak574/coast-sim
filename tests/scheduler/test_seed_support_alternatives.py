@@ -6,9 +6,14 @@ import numpy as np
 import pytest
 
 from conops import DITL
-from conops.config import StoredMomentumConfig, ThrusterDumpConfig
+from conops.config import (
+    ObservationGroup,
+    ObservationGroups,
+    StoredMomentumConfig,
+    ThrusterDumpConfig,
+)
 from conops.schedulers import CpSatScheduler, LocalSearchScheduler, PriorityScheduler
-from conops.schedulers.priority_scheduler import ActivitySchedulingError
+from conops.schedulers.priority_scheduler import ActivitySchedulingError, StartState
 from conops.targets import ScheduledActivity
 
 from .planning_scenario import BEGIN, MIN, T0, make_config, make_target
@@ -314,3 +319,70 @@ def test_weaker_priority_layout_is_optimized_before_being_rejected(planner):
     run = DITL(config, plan=plan, begin=BEGIN, end=end)
     assert run.calc()
     assert run.validate_plan_matches_execution() == []
+
+
+def group_scenario():
+    """Wheels that fill to the planning level in 90 minutes, a request that
+    opens 80 minutes into the run, and a consecutive group that opens at 125
+    minutes and takes no thruster dump inside. A plan observes the request,
+    dumps after it, and dumps again directly before the slew to the group."""
+    config = make_config(5, open_sky=True)
+    control = config.spacecraft_bus.attitude_control
+    control.max_slew_rate = 0.25
+    control.settle_time = 60.0
+    config.spacecraft_bus.inertia_tensor_body_kg_m2 = np.diag([1000, 1200, 800])
+    control.stored_momentum = StoredMomentumConfig(
+        linear_buildup_rate_n_m=0.5 / (90 * MIN),
+        capacity_n_m_s=1.0,
+        planning_level=0.5,
+        thruster_dump=ThrusterDumpConfig(duration_seconds=120),
+    )
+    config.observation_groups = ObservationGroups(
+        groups=[
+            ObservationGroup(
+                name="campaign",
+                members=[10, 11],
+                consecutive=True,
+                momentum_dumps_inside=False,
+                window_start=T0 + 125 * MIN,
+            )
+        ]
+    )
+    targets = [
+        make_target(
+            config, 20, 110, 20, merit=90, minutes=20, earliest_start=T0 + 80 * MIN
+        ),
+        make_target(config, 10, 110, 10, merit=85, minutes=35),
+        make_target(config, 11, 115, 10, merit=85, minutes=35),
+    ]
+    return config, targets
+
+
+def test_a_seeds_science_keeps_its_place_before_the_dump_that_leads_a_group():
+    config, targets = group_scenario()
+    end = BEGIN + timedelta(hours=5)
+    start = StartState(time=T0 + 50 * MIN, attitude=(105.0, 10.0, 348.0))
+    options = dict(start_state=start, include_passes=False)
+    seed = PriorityScheduler(config, targets, BEGIN, end, **options).schedule()
+    began = {int(e.obsid): e.collection_begin for e in seed if e.collection_begin}
+    assert began[20] == T0 + 80 * MIN
+    lead = max(
+        (e for e in seed if e.desaturation and e.begin < began[10]),
+        key=lambda e: e.begin,
+    )
+    first = next(e for e in seed if e.obsid == 10)
+    assert lead.end == first.begin
+
+    scheduler = LocalSearchScheduler(
+        config, targets, BEGIN, end, start_plan=seed, time_limit=0, **options
+    )
+    checked = scheduler._complete_seed(seed)
+    assert checked is not None
+    again = {
+        int(e.obsid): e.collection_begin for e in checked.plan if e.collection_begin
+    }
+    assert again == began
+    plan = scheduler.schedule()
+    assert {
+        int(e.obsid): e.collection_begin for e in plan if e.collection_begin
+    } == began
