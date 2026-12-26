@@ -1882,8 +1882,11 @@ that remains after them. The time network that ``time_network``, ``mip``,
 with an earliest start it adds the pauses of a stay that begins there to the time
 before the next slew, and the decoder then places each observation with the pauses it
 has where it is put.
-``mip_only`` selects a request at set lengths only, so it does not shorten a paused
-exposure to end before a target that must follow it, and selects one of the two.
+Where a target with a deadline follows a paused exposure, the selection program of
+``mip`` and ``mip_only`` offers the exposure at a shorter length that ends before the
+slot in which the slew to that target starts, so it can select both. ``mip_only``
+then decodes the exposure lengthened to the step on which the program starts that
+slew, with the pause counted.
 
 The recorder in dispatch
 ^^^^^^^^^^^^^^^^^^^^^^^^
@@ -3140,7 +3143,9 @@ stretch is offered at the whole slots the stretch still has and at the exact tim
 still has. A request that may be observed in parts is also offered, at the first
 start of a stretch, the exposure still missing once the stretches before it are
 filled, so that an observation cut by a reserved block can be completed after the
-block. The program maximizes the planner's value of the science selected. Its
+block. Such a request is offered a shorter stay as well, which ends before the slot
+in which the slew to another request has to start for that request to meet its
+deadline. The program maximizes the planner's value of the science selected. Its
 constraints are:
 
 * one stay in a slot, where a stay takes the slots of its science and of the slew

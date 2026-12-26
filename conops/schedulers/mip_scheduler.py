@@ -63,6 +63,7 @@ from __future__ import annotations
 import importlib
 import math
 import time
+from bisect import bisect_right
 from collections.abc import Iterable, Sequence
 from copy import copy
 from datetime import datetime, timedelta
@@ -459,6 +460,9 @@ class SelectionProgram:
             self._stays_of(k) for k in range(network.count)
         ]
         """Every stay each task may have."""
+        closing = self._closing_slots()
+        for k, stays in enumerate(self.options):
+            stays += self._stays_before(k, stays, closing)
 
     def _usual_leads(self) -> _Ints:
         network = self.network
@@ -583,6 +587,61 @@ class SelectionProgram:
                     if lasts not in taken:
                         stays.append(Stay(k, a, lasts, lead, float(left)))
         return stays
+
+    def _closing_slots(self) -> list[tuple[int, int]]:
+        """Where a task has a last step to begin in while it stays visible,
+        a deadline: the first slot the latest stay it may begin by then
+        takes, slew included, with the task. A stay of another task that
+        ends before that slot leaves the program room for it."""
+        network = self.network
+        closing: set[tuple[int, int]] = set()
+        for k, stays in enumerate(self.options):
+            begins = sorted({stay.begins for stay in stays})
+            last = network.enter[:-1, k] & ~network.enter[1:, k]
+            for step in np.flatnonzero(last & (network.usable[1:, k] > 0)):
+                at = bisect_right(begins, int(step)) - 1
+                if at < 0 or not network.enter[begins[at] : step + 1, k].all():
+                    continue
+                closing.add(
+                    (
+                        min(
+                            self._slots_of(stay).start
+                            for stay in stays
+                            if stay.begins == begins[at]
+                        ),
+                        k,
+                    )
+                )
+        return sorted(closing)
+
+    def _stays_before(
+        self, k: int, stays: Sequence[Stay], closing: Sequence[tuple[int, int]]
+    ) -> list[Stay]:
+        """The stays of the task cut short to end where the slot of another
+        task's deadline begins (see :meth:`_closing_slots`), for each of
+        ``stays`` that would run into that slot. None for a task whose
+        stays have one length."""
+        if not self._divisible(k):
+            return []
+        slots = sorted({slot for slot, task in closing if task != k})
+        longest: dict[int, Stay] = {}
+        taken: set[tuple[int, int]] = set()
+        for stay in stays:
+            taken.add((stay.begins, stay.steps))
+            if stay.steps > longest.setdefault(stay.begins, stay).steps:
+                longest[stay.begins] = stay
+        shorter: list[Stay] = []
+        for a, stay in longest.items():
+            first = bisect_right(slots, a // self.per_slot)
+            for slot in slots[first:]:
+                if slot * self.per_slot - a >= stay.steps:
+                    break
+                lasts, collected = self._fitted(k, slot * self.per_slot - a)
+                if lasts < 1 or (a, lasts) in taken:
+                    continue
+                taken.add((a, lasts))
+                shorter.append(Stay(k, a, lasts, stay.lead, float(collected)))
+        return shorter
 
     def _fitted(self, k: int, steps: int) -> tuple[int, float]:
         """The longest stay at the task that fits ``steps`` steps, as the

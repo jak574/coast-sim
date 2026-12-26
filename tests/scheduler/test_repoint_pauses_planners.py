@@ -26,7 +26,6 @@ from conops.targets import ObservationSequence, PlanEntry, Pointing, SequenceSte
 
 from .planning_scenario import (
     BEGIN,
-    KIND_OPTIONS,
     KIND_PARAMS,
     MIN,
     MODE_PARAMS,
@@ -193,28 +192,8 @@ def test_an_exposure_is_lengthened_by_its_pause(
     assert collected_seconds(run, FILLER) == pytest.approx(20 * MIN)
 
 
-# The selection program of ``mip_only`` offers a stay of a request at set
-# lengths only: all the request has left, one longest snapshot, or what is
-# left over after whole longest snapshots. It cannot select an exposure
-# shortened to end before the target that follows, so it selects one of the
-# two targets, and the kind has no search that would add the other.
-_SHORTENING_KINDS = [
-    pytest.param(
-        kind,
-        id=kind.value,
-        marks=pytest.mark.xfail(
-            strict=True,
-            reason="the selection program has no stay of a shortened length",
-        ),
-    )
-    if kind == SchedulerKind.MIP_ONLY
-    else pytest.param(kind, id=kind.value)
-    for kind in KIND_OPTIONS
-]
-
-
 @pytest.mark.parametrize("mode", MODE_PARAMS)
-@pytest.mark.parametrize("kind", _SHORTENING_KINDS)
+@pytest.mark.parametrize("kind", KIND_PARAMS)
 def test_a_paused_exposure_ends_for_what_follows_it(
     kind: SchedulerKind, mode: SchedulerMode, repoints: Repoints
 ) -> None:
