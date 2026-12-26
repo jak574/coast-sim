@@ -63,6 +63,7 @@ from __future__ import annotations
 import importlib
 import math
 import time
+from bisect import bisect_right
 from collections.abc import Iterable, Sequence
 from copy import copy
 from datetime import datetime, timedelta
@@ -459,6 +460,9 @@ class SelectionProgram:
             self._stays_of(k) for k in range(network.count)
         ]
         """Every stay each task may have."""
+        closing = self._closing_slots()
+        for k, stays in enumerate(self.options):
+            stays += self._stays_before(k, stays, closing)
 
     def _usual_leads(self) -> _Ints:
         network = self.network
@@ -534,6 +538,7 @@ class SelectionProgram:
         lengths = self._lengths(k)
         usual = int(self.lead[k])
         stays: list[Stay] = []
+        left, closes, divisible = float(network.limits[k]), 0, self._divisible(k)
         for a in self._starts_of(k, lengths):
             if not network.enter[a, k] or not self.run[a, k]:
                 continue
@@ -555,19 +560,121 @@ class SelectionProgram:
                     lasts = int(np.ceil(network.occupancy[k] / step - _EPSILON))
                 else:
                     lasts = int(np.ceil(seconds / gain / step - _EPSILON))
+                # What the task is visible for: in whole slots, and all of it.
+                fitted = [(lasts, seconds)]
                 if lasts > visible:
-                    # What the task is visible for, in whole slots.
                     if sequence:
                         continue
-                    lasts = visible // self.per_slot * self.per_slot or visible
-                    seconds = min(seconds, lasts * step * gain)
-                    if seconds < least - _EPSILON:
+                    slots = visible // self.per_slot * self.per_slot
+                    fitted = [(slots, slots * step * gain), self._fitted(k, visible)]
+                for lasts, collected in fitted:
+                    collected = min(seconds, collected)
+                    if lasts < 1 or lasts in taken or collected < least - _EPSILON:
                         continue
-                if lasts < 1 or lasts in taken:
-                    continue
-                taken.add(lasts)
-                stays.append(Stay(k, a, lasts, lead, float(seconds)))
+                    taken.add(lasts)
+                    stays.append(Stay(k, a, lasts, lead, float(collected)))
+            if a >= closes and divisible:
+                # The first stay of a stretch the task is visible for: what
+                # is left once the stretches before it are filled.
+                closes = a + visible
+                filled = self._fitted(k, visible)[1]
+                lasts = int(np.ceil(left / gain / step - _EPSILON))
+                if left > filled + _EPSILON:
+                    left -= filled
+                    divisible = left >= least - _EPSILON
+                else:
+                    divisible = False
+                    if lasts not in taken:
+                        stays.append(Stay(k, a, lasts, lead, float(left)))
         return stays
+
+    def _closing_slots(self) -> list[tuple[int, int]]:
+        """Where a task has a last step to begin in while it stays visible,
+        a deadline: the first slot the latest stay it may begin by then
+        takes, slew included, with the task. A stay of another task that
+        ends before that slot leaves the program room for it."""
+        network = self.network
+        closing: set[tuple[int, int]] = set()
+        for k, stays in enumerate(self.options):
+            begins = sorted({stay.begins for stay in stays})
+            last = network.enter[:-1, k] & ~network.enter[1:, k]
+            for step in np.flatnonzero(last & (network.usable[1:, k] > 0)):
+                at = bisect_right(begins, int(step)) - 1
+                if at < 0 or not network.enter[begins[at] : step + 1, k].all():
+                    continue
+                closing.add(
+                    (
+                        min(
+                            self._slots_of(stay).start
+                            for stay in stays
+                            if stay.begins == begins[at]
+                        ),
+                        k,
+                    )
+                )
+        return sorted(closing)
+
+    def _stays_before(
+        self, k: int, stays: Sequence[Stay], closing: Sequence[tuple[int, int]]
+    ) -> list[Stay]:
+        """The stays of the task cut short to end where the slot of another
+        task's deadline begins (see :meth:`_closing_slots`), for each of
+        ``stays`` that would run into that slot. None for a task whose
+        stays have one length."""
+        if not self._divisible(k):
+            return []
+        slots = sorted({slot for slot, task in closing if task != k})
+        longest: dict[int, Stay] = {}
+        taken: set[tuple[int, int]] = set()
+        for stay in stays:
+            taken.add((stay.begins, stay.steps))
+            if stay.steps > longest.setdefault(stay.begins, stay).steps:
+                longest[stay.begins] = stay
+        shorter: list[Stay] = []
+        for a, stay in longest.items():
+            first = bisect_right(slots, a // self.per_slot)
+            for slot in slots[first:]:
+                if slot * self.per_slot - a >= stay.steps:
+                    break
+                lasts, collected = self._fitted(k, slot * self.per_slot - a)
+                if lasts < 1 or (a, lasts) in taken:
+                    continue
+                taken.add((a, lasts))
+                shorter.append(Stay(k, a, lasts, stay.lead, float(collected)))
+        return shorter
+
+    def _fitted(self, k: int, steps: int) -> tuple[int, float]:
+        """The longest stay at the task that fits ``steps`` steps, as the
+        steps it lasts and the science it collects: the snapshots it is cut
+        into, with the time between one snapshot and the next at the same
+        target taken out. Zero of both where no snapshot fits."""
+        network = self.network
+        step, gain = network.step, float(network.yields[k])
+        # A snapshot begins on a step, after the one before it has ended.
+        between = max(1, int(np.ceil(network.slews[k, k] / step - _EPSILON)))
+        longest = float(network.longest[k])
+        pieces, seconds = 1, steps * step * gain
+        while longest > 0 and seconds > pieces * longest + _EPSILON:
+            seconds = max(pieces * longest, (steps - pieces * between) * step * gain)
+            pieces += 1
+        seconds = min(seconds, float(network.cap[k]))
+        if seconds < network.shortest[k] - _EPSILON:
+            return 0, 0.0
+        asked = Visit(network.obsids[k], seconds, 0.0, network.visits[k])
+        snapshots = network.snapshots(asked)
+        seconds = float(sum(snapshots))
+        lasts = int(np.ceil(seconds / gain / step - _EPSILON))
+        return min(steps, lasts + (len(snapshots) - 1) * between), seconds
+
+    def _divisible(self, k: int) -> bool:
+        """Whether the task's exposure may be collected in stays of any
+        length from its shortest snapshot: not one visit or one sequence to
+        a stay."""
+        network = self.network
+        return bool(
+            network.cap[k] >= network.limits[k] - _EPSILON
+            and network.occupancy[k] <= network.shortest[k] + _EPSILON
+        )
 
     def _slots_of(self, stay: Stay) -> range:
         """The slots a stay takes: those of its science, to the nearest
@@ -959,6 +1066,75 @@ class SelectionProgram:
             placed.append((stay, begins - slew, begins))
             at, previous = begins + stay.steps, stay.task
         return placed
+
+    def lengthened(self, order: Sequence[Stay]) -> list[Stay]:
+        """``order``, a selection in the order of its times, with each stay
+        as long as its place allows.
+
+        The program offers a stay at set lengths and gives each one whole
+        slots. A stay it selects can therefore end before the task stops
+        being visible, before the slew to the next placed block has to
+        start, or before the slew to the next stay of another task has to
+        start, where the program put that stay. Here a stay runs on to the
+        first of those times. Stays of one task that follow one another in
+        one stretch the task is visible for become one stay from the first
+        of them, since the slots the program gave them can overlap.
+
+        A stay is given no more science than fits its time in snapshots
+        (see :meth:`_fitted`), and no more than was selected for it plus
+        what its task, and each time budget the task counts against, has
+        left once the whole selection is counted. The last stay of a task
+        may also collect what the stays of the task before it were selected
+        for: the decoder gives it only the part of that they did not
+        collect. A sequence, and a stay that is one visit, keep their
+        lengths."""
+        network = self.network
+        step, steps = network.step, network.steps
+        left = network.limits.astype(np.float64)
+        pools = network.pool_limits.astype(np.float64)
+        for stay in order:
+            left[stay.task] -= stay.seconds
+            pools -= network.pools[:, stay.task] * stay.seconds
+        last = {stay.task: n for n, stay in enumerate(order)}
+        earlier = np.zeros(network.count)
+        longer: list[Stay] = []
+        n = 0
+        while n < len(order):
+            first = order[n]
+            k = first.task
+            # The stays of the task up to the end of the stretch.
+            reach = first.begins + int(self.run[first.begins, k])
+            m = n + 1
+            while (
+                m < len(order)
+                and order[m].task == k
+                and order[m].begins < reach
+                and self._divisible(k)
+            ):
+                m += 1
+            selected = float(sum(stay.seconds for stay in order[n:m]))
+            closes = steps
+            if m < len(order):
+                slew = network.slews[k, order[m].task]
+                closes = order[m].begins - int(np.ceil(slew / step - _EPSILON))
+            room = min(reach, closes) - first.begins
+            counted = network.pools[:, k] > 0
+            spare = max(0.0, min([float(left[k]), *pools[counted].tolist()]))
+            carried = float(earlier[k]) if last[k] < m else 0.0
+            seconds = min(self._fitted(k, room)[1], selected + spare + carried)
+            earlier[k] += max(seconds, selected)
+            if not self._divisible(k) or (
+                m == n + 1 and seconds <= selected + _EPSILON
+            ):
+                longer += order[n:m]
+            else:
+                fresh = min(spare, max(0.0, seconds - selected))
+                left[k] -= fresh
+                pools -= network.pools[:, k] * fresh
+                lasts = int(np.ceil(seconds / network.yields[k] / step - _EPSILON))
+                longer.append(first._replace(steps=lasts, seconds=float(seconds)))
+            n = m
+        return longer
 
     def slew_seconds(self, order: Sequence[Stay]) -> float:
         """Seconds of slew between the stays of ``order``."""

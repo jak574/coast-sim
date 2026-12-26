@@ -9,7 +9,6 @@ from conops.ditl import DITL, RollingHorizonDITL
 from conops.targets import Pointing, visit_windows
 
 from .planning_scenario import (
-    KIND_OPTIONS,
     KIND_PARAMS,
     MIN,
     MODE_PARAMS,
@@ -160,23 +159,8 @@ def test_a_later_window_is_met_at_its_opening_when_the_first_is_already_open(
     assert all(begin <= 50 * MIN for begin, _ in spans[:-1])
 
 
-# The MIP-only program gives the filler a stay of whole slots of 15 minutes
-# before the opening, the same number with either slew.
-_SLOTTED = "the program sizes the stay before the opening in slots of 15 minutes"
-SLEW_KINDS = [
-    pytest.param(
-        kind,
-        id=kind.value,
-        marks=pytest.mark.xfail(strict=True, reason=_SLOTTED)
-        if kind == SchedulerKind.MIP_ONLY
-        else (),
-    )
-    for kind in KIND_OPTIONS
-]
-
-
 @pytest.mark.parametrize("mode", MODE_PARAMS)
-@pytest.mark.parametrize("kind", SLEW_KINDS)
+@pytest.mark.parametrize("kind", KIND_PARAMS)
 def test_a_shorter_slew_to_the_request_leaves_more_science_before_it(
     kind: SchedulerKind, mode: SchedulerMode
 ) -> None:

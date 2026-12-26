@@ -1893,8 +1893,11 @@ that remains after them. The time network that ``time_network``, ``mip``,
 with an earliest start it adds the pauses of a stay that begins there to the time
 before the next slew, and the decoder then places each observation with the pauses it
 has where it is put.
-``mip_only`` selects a request at set lengths only, so it does not shorten a paused
-exposure to end before a target that must follow it, and selects one of the two.
+Where a target with a deadline follows a paused exposure, the selection program of
+``mip`` and ``mip_only`` offers the exposure at a shorter length that ends before the
+slot in which the slew to that target starts, so it can select both. ``mip_only``
+then decodes the exposure lengthened to the step on which the program starts that
+slew, with the pause counted.
 
 The recorder in dispatch
 ^^^^^^^^^^^^^^^^^^^^^^^^
@@ -2249,9 +2252,9 @@ be placed in this step, is placed with the other science, anywhere in its window
 request in a consecutive group
 is placed as it is without the setting, and a request without the setting is placed
 by merit, which can put it after an observation of higher merit that covers its
-opening. The ``mip_only`` planner gives each observation a whole number of slots
-(``slot_seconds``), so the observation before the request can end earlier than the
-slew to the request requires.
+opening. The ``mip_only`` planner selects each observation in whole slots
+(``slot_seconds``) and then decodes it lengthened to the step on which the slew to
+the request has to start.
 
 Where dispatch may take a thruster dump before an observation
 (``thruster_dump.before_observation`` or ``before_every_slew``, see :doc:`momentum`),
@@ -3154,8 +3157,16 @@ request, or each visit of a request whose visits have windows, and each time a s
 at it could begin, the program has one binary variable for each length the stay may
 have. A stay may begin at the start of any slot, at the first step it can be reached
 in each stretch the target is visible for, and at the last step from which it still
-fits that stretch. The program maximizes the planner's value of the science selected.
-Its constraints are:
+fits that stretch. The lengths are all the request has left, one longest snapshot,
+and what is left over after whole longest snapshots. A stay that would outlast the
+stretch is offered at the whole slots the stretch still has and at the exact time it
+still has. A request that may be observed in parts is also offered, at the first
+start of a stretch, the exposure still missing once the stretches before it are
+filled, so that an observation cut by a reserved block can be completed after the
+block. Such a request is offered a shorter stay as well, which ends before the slot
+in which the slew to another request has to start for that request to meet its
+deadline. The program maximizes the planner's value of the science selected. Its
+constraints are:
 
 * one stay in a slot, where a stay takes the slots of its science and of the slew
   before it;
@@ -3260,6 +3271,18 @@ and is the figure for the plan itself, since the plan is what the exact rules
 place of the selection. The program holds each start to a slot and allows one slew
 time before each stay, so its optimum is that of the slotted problem; the shorter
 the slot, the closer that is to the real one.
+
+The program takes each stay to fill whole slots, so a selected stay can end before the
+target stops being visible or before the next slew has to start, and two stays of one
+target can overlap. ``MipOnlyScheduler`` therefore decodes each selection a second time
+with every stay lengthened to whichever comes first: the end of the stretch the target
+is visible for, the start of the slew to the next reserved block, or the start of the
+slew to the next stay of another target at the time the program gave that stay. Stays of
+one target that follow one another within one stretch are decoded as one stay. A
+lengthened stay collects no more than its request and the request's time budgets have
+left. The last stay of a request may also collect what the decoder could not place of
+the request's earlier stays. The decoded plan with the highest score is kept, so a
+lengthening that makes a later observation miss its window is not used.
 
 In a configuration it is ``kind: mip_only``, with ``mip_solver``, ``mip_gap``,
 ``slot_seconds``, ``slew_share``, ``downlink_weight``, ``solver_time_limit`` and
