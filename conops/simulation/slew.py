@@ -10,6 +10,7 @@ from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, model_validator
 from ..common import roll_over_angle, separation, unixtime2date
 from ..common.enums import ObsType, SlewAlgorithm
 from ..common.ephemeris import sun_direction, sun_vector_change_deg
+from ..common.motion import WaypointBlend, waypoint_blend
 from ..common.numerics import ATTITUDE_TOLERANCE_DEG
 from ..common.vector import (
     _batch_quat_slerp,
@@ -225,19 +226,50 @@ def _mounted_cones_in_reference_frame(
     return None
 
 
+def legs_blend(
+    acs: AttitudeControlSystem, legs: Sequence[_SlewSegment]
+) -> WaypointBlend | None:
+    """The blend that joins two ``legs`` where ``acs`` has the slew pass its
+    waypoint without stopping (``stop_at_slew_waypoint`` False); None where
+    the legs are flown one after another, each from rest to rest."""
+    # A test double's configuration has no such setting.
+    if (
+        len(legs) != _SUN_LINE_SEGMENTS
+        or getattr(acs, "stop_at_slew_waypoint", True) is not False
+    ):
+        return None
+    return waypoint_blend(
+        acs,
+        (legs[0].distance_deg, legs[0].axis_body),
+        (legs[1].distance_deg, legs[1].axis_body),
+    )
+
+
+def legs_motion_seconds(
+    acs: AttitudeControlSystem, legs: Sequence[_SlewSegment]
+) -> float:
+    """Seconds of motion along ``legs``, without the settle: the blended
+    profile's where the slew passes its waypoint without stopping, else the
+    sum of the legs, each flown from rest to rest."""
+    blend = legs_blend(acs, legs)
+    if blend is not None:
+        return blend.duration
+    return float(sum(acs.motion_time(leg.distance_deg, leg.axis_body) for leg in legs))
+
+
 def legs_seconds(
     acs: AttitudeControlSystem,
     legs: Sequence[_SlewSegment],
     sun_vector_change_deg: float | None = None,
 ) -> float:
-    """Seconds to fly ``legs`` one after another, each from rest to rest,
-    and settle once at the end, as :class:`Slew` times a path of several
-    segments. The settle is the thermal settling table's when a Sun-vector
-    change is given, else ``settle_time``; nothing for legs of no length."""
+    """Seconds to fly ``legs`` and settle once at the end, as :class:`Slew`
+    times a path of several segments. The settle is the thermal settling
+    table's when a Sun-vector change is given, else ``settle_time``; nothing
+    for legs of no length."""
     distance = sum(leg.distance_deg for leg in legs)
     if distance <= 0.0:
         return 0.0
-    motion = sum(acs.motion_time(leg.distance_deg, leg.axis_body) for leg in legs)
+    motion = legs_motion_seconds(acs, legs)
     settle = (
         acs.settle_time
         if sun_vector_change_deg is None
@@ -252,8 +284,9 @@ class Slew(BaseModel):
     Supports three path algorithms selected via the ACS configuration:
     - QUATERNION (default): full SO(3) SLERP coupling pointing and roll changes.
     - CONSTRAINT_AVOIDING: generalized constraint-avoiding SLERP.
-    - SUN_LINE_TWO_LEG: two rest-to-rest rotations, the second about the
-      line to the Sun.
+    - SUN_LINE_TWO_LEG: two rotations, the second about the line to the
+      Sun, with a stop between them unless the ACS configuration has the
+      slew pass the waypoint (``stop_at_slew_waypoint`` False).
     """
 
     model_config = ConfigDict(arbitrary_types_allowed=True)
@@ -425,6 +458,11 @@ class Slew(BaseModel):
             points = [attitude_to_quat(*start), attitude_to_quat(*end)]
         return [(float(q[0]), float(q[1]), float(q[2]), float(q[3])) for q in points]
 
+    def waypoint_blend(self, limits: AttitudeControlSystem) -> WaypointBlend | None:
+        """The blend the slew passes its waypoint with under ``limits``;
+        None for a slew flown as rest-to-rest segments."""
+        return legs_blend(limits, self._slew_segments)
+
     @property
     def great_circle_deg(self) -> float:
         """The great-circle angle between the pointings the slew joins, in
@@ -475,6 +513,19 @@ class Slew(BaseModel):
             t = utime - self.slewstart
             if t <= 0 or self.slewdist <= 0:
                 return self.startra, self.startdec, self.startroll
+            blend = self.waypoint_blend(self.motion_limits)
+            if blend is not None:
+                first, second = self._slew_segments
+                quaternion, _ = blend.state(
+                    first.start_quat,
+                    first.end_quat,
+                    second.end_quat,
+                    first.axis_body,
+                    second.axis_body,
+                    t,
+                )
+                ra, dec, roll = quat_to_attitude(quaternion)
+                return float(ra) % 360.0, float(dec), float(roll) % 360.0
             return self._quaternion_attitude(self._slew_fraction(t))
 
         # Compatibility for manually constructed sampled paths that predate
@@ -745,10 +796,7 @@ class Slew(BaseModel):
             if distance <= 0.0:
                 self.slewtime = 0
             else:
-                motion_time = sum(
-                    acs.motion_time(segment.distance_deg, segment.axis_body)
-                    for segment in self._slew_segments
-                )
+                motion_time = legs_motion_seconds(acs, self._slew_segments)
                 self.slewtime = scheduled_slew_time(motion_time + self.settle_seconds)
         elif table:
             self.slewtime = scheduled_slew_time(
@@ -779,9 +827,10 @@ class Slew(BaseModel):
             when no constraint violation is detected on the direct arc.
 
         SUN_LINE_TWO_LEG:
-            Two rest-to-rest rotations with a stop between them, the second
-            about the line to the Sun where it is at the slew's start (see
-            :func:`sun_line_legs`).
+            Two rotations, the second about the line to the Sun where it
+            is at the slew's start (see :func:`sun_line_legs`). They are
+            flown from rest to rest with a stop between them, or blended at
+            the waypoint (see :func:`legs_blend`).
 
         In all cases self.slewdist is the total angular distance (degrees).
         self.slewpath retains sampled RA/Dec values for route inspection and
@@ -837,7 +886,9 @@ class Slew(BaseModel):
     def _predict_slew_sun_line(self, steps: int, sample_path: bool = True) -> None:
         """Compute the two legs of a Sun-line slew, with the Sun where it is
         at the slew's start. The spacecraft comes to rest at the waypoint
-        between them and starts the second leg at once."""
+        between them and starts the second leg at once, unless the ACS
+        configuration has it pass the waypoint; the sampled path is the two
+        legs in either case."""
         assert self.ephem is not None, "Ephemeris must be set to predict slew"
         legs = sun_line_legs(
             attitude_to_quat(self.startra, self.startdec, self.startroll),

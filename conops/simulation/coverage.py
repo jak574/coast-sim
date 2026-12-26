@@ -710,6 +710,17 @@ class StationCoverage:
         last = bisect_left(self._repoint_times, end)
         return [(r.time, r.end) for r in self.repoints[first:last] if r.end >= begin]
 
+    def first_repoint_free(self, earliest: float, seconds: float) -> float:
+        """The first time at or after ``earliest`` from which the antenna
+        does not move for ``seconds``: when an observation of that length
+        that must not contain a repoint can begin collecting."""
+        start = earliest
+        for begin, end in self.repoint_cuts(earliest, float("inf")):
+            if begin >= start + seconds:
+                break
+            start = max(start, end)
+        return start
+
     def next_repoint_cut(self, utime: float) -> tuple[float, float] | None:
         """The first repoint still to end after ``utime``: in progress if it
         began at or before ``utime``, else the next one; None without one."""

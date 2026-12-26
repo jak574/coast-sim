@@ -95,13 +95,57 @@ class ActivityExclusion(BaseModel):
         )
 
 
+class ActivitySlew(BaseModel):
+    """The slews a scheduled activity is taken in: the slews into the
+    observations of a named request or of an observation category, or the
+    slews that leave them."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    request: str | None = Field(
+        default=None, description="The name of the request the slews belong to"
+    )
+    category: str | None = Field(
+        default=None,
+        description="The observation category whose requests the slews belong to",
+    )
+    side: Literal["into", "leaving"] = Field(
+        description=(
+            "'into': the slew that brings the spacecraft to an observation "
+            "of such a request. 'leaving': the slew into the next "
+            "observation made after an observation of such a request"
+        )
+    )
+
+    @model_validator(mode="after")
+    def _names_one_owner(self) -> ActivitySlew:
+        if (self.request is None) == (self.category is None):
+            raise ValueError("give request or category, not both")
+        return self
+
+    def applies_to(self, name: str, category: str) -> bool:
+        """Whether a request with this name, in this category, is meant."""
+        return (
+            self.request == name
+            if self.request is not None
+            else (self.category == category)
+        )
+
+
 class ScheduledActivity(BaseModel):
     """A fixed-time block during which no science is observed."""
 
     model_config = ConfigDict(frozen=True)
 
     name: str
-    begin: float = Field(description="When the activity starts, in Unix seconds")
+    begin: float = Field(
+        default=0.0,
+        description=(
+            "When the activity starts, in Unix seconds. Required unless "
+            "during_slew is given; with during_slew, slews that begin "
+            "before it are not used"
+        ),
+    )
     duration_seconds: float = Field(gt=0.0)
     attitude: ActivityAttitude = Field(
         default_factory=ActivityAttitude,
@@ -232,19 +276,37 @@ class ScheduledActivity(BaseModel):
             "plan built once ahead of the run does not accept it"
         ),
     )
-    parallel_during: tuple[Literal["slew", "settle", "dump"], ...] = Field(
+    parallel_during: tuple[Literal["slew", "settle", "setup", "dump"], ...] = Field(
         default=(),
         description=(
             "For a parallel activity: the times without a collecting "
             "observation in which it may also be taken. 'slew': while the "
             "spacecraft turns toward an observation. 'settle': the settling "
             "wait that ends that slew, before the observation's setup and "
-            "collection. 'dump': while a thruster dump activity fires. "
-            "for_instrument is put in the activity's mode for the time taken, "
-            "in place of its mode for the slew or the dump. Dispatch applies "
+            "collection. 'setup': the observation's setup time "
+            "(ObservationTiming.setup_seconds), from the end of the settling "
+            "wait until collection begins. 'dump': while a thruster dump "
+            "activity fires. for_instrument is put in the activity's mode "
+            "for the time taken, in place of its mode for the slew, the "
+            "setup step or the dump. Dispatch applies "
             "it; planned and rolling runs take the activity only beside "
             "collecting observations. Empty: only beside a collecting "
             "observation"
+        ),
+    )
+    during_slew: ActivitySlew | None = Field(
+        default=None,
+        description=(
+            "Ties the activity to slews in place of a time: it is taken "
+            "once in each slew into an observation of the request or "
+            "category named, or in each slew that leaves one, with "
+            "for_instrument in the activity's mode for the time taken, "
+            "which must be one of its internal modes. It is never held as a "
+            "block. parallel_during may name 'settle' to let it run on "
+            "through the settling wait that ends the slew. What is not "
+            "taken by then is left undone for that slew. Dispatch applies "
+            "it; the planners do not accept it. None: the activity has a "
+            "start of its own"
         ),
     )
     settled_seconds: float = Field(
@@ -270,6 +332,17 @@ class ScheduledActivity(BaseModel):
             "settling table"
         ),
     )
+
+    @model_validator(mode="before")
+    @classmethod
+    def _begin_or_slew(cls, data: object) -> object:
+        if (
+            isinstance(data, dict)
+            and "begin" not in data
+            and data.get("during_slew") is None
+        ):
+            raise ValueError("give begin, or during_slew for an activity tied to slews")
+        return data
 
     @field_validator("begin", mode="before")
     @classmethod
@@ -313,6 +386,26 @@ class ScheduledActivity(BaseModel):
                 "for_instrument is given with skip_if_unused_seconds or "
                 "parallel_lead_seconds"
             )
+        if self.during_slew is not None:
+            for setting in (
+                "parallel_lead_seconds",
+                "parallel_only",
+                "fixed",
+                "slide_seconds",
+                "repeat_interval_seconds",
+                "exclusions",
+                "skip_if_unused_seconds",
+                "settled_seconds",
+            ):
+                if getattr(self, setting):
+                    raise ValueError(
+                        f"an activity tied to slews (during_slew) takes no {setting}"
+                    )
+            if set(self.parallel_during) - {"slew", "settle"}:
+                raise ValueError(
+                    "an activity tied to slews (during_slew) is taken in the "
+                    "slew and, with parallel_during, in its settling wait"
+                )
         if self.parallel:
             if self.for_instrument is None:
                 raise ValueError("a parallel activity names for_instrument")
@@ -350,8 +443,9 @@ class ScheduledActivity(BaseModel):
 
     @property
     def parallel(self) -> bool:
-        """Whether the activity may be taken beside an observation."""
-        return self.parallel_lead_seconds is not None
+        """Whether the activity may be taken beside an observation, or is
+        taken in slews (``during_slew``)."""
+        return self.parallel_lead_seconds is not None or self.during_slew is not None
 
     @property
     def parallel_from(self) -> float:
@@ -522,7 +616,7 @@ def refuse_dispatch_only(activities: Sequence[ScheduledActivity]) -> None:
     """Raise where an activity uses a setting that only a dispatch run
     applies, for the planners, which would otherwise ignore it."""
     for activity in activities:
-        for setting in ("repeat_interval_seconds", "exclusions"):
+        for setting in ("repeat_interval_seconds", "exclusions", "during_slew"):
             if getattr(activity, setting):
                 raise ValueError(
                     f"activity {activity.name!r} sets {setting}, which a "
@@ -548,7 +642,7 @@ def periodic_activities(
     skip_if_unused_seconds: float | None = None,
     parallel_lead_seconds: float | None = None,
     parallel_only: bool = False,
-    parallel_during: Sequence[Literal["slew", "settle", "dump"]] = (),
+    parallel_during: Sequence[Literal["slew", "settle", "setup", "dump"]] = (),
     settled_seconds: float = 0.0,
     settled_sun_vector_change_deg: float = 0.0,
 ) -> list[ScheduledActivity]:

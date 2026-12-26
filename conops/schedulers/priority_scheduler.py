@@ -709,6 +709,12 @@ class PriorityScheduler:
                     "(observe_after), which the planning schedulers do not "
                     "support; use dispatch"
                 )
+            if getattr(target, "wait_after", None):
+                raise ValueError(
+                    f"target {target.obsid} waits after something else "
+                    "(wait_after), which the planning schedulers do not "
+                    "support; use dispatch"
+                )
         self.start_drive_state = start_drive_state
         """Where the solar-array drive is when the horizon starts; its
         configured initial state if None."""

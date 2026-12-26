@@ -19,7 +19,7 @@ from conops.common.vector import (
 )
 from conops.config.groundstation import GroundStation, effective_downlink_rate_mbps
 
-from ..common.common import dtutcfromtimestamp
+from ..common.common import dtutcfromtimestamp, unixtime2date
 from ..common.ephemeris import orbit_at, position_vectors, velocity_vectors
 from ..config import (
     FaultManagementRun,
@@ -464,8 +464,30 @@ class DITLMixin:
     def _release_triggered_toos(self, utime: float, ra: float, dec: float) -> None:
         """Submit each ToO whose trigger first holds at ``utime``, with the
         spacecraft boresight at ``ra`` and ``dec``. From then on it is a ToO
-        submitted at ``utime``."""
-        pending = [too for too in self.too_register if too.pending_trigger]
+        submitted at ``utime``. A ToO whose trigger has a latest time
+        (``not_after``) that has passed is never submitted, which is logged
+        once."""
+        pending = []
+        for too in self.too_register:
+            if not too.pending_trigger or too.trigger_expired:
+                continue
+            assert too.trigger is not None
+            if not too.trigger.expired(utime):
+                pending.append(too)
+                continue
+            too.trigger_expired = True
+            assert too.trigger.not_after is not None
+            self.log.log_event(
+                utime=utime,
+                event_type="TOO",
+                description=(
+                    f"TOO {too.name} (obsid={too.obsid}) not submitted: its "
+                    "trigger did not hold by "
+                    f"{unixtime2date(too.trigger.not_after)}"
+                ),
+                obsid=too.obsid,
+                acs_mode=self.acs.acsmode,
+            )
         if not pending:
             return
         index = self.ephem.index(dtutcfromtimestamp(utime))

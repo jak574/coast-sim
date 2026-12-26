@@ -3,6 +3,7 @@ before it, inside it, or after it."""
 
 import numpy as np
 import pytest
+from rust_ephem import EarthLimbConstraint
 
 from conops.common import ACSMode
 from conops.config import (
@@ -35,10 +36,15 @@ def _run(
     interruptible: bool = True,
     group: ObservationGroup | None = None,
     snapshot: float | None = None,
+    at: tuple[float, float] = (80.0, -20.0),
+    firing: ActivityAttitude | None = None,
     **dump: bool,
 ) -> tuple[QueueDITL, MissionConfig]:
     """Dispatch over ``targets``, each an obsid and an exposure in seconds,
-    in order of obsid, with momentum that builds up at a fixed rate."""
+    in order of obsid, with momentum that builds up at a fixed rate. The
+    targets are at ``at``, a right ascension and declination in degrees.
+    ``firing`` fixes the attitude of the dumps, which the Earth's limb then
+    blocks for part of each orbit."""
     config = _config()
     # Without the Earth limb the target is visible throughout the run.
     config.constraint.earth_constraint = None
@@ -48,6 +54,11 @@ def _run(
         planning_level=LEVEL,
         thruster_dump=ThrusterDumpConfig(duration_seconds=120.0, **dump),
     )
+    if firing is not None:
+        dumps = config.spacecraft_bus.attitude_control.stored_momentum.thruster_dump
+        assert dumps is not None
+        dumps.attitude = firing
+        config.constraint.safety_constraint = EarthLimbConstraint(min_angle=10)
     config.observation_categories = ObservationCategories(
         categories=[
             ObservationCategory(
@@ -63,8 +74,8 @@ def _run(
             config=config,
             obsid=obsid,
             name=f"Target {obsid}",
-            ra=80.0,
-            dec=-20.0,
+            ra=at[0],
+            dec=at[1],
             merit=1000.0 - obsid,
             ss_min=snapshot or seconds,
             ss_max=snapshot or seconds,
@@ -455,11 +466,31 @@ def test_a_dump_before_a_request_that_collects_at_its_opening_keeps_the_opening(
 
 def test_a_dump_goes_before_a_member_the_wheels_cannot_take() -> None:
     """The group's last member would pass the capacity from where the first
-    two leave the wheels, so the dump it needs fires inside the group."""
+    two leave the wheels, so the dump it needs fires inside the group, and
+    the target outside the group waits for the group to end."""
     ditl, _ = _run(
-        [(2, 1500.0), (3, 1500.0), (4, 5000.0)],
+        [(2, 1500.0), (3, 1500.0), (4, 5000.0), (5, 600.0)],
         group=_group([2, 3, 4], momentum_dumps_inside=False),
     )
     names = [name for name, _, _ in _timeline(ditl)]
     assert names[:5] == ["2", "3", "dump", "4", "dump"]
+    assert _norm(ditl).max() < CAPACITY
+
+
+def test_a_dump_already_waiting_goes_before_a_member_the_wheels_cannot_take() -> None:
+    """The dump is called for during the target before the group, while the
+    Earth's limb blocks its fixed firing attitude, so the group begins with
+    the dump waiting. The group's second member would pass the capacity. The
+    dump fires when its attitude is allowed, about 5900 s into the run, and
+    does not wait for the group to end. The targets are near the orbit
+    normal, which the limb never blocks."""
+    ditl, _ = _run(
+        [(1, 3300.0), (2, 1500.0), (3, 1500.0), (4, 1500.0)],
+        group=_group([2, 3, 4], momentum_dumps_inside=False),
+        at=(288.0, -8.0),
+        firing=ActivityAttitude(kind="fixed", ra_deg=80.0, dec_deg=-20.0, roll_deg=0.0),
+    )
+    timeline = _timeline(ditl)
+    assert [name for name, _, _ in timeline[:5]] == ["1", "2", "dump", "3", "4"]
+    assert timeline[2][1] < 6000.0
     assert _norm(ditl).max() < CAPACITY

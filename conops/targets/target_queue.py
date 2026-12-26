@@ -101,12 +101,31 @@ class TargetQueue:
         """The slew allowance those openings were computed with."""
         self._requests_by_obsid: dict[int, Pointing] = {}
         """The requests behind those openings."""
+        self._collecting_openings: dict[int, tuple[Pointing, float]] = {}
+        """Of those requests, each that collects at its opening, by obsid:
+        the visit it would be selected for and the time it must be
+        collecting by."""
+        self.slew_seconds_between: (
+            Callable[[Pointing, Pointing, float], float | None] | None
+        ) = None
+        """Estimates the seconds of the slew from the attitude of one target
+        to another, begun near a given time; None where it has no estimate.
+        Dispatch sets it, and the time kept before a request that collects
+        at its opening is then the slew from the candidate's own attitude
+        (see :meth:`request_cut`)."""
         self._due_requests: list[Pointing] = []
         self._held_outside_group: frozenset[int] = frozenset()
+        self.passed_over: set[int] = set()
+        """Identities of targets marked done for one selection only, because
+        they cannot begin now. A consecutive group still waits for them."""
         """The requests whose protected start had come when the openings
         were computed."""
         self._openings: list[tuple[float, float, int]] | None = None
         """The openings last computed, until :meth:`forget_openings`."""
+        self.last_ended: dict[tuple[str, str | int], float] = {}
+        """When each scheduled activity (by name), request (by obsid) and
+        observation category (by name) last ended in the run, as the
+        simulation reports them (:meth:`note_ended`); see :meth:`wait_holds`."""
         self.log = log
         # Optional weight to penalize long slews when selecting next target
         self.slew_distance_weight = config.targets.slew_distance_weight
@@ -388,9 +407,23 @@ class TargetQueue:
                 if isinstance(getattr(target, "visit_windows", None), list)
                 else target
             )
+            # A target that collects at its opening is checked at the time
+            # its setup begins, where that is still to come.
             at = self._visible_from(visit, utime)
             target._vis_cache_result = visit.visible(at, at)  # type: ignore[attr-defined]
         return getattr(target, "_vis_cache_result", None) is not False
+
+    def _visible_from(self, target: Pointing, utime: float) -> float:
+        """From when ``target`` has to be visible if it is selected at
+        ``utime``: from then, or, for a target that collects at its opening,
+        from the time its setup begins where that is later. Such a target
+        does not have to be visible while the spacecraft slews to it."""
+        if not self._collects_at_opening(target):
+            return utime
+        start = self._bounds(target, utime)[0]
+        if start is None:
+            return utime
+        return max(utime, float(start) - self._timing(target).setup_seconds)
 
     def _target_tie_breaker(self, target: Pointing) -> int:
         """Return a deterministic tie-break value for equal-merit targets."""
@@ -455,9 +488,9 @@ class TargetQueue:
         immediate visibility/deadline window, any nonnegative slew also cannot.
         """
         dispatch_time = utime
-        utime = self._visible_from(target, utime)
+        visible_from = utime = self._visible_from(target, utime)
         zero_slew_endtime = (
-            utime
+            visible_from
             + float(snapshot_min_seconds(target))
             + self._timing(target).total_seconds
             + self._visit_overhead(target)
@@ -465,7 +498,7 @@ class TargetQueue:
         if zero_slew_endtime > last_unix:
             zero_slew_endtime = last_unix
 
-        visibility_window = target.visible(utime, zero_slew_endtime)
+        visibility_window = target.visible(visible_from, zero_slew_endtime)
         if not visibility_window:
             return False
 
@@ -510,9 +543,9 @@ class TargetQueue:
         optimistic score cannot beat the current best score, the real score
         cannot either.
         """
-        utime = self._visible_from(target, utime)
+        visible_from = utime = self._visible_from(target, utime)
         zero_slew_endtime = (
-            utime
+            visible_from
             + float(snapshot_min_seconds(target))
             + self._timing(target).total_seconds
             + self._visit_overhead(target)
@@ -520,7 +553,7 @@ class TargetQueue:
         if zero_slew_endtime > last_unix:
             zero_slew_endtime = last_unix
 
-        visibility_window = target.visible(utime, zero_slew_endtime)
+        visibility_window = target.visible(visible_from, zero_slew_endtime)
         if not visibility_window:
             return -np.inf
 
@@ -678,19 +711,6 @@ class TargetQueue:
             self._opening_lead(target, self._slew_allowance())
         )
 
-    def _visible_from(self, target: Pointing, utime: float) -> float:
-        """The time from which ``target`` has to be visible when it is
-        selected at ``utime``: ``utime``, or for a target that collects at
-        an opening still ahead, the time its setup begins where that is
-        later. The slew to such a target may begin before the target is
-        visible."""
-        if not self._collects_at_opening(target):
-            return utime
-        start = self._bounds(target, utime)[0]
-        if start is None:
-            return utime
-        return max(utime, float(start) - self._timing(target).setup_seconds)
-
     @staticmethod
     def _collects_at_opening(target: Pointing) -> bool:
         """Whether ``target`` asks to be collecting when its window opens
@@ -756,6 +776,16 @@ class TargetQueue:
                 return bound
         return float(target.slewtime)
 
+    def _thruster_dump(self) -> ThrusterDumpConfig | None:
+        """The configuration's thruster dump, if it has one. (A test double's
+        configuration has none.)"""
+        bus = getattr(self.config, "spacecraft_bus", None)
+        momentum = getattr(
+            getattr(bus, "attitude_control", None), "stored_momentum", None
+        )
+        dump = getattr(momentum, "thruster_dump", None)
+        return dump if isinstance(dump, ThrusterDumpConfig) else None
+
     def _dispatch_step(self) -> float:
         """The step dispatch selects on, where the ephemeris gives one; else 0."""
         step = getattr(self.ephem, "step_size", None)
@@ -775,6 +805,8 @@ class TargetQueue:
     def _finished(self, target: Pointing) -> bool:
         """Whether ``target`` takes no more science: done, or with less
         exposure left than its minimum snapshot."""
+        if id(target) in self.passed_over:
+            return False
         if target.done:
             return True
         left = getattr(target, "exptime", None)
@@ -944,6 +976,75 @@ class TargetQueue:
                     )
                     break
         return held
+
+    def note_ended(self, kind: str, name: str | int, end: float) -> None:
+        """Record that the activity, request or category ``name`` (``kind``
+        is ``"activity"``, ``"request"`` or ``"category"``) was under way
+        until ``end``, for the requests that wait after it
+        (``Pointing.wait_after``)."""
+        key = (kind, name)
+        if end > self.last_ended.get(key, -math.inf):
+            self.last_ended[key] = end
+
+    def wait_holds(self, utime: float) -> dict[int, str]:
+        """The targets that are not selected at ``utime`` because a wait
+        after an activity, a request or a category (``Pointing.wait_after``)
+        has not passed, each with the reason. The wait is over at ``utime``,
+        or, for a target that collects at its opening and is selected ahead
+        of it, at that opening."""
+        held: dict[int, str] = {}
+        if not self.last_ended:
+            return held
+        for target in self.targets:
+            waits = getattr(target, "wait_after", None)
+            # A test double's target waits for nothing.
+            if not isinstance(waits, list) or not waits:
+                continue
+            ends = [
+                (self.last_ended[wait.key] + wait.seconds, wait)
+                for wait in waits
+                if wait.key in self.last_ended
+            ]
+            if not ends:
+                continue
+            release, wait = max(ends, key=lambda pair: pair[0])
+            opening = self.collection_opening(target, utime)
+            if (utime if opening is None else max(utime, opening)) < release:
+                held[int(target.obsid)] = (
+                    f"{target.obsid} waits until {unixtime2date(release)}, "
+                    f"{wait.seconds:.0f} s after {wait.what} ended"
+                )
+        return held
+
+    def timed_request_delayed_by(
+        self, activity: str, end: float, utime: float
+    ) -> int | None:
+        """The obsid of a timed request that a part of ``activity`` ending
+        at ``end`` would hold back past its opening, or None: a request with
+        ``protect_opening`` or ``collect_at_opening`` that waits after the
+        activity (``Pointing.wait_after``), still has exposure to use, can
+        still be observed at ``utime`` and has an opening less than its
+        wait after ``end``."""
+        for target in self.targets:
+            waits = getattr(target, "wait_after", None)
+            if not isinstance(waits, list) or not waits:
+                continue
+            if not (
+                self._collects_at_opening(target)
+                or getattr(target, "protect_opening", False) is True
+            ):
+                continue
+            if self._finished(target) or not self._observable_later(target, utime):
+                continue
+            start = self._bounds(target, utime)[0]
+            if start is None:
+                continue
+            if any(
+                wait.activity == activity and end + wait.seconds > start
+                for wait in waits
+            ):
+                return int(target.obsid)
+        return None
 
     @staticmethod
     def _exposure_used(target: Pointing) -> bool:
@@ -1170,6 +1271,7 @@ class TargetQueue:
         self._opening_allowance = allowance
         self._opening_utime = utime
         self._requests_by_obsid = {}
+        self._collecting_openings = {}
         self._due_requests = []
         # A consecutive group under way takes no other science until it has
         # finished, so no time is kept for a request it holds back: the
@@ -1211,6 +1313,11 @@ class TargetQueue:
             value = float(other.merit) * (1.0 + self._bonus(other))
             openings.append((protected, value, int(other.obsid)))
             self._requests_by_obsid[int(other.obsid)] = other
+            if self._collects_at_opening(visit):
+                self._collecting_openings[int(other.obsid)] = (
+                    visit,
+                    protected + self._opening_lead(visit, allowance),
+                )
         openings.sort()
         self._openings = openings
         return list(openings)
@@ -1270,38 +1377,110 @@ class TargetQueue:
         *,
         yield_to_lower: bool = True,
     ) -> tuple[float, int] | None:
-        """When, before ``end``, a request must start that ``target`` gives
-        way to, and that request's obsid; None when none must. A request
-        ranked above the target always cuts it; one ranked below cuts it
-        where the target still meets its own deadline after the request
-        (see :meth:`_can_wait_for`), so two requests that both fit are
-        taken in order of their deadlines, unless ``yield_to_lower`` is
-        False: a visit under way is not cut for a request ranked below it,
-        since a visit cut short is void."""
+        """When, before ``end``, ``target`` gives way to a request, and that
+        request's obsid; None where it gives way to none. A request ranked
+        above the target always cuts it; one ranked below cuts it where the
+        target still meets its own deadline after the request (see
+        :meth:`_can_wait_for`), so two requests that both fit are taken in
+        order of their deadlines, unless ``yield_to_lower`` is False: a
+        visit under way is not cut for a request ranked below it, since a
+        visit cut short is void.
+
+        The target gives way when the request must start, except to a
+        request that collects at its opening, which it gives way to at the
+        latest time from which the slew from its own attitude still has the
+        request collecting at the opening (see :meth:`_cut_time`). The
+        earliest of these times is returned."""
         merit = getattr(target, "merit", None)
         # A test double's target has no number for a merit.
         if not openings or not isinstance(merit, (int, float)):
             return None
         value = float(merit) * (1.0 + self._bonus(target))
         obsid = int(target.obsid)
+        cut: tuple[float, int] | None = None
+        # A request can cut the target this long before its opening.
+        before = self._dump_before_opening()
         for opening, other_value, other in openings:
-            if opening >= end:
-                return None
+            if opening - before >= end or (
+                cut is not None and opening - before >= cut[0]
+            ):
+                # No later request cuts the target sooner.
+                break
             if other == obsid:
                 continue
-            if other_value > value:
-                return opening, other
-            if not yield_to_lower:
+            cuts = other_value > value
+            if not cuts and yield_to_lower:
+                request = self._requests_by_obsid.get(other)
+                utime = (
+                    self._opening_utime
+                    if self._opening_utime is not None
+                    else self.utime
+                )
+                cuts = request is not None and self._can_wait_for(
+                    target, utime, self._opening_allowance, opening, request
+                )
+            if not cuts:
                 continue
-            request = self._requests_by_obsid.get(other)
-            utime = (
-                self._opening_utime if self._opening_utime is not None else self.utime
-            )
-            if request is not None and self._can_wait_for(
-                target, utime, self._opening_allowance, opening, request
-            ):
-                return opening, other
-        return None
+            at = self._cut_time(target, opening, other)
+            if at < end and (cut is None or at < cut[0]):
+                cut = at, other
+        return cut
+
+    def _cut_time(self, target: Pointing, opening: float, other: int) -> float:
+        """When ``target`` gives way to the request ``other``, kept from
+        ``opening``. For a request that collects at its opening this is the
+        opening less the slew from the target's own attitude to the request,
+        as dispatch estimates it (see :attr:`slew_seconds_between`), the
+        step on which the request is selected, its setup and, where the
+        spacecraft has thrusters, the time of a dump that may be called for
+        when the target's observation ends; the time is taken back to a
+        dispatch step. It is never before ``opening`` less the time of that
+        dump, where ``opening`` does not already allow for one (see
+        :meth:`_dump_before_opening`): ``opening`` allows the longest slew
+        of the configuration. Where dispatch has no estimate for the two
+        targets it is that earliest time. For any other request it is
+        ``opening``, and so it is where the queue has no estimator or a dump
+        would be fired at a fixed attitude, which the slew would then
+        start from."""
+        collecting = self._collecting_openings.get(other)
+        estimate = self.slew_seconds_between
+        if collecting is None or estimate is None:
+            return opening
+        dump = self._thruster_dump()
+        step = self._dispatch_step()
+        dump_seconds = 0.0
+        if dump is not None:
+            if getattr(getattr(dump, "attitude", None), "kind", None) != "inherited":
+                return opening
+            dump_seconds = float(dump.duration_seconds) + 2.0 * step
+        earliest = opening - self._dump_before_opening()
+        request, collects_at = collecting
+        seconds = estimate(target, request, collects_at)
+        if seconds is None:
+            return earliest
+        at = collects_at - (
+            float(seconds) + step + self._timing(request).setup_seconds + dump_seconds
+        )
+        now = self._opening_utime
+        if step > 0.0 and now is not None:
+            at = now + math.floor((at - now) / step) * step
+        return max(earliest, at)
+
+    def _dump_before_opening(self) -> float:
+        """How long before a request's opening a target can give way to it
+        (see :meth:`_cut_time`): the time of a thruster dump that may be
+        called for when the target's observation ends, where the opening
+        does not already allow for one (see :meth:`_dump_lead`) and the
+        dump is fired at the attitude the spacecraft has. Zero otherwise."""
+        dump = self._thruster_dump()
+        if (
+            dump is None
+            or self.slew_seconds_between is None
+            or getattr(getattr(dump, "attitude", None), "kind", None) != "inherited"
+        ):
+            return 0.0
+        seconds = float(dump.duration_seconds) + 2.0 * self._dispatch_step()
+        return max(0.0, seconds - self._dump_lead())
 
     def get(
         self,
@@ -1372,7 +1551,11 @@ class TargetQueue:
             and self._open_at(t, utime)
         ]
         following = self.order_holds()
-        held = {**following, **self.consecutive_holds(utime, following)}
+        held = {
+            **following,
+            **self.wait_holds(utime),
+            **self.consecutive_holds(utime, following),
+        }
         if held:
             kept = [t for t in targets if int(t.obsid) not in held]
             if len(kept) < len(targets) and self.log is not None:
@@ -1531,13 +1714,9 @@ class TargetQueue:
             # A target that collects at its opening has to be visible from
             # the time its setup begins, which is after the slew that is
             # begun now, and for its observation from the opening.
-            visible_from = utime
-            if (
-                start is not None
-                and self._collects_at_opening(target)
-                and start - timing.setup_seconds > utime
-            ):
-                visible_from = start - timing.setup_seconds
+            visible_from = self._visible_from(target, utime)
+            if visible_from > utime:
+                assert start is not None  # it collects at its opening
                 endtime = (
                     start
                     + snapshot_min_seconds(target)

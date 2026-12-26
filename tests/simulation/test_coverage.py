@@ -538,6 +538,14 @@ class TestRepoints:
         assert coverage.next_repoint_cut(0.0) == (0.0, 20.0)
         assert coverage.next_repoint_cut(20.0) == (240.0, 350.0)
         assert coverage.next_repoint_cut(500.0) is None
+        # Repoints at 0 to 20 s, 240 to 350 s and 420 to 440 s: the first time
+        # from which the antenna is still for a given length.
+        assert coverage.first_repoint_free(0.0, 100.0) == 20.0
+        assert coverage.first_repoint_free(30.0, 210.0) == 30.0
+        assert coverage.first_repoint_free(30.0, 211.0) == 440.0
+        assert coverage.first_repoint_free(300.0, 60.0) == 350.0
+        assert coverage.first_repoint_free(300.0, 80.0) == 440.0
+        assert coverage.first_repoint_free(500.0, 1000.0) == 500.0
 
     def test_the_antenna_leads_the_station_across_the_cap(self) -> None:
         """One degree a step and a 2.5 degree allowance: the antenna points

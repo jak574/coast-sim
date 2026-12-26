@@ -554,10 +554,8 @@ class TestCollectAtOpening:
         # The slew begins on the last step from which it arrives in time.
         arrival = timed.begin + timed.slewtime
         assert arrival <= self.OPENING < arrival + self.STEP
-        # The observation before ends the slew allowance before the opening.
-        allowance = ditl.queue._slew_allowance()
-        assert allowance is not None
-        assert first.end == pytest.approx(self.OPENING - allowance)
+        # The observation before ends within two steps of that slew's start.
+        assert 0 <= timed.begin - first.end < 2 * self.STEP
         # Nothing collects between that end and the timed request.
         collected = [
             hk.timestamp.timestamp()

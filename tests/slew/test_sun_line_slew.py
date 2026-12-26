@@ -11,9 +11,11 @@ from rust_ephem import TLEEphemeris
 from conops.common.enums import SlewAlgorithm
 from conops.common.ephemeris import sun_direction
 from conops.common.vector import (
+    _quat_mul,
     _quaternion_delta,
     attitude_to_quat,
     quat_slerp,
+    quat_to_attitude,
     quaternion_attitude_delta,
     quaternion_rotate_vector,
     scbodyvector,
@@ -25,9 +27,14 @@ from conops.config import (
     SpacecraftFrame,
     ThermalSettlingStep,
 )
-from conops.simulation.attitude import AttitudeTrajectory
+from conops.simulation.attitude import AttitudeTrajectory, slew_angular_velocity
 from conops.simulation.idle_safety import IdleSafetyPlanner
-from conops.simulation.slew import Slew, legs_seconds, sun_line_legs
+from conops.simulation.slew import (
+    Slew,
+    legs_motion_seconds,
+    legs_seconds,
+    sun_line_legs,
+)
 
 TLE = "examples/example.tle"
 BEGIN = datetime(2025, 11, 1, tzinfo=timezone.utc)
@@ -367,3 +374,233 @@ class TestSlew:
         assert two.reserve - one.reserve == pytest.approx(
             acs.motion_time(180.0), abs=1.0
         )
+
+
+def _slow(ephem: TLEEphemeris, stop: bool = False, **acs: object) -> MissionConfig:
+    """A configuration with an acceleration low enough for the ramps to
+    take tens of seconds, whose slews pass the waypoint unless ``stop``."""
+    config = _config(ephem)
+    settings = {"slew_acceleration": 0.02, "stop_at_slew_waypoint": stop} | acs
+    for name, value in settings.items():
+        setattr(config.spacecraft_bus.attitude_control, name, value)
+    return config
+
+
+def _limit_ratio(vector: np.ndarray, scalar: float, body: object) -> float:
+    """The size of ``vector`` as a fraction of the limit in its direction."""
+    limits = np.full(3, scalar) if body is None else np.asarray(body, dtype=float)
+    return float(np.linalg.norm(vector / limits))
+
+
+PER_AXIS = {
+    "max_slew_rate_body": (1.0, 0.5, 0.3),
+    "slew_acceleration_body": (0.05, 0.02, 0.01),
+}
+
+
+class TestWaypointPassedWithoutStopping:
+    def test_only_the_two_leg_algorithm_accepts_the_setting(self) -> None:
+        with pytest.raises(ValueError, match="stop_at_slew_waypoint=False needs"):
+            AttitudeControlSystem(stop_at_slew_waypoint=False)
+        acs = AttitudeControlSystem(
+            slew_algorithm=SlewAlgorithm.SUN_LINE_TWO_LEG, stop_at_slew_waypoint=False
+        )
+        with pytest.raises(ValueError, match="stop_at_slew_waypoint=False needs"):
+            acs.slew_algorithm = SlewAlgorithm.QUATERNION
+
+    @pytest.mark.parametrize("limits", [{}, PER_AXIS], ids=["scalar", "per_axis"])
+    def test_time_is_between_the_kinematic_bound_and_the_stopping_time(
+        self, ephem: TLEEphemeris, limits: dict
+    ) -> None:
+        config = _slow(ephem, **limits)
+        stopping = _slow(ephem, stop=True, **limits)
+        acs = config.spacecraft_bus.attitude_control
+        # No rotation between two attitudes is faster than the bang-bang
+        # profile over the direct angle at the fastest axis's limits.
+        fastest = AttitudeControlSystem(
+            max_slew_rate=max(acs.max_slew_rate_body or (acs.max_slew_rate,)),
+            slew_acceleration=max(
+                acs.slew_acceleration_body or (acs.slew_acceleration,)
+            ),
+        )
+        rng = np.random.default_rng(11)
+        shorter = 0
+        for _ in range(300):
+            start, end = _random_attitude(rng), _random_attitude(rng)
+            slew = _slew(config, start, end)
+            stopped = _slew(stopping, start, end)
+            if len(slew._slew_segments) != 2:
+                continue
+            motion = legs_motion_seconds(acs, slew._slew_segments)
+            stop_motion = legs_motion_seconds(
+                stopping.spacecraft_bus.attitude_control, stopped._slew_segments
+            )
+            direct, _ = quaternion_attitude_delta(*start, *end)
+            assert fastest.motion_time(direct) <= motion + 1e-9
+            assert motion <= stop_motion
+            assert slew.slewtime == int(np.ceil(motion + 120.0))
+            assert slew.slewtime == int(np.ceil(legs_seconds(acs, slew._slew_segments)))
+            assert slew.slewtime <= stopped.slewtime <= Slew.duration_upper_bound(acs)
+            assert slew.slewdist == pytest.approx(stopped.slewdist)
+            shorter += slew.slewtime < stopped.slewtime
+        assert shorter > 200
+
+    def test_saving_is_half_of_each_ramp_at_the_waypoint(
+        self, ephem: TLEEphemeris
+    ) -> None:
+        """Two long legs at 1 deg/s and 0.05 deg/s2: each ramp at the
+        waypoint takes 20 s, and the slew is shorter by half of each."""
+        config = _slow(ephem, slew_acceleration=0.05)
+        slew = _slew(config, START, END)
+        stopped = _slew(_slow(ephem, stop=True, slew_acceleration=0.05), START, END)
+        assert min(leg.distance_deg for leg in slew._slew_segments) > 40.0
+        assert stopped.slewtime - slew.slewtime == 20
+
+    def test_slew_of_one_leg_is_the_slew_that_stops(self, ephem: TLEEphemeris) -> None:
+        config = _slow(ephem)
+        sun = sun_direction(ephem, UTIME)
+        sun /= np.linalg.norm(sun)
+        start = attitude_to_quat(*START)
+        # A rotation about the Sun line, which has no first leg.
+        turn = np.r_[np.cos(np.radians(25.0)), np.sin(np.radians(25.0)) * sun]
+        end = quat_to_attitude(_quat_mul(start, turn))
+        slew = _slew(config, START, end)
+        stopped = _slew(_slow(ephem, stop=True), START, end)
+        assert len(slew._slew_segments) == 1
+        assert slew.slewdist == pytest.approx(50.0)
+        assert slew.slewtime == stopped.slewtime
+        for utime in np.linspace(UTIME, UTIME + slew.slewtime, 15):
+            assert slew.attitude(float(utime)) == stopped.attitude(float(utime))
+
+    @pytest.mark.parametrize("limits", [{}, PER_AXIS], ids=["scalar", "per_axis"])
+    def test_path_is_continuous_within_the_limits_and_ends_at_the_target(
+        self, ephem: TLEEphemeris, limits: dict
+    ) -> None:
+        config = _slow(ephem, **limits)
+        acs = config.spacecraft_bus.attitude_control
+        rng = np.random.default_rng(12)
+        blended = 0
+        for index in range(200):
+            start = _random_attitude(rng)
+            end = _random_attitude(rng)
+            if index % 3 == 0:
+                # Legs too short to reach the full rate.
+                end = (start[0] + 4.0, float(np.clip(start[1] + 3.0, -85, 85)), 0.0)
+            slew = _slew(config, start, end)
+            trajectory = AttitudeTrajectory.from_slew(slew, acs)
+            if slew.waypoint_blend(acs) is None:
+                continue
+            blended += 1
+            (leg,) = trajectory.legs
+            times = np.linspace(leg.start, leg.end, 121)
+            states = [trajectory.state(float(t)) for t in times]
+            step = float(times[1] - times[0])
+            for before, after in zip(states, states[1:]):
+                rate = np.asarray(after.angular_velocity_body)
+                change = rate - np.asarray(before.angular_velocity_body)
+                assert (
+                    _limit_ratio(rate, acs.max_slew_rate, acs.max_slew_rate_body)
+                    <= 1 + 1e-9
+                )
+                # The mean acceleration over a step is within the limit.
+                assert (
+                    _limit_ratio(
+                        change / step, acs.slew_acceleration, acs.slew_acceleration_body
+                    )
+                    <= 1 + 1e-6
+                )
+                # The attitude moves by no more than the rate allows.
+                moved, _ = _quaternion_delta(before.quaternion, after.quaternion)
+                fastest = max(acs.max_slew_rate_body or (acs.max_slew_rate,))
+                assert moved <= fastest * step * (1 + 1e-6)
+            assert _quaternion_delta(states[0].quaternion, attitude_to_quat(*start))[
+                0
+            ] == pytest.approx(0.0, abs=1e-9)
+            for state in (states[-1], trajectory.state(float(slew.slewend))):
+                assert state.angular_velocity_body == (0.0, 0.0, 0.0)
+                assert _quaternion_delta(state.quaternion, attitude_to_quat(*end))[
+                    0
+                ] == pytest.approx(0.0, abs=1e-9)
+            # The slew gives the attitude the executor flies.
+            for t in times[::10]:
+                assert _quaternion_delta(
+                    attitude_to_quat(*slew.attitude(float(t))),
+                    trajectory.state(float(t)).quaternion,
+                )[0] == pytest.approx(0.0, abs=1e-7)
+            assert _quaternion_delta(
+                attitude_to_quat(*slew.attitude(UTIME + slew.slewtime)),
+                attitude_to_quat(*end),
+            )[0] == pytest.approx(0.0, abs=1e-7)
+        assert blended > 150
+
+    def test_sun_angle_changes_one_way_and_the_second_leg_keeps_the_sun(
+        self, ephem: TLEEphemeris
+    ) -> None:
+        config = _slow(ephem)
+        acs = config.spacecraft_bus.attitude_control
+        sun = sun_direction(ephem, UTIME)
+        sun /= np.linalg.norm(sun)
+        rng = np.random.default_rng(13)
+        for _ in range(60):
+            start, end = _random_attitude(rng), _random_attitude(rng)
+            slew = _slew(config, start, end)
+            blend = slew.waypoint_blend(acs)
+            if blend is None:
+                continue
+            first, second = slew._slew_segments
+            final = quaternion_rotate_vector(attitude_to_quat(*end), sun)
+
+            def sun_body(elapsed: float) -> np.ndarray:
+                attitude = slew.attitude(UTIME + elapsed)
+                return quaternion_rotate_vector(attitude_to_quat(*attitude), sun)
+
+            # Both legs turn during the blend.
+            middle = 0.5 * (blend.begin + blend.end)
+            assert blend.first.at(middle)[1] > 0.0 < blend.second.at(middle)[1]
+            # The angle between the boresight and the Sun changes in one
+            # direction from the start of the slew to the end of the blend.
+            angles = [
+                np.degrees(np.arccos(np.clip(sun_body(float(t))[0], -1, 1)))
+                for t in np.linspace(0.0, blend.end, 60)
+            ]
+            steps = np.diff(angles)
+            assert np.all(steps >= -1e-6) or np.all(steps <= 1e-6)
+            # Within the blend the Sun's direction is on the first leg's
+            # path, where the first leg alone would put it.
+            for elapsed in np.linspace(blend.begin, blend.end, 7):
+                alone = quat_slerp(
+                    first.start_quat,
+                    first.end_quat,
+                    blend.first.at(float(elapsed))[0] / first.distance_deg,
+                )
+                assert sun_body(float(elapsed)) == pytest.approx(
+                    quaternion_rotate_vector(alone, sun), abs=1e-7
+                )
+            # After the blend the Sun's direction is the one at the target.
+            for elapsed in np.linspace(blend.end, blend.duration, 10):
+                assert sun_body(float(elapsed)) == pytest.approx(final, abs=1e-7)
+
+    def test_body_rate_for_the_momentum_estimate_follows_the_blend(
+        self, ephem: TLEEphemeris
+    ) -> None:
+        config = _slow(ephem)
+        acs = config.spacecraft_bus.attitude_control
+        slew = _slew(config, START, END)
+        stopped = _slew(_slow(ephem, stop=True), START, END)
+        blend = slew.waypoint_blend(acs)
+        assert blend is not None
+        middle = UTIME + 0.5 * (blend.begin + blend.end)
+        rate = slew_angular_velocity(slew)(middle)
+        first, second = slew._slew_segments
+        # Neither leg's axis alone carries the rate inside the blend.
+        assert np.linalg.norm(np.cross(rate, first.axis_body)) > 1e-4
+        assert np.linalg.norm(np.cross(rate, second.axis_body)) > 1e-4
+        # The slew that stops is at rest at its waypoint.
+        waypoint = UTIME + acs.motion_time(first.distance_deg)
+        assert np.linalg.norm(slew_angular_velocity(stopped)(waypoint)) < 1e-12
+        # The momentum integration is given the times at which the
+        # angular acceleration changes.
+        trajectory = AttitudeTrajectory.from_slew(slew, acs)
+        for elapsed in (blend.begin, blend.end, blend.duration):
+            assert UTIME + elapsed in trajectory.boundaries
+        assert trajectory.next_rest_time(middle) == trajectory.legs[0].end

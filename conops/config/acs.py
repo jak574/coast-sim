@@ -175,6 +175,17 @@ class AttitudeControlSystem(ConfigModel):
             "final value and the second a rotation about the line to the Sun."
         ),
     )
+    stop_at_slew_waypoint: bool = Field(
+        default=True,
+        description=(
+            "Whether a 'sun_line_two_leg' slew comes to rest at the waypoint "
+            "between its legs. If False, the second leg starts before the "
+            "first has stopped, over a blend as long as the acceleration "
+            "limit needs to change the angular velocity from that of the "
+            "first leg to that of the second. Only 'sun_line_two_leg' "
+            "accepts False."
+        ),
+    )
     slew_constraint: ConstraintConfig | None = Field(
         default=None,
         description=(
@@ -195,6 +206,21 @@ class AttitudeControlSystem(ConfigModel):
             "Smaller values search more candidate tracking attitudes at higher CPU cost."
         ),
     )
+
+    @model_validator(mode="after")
+    def _pass_through_needs_two_legs(self) -> "AttitudeControlSystem":
+        # Pydantic also runs this on a test double that stands in for the
+        # model in another model's field, which may lack the setting.
+        if (
+            getattr(self, "stop_at_slew_waypoint", True) is False
+            and self.slew_algorithm != SlewAlgorithm.SUN_LINE_TWO_LEG
+        ):
+            raise ValueError(
+                "stop_at_slew_waypoint=False needs slew_algorithm "
+                "'sun_line_two_leg': no other slew algorithm can pass a "
+                "waypoint without stopping"
+            )
+        return self
 
     @field_validator("slew_acceleration_body", "max_slew_rate_body")
     @classmethod
