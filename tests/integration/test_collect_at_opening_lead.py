@@ -227,6 +227,22 @@ def test_the_time_of_a_dump_is_kept_where_the_spacecraft_has_thrusters() -> None
     assert _entry(ditl, FILLER).end > OPENING - allowance
 
 
+def test_the_time_of_a_dump_is_kept_before_a_slew_near_the_longest() -> None:
+    """The slew of 160 degrees takes nearly as long as the longest slew of
+    the configuration, and the observation before ends a dump earlier than
+    that longest slew requires."""
+    momentum = _dumps()
+    momentum.linear_buildup_rate_n_m = 0.5 / 3000.0
+    ditl = _run(momentum=momentum, separation=160.0)
+    timed = _entry(ditl, TIMED)
+    dump = next(e for e in ditl.plan if e.desaturation)
+    assert _entry(ditl, FILLER).end <= dump.begin < dump.end <= timed.begin
+    assert timed.collection_begin == OPENING
+    allowance = ditl.queue._slew_allowance()
+    assert allowance is not None
+    assert _entry(ditl, FILLER).end < OPENING - allowance
+
+
 def test_a_dump_at_a_fixed_attitude_keeps_the_longest_slew() -> None:
     """The slew to the request would start from the firing attitude."""
     firing = ActivityAttitude(kind="fixed", ra_deg=200.0, dec_deg=0.0, roll_deg=0.0)

@@ -1398,8 +1398,12 @@ class TargetQueue:
         value = float(merit) * (1.0 + self._bonus(target))
         obsid = int(target.obsid)
         cut: tuple[float, int] | None = None
+        # A request can cut the target this long before its opening.
+        before = self._dump_before_opening()
         for opening, other_value, other in openings:
-            if opening >= end or (cut is not None and opening >= cut[0]):
+            if opening - before >= end or (
+                cut is not None and opening - before >= cut[0]
+            ):
                 # No later request cuts the target sooner.
                 break
             if other == obsid:
@@ -1430,9 +1434,12 @@ class TargetQueue:
         step on which the request is selected, its setup and, where the
         spacecraft has thrusters, the time of a dump that may be called for
         when the target's observation ends; the time is taken back to a
-        dispatch step, and is never before ``opening``, which allows the
-        longest slew of the configuration. For any other request it is
-        ``opening``, and so it is where there is no estimate or a dump
+        dispatch step. It is never before ``opening`` less the time of that
+        dump, where ``opening`` does not already allow for one (see
+        :meth:`_dump_before_opening`): ``opening`` allows the longest slew
+        of the configuration. Where dispatch has no estimate for the two
+        targets it is that earliest time. For any other request it is
+        ``opening``, and so it is where the queue has no estimator or a dump
         would be fired at a fixed attitude, which the slew would then
         start from."""
         collecting = self._collecting_openings.get(other)
@@ -1446,17 +1453,34 @@ class TargetQueue:
             if getattr(getattr(dump, "attitude", None), "kind", None) != "inherited":
                 return opening
             dump_seconds = float(dump.duration_seconds) + 2.0 * step
+        earliest = opening - self._dump_before_opening()
         request, collects_at = collecting
         seconds = estimate(target, request, collects_at)
         if seconds is None:
-            return opening
+            return earliest
         at = collects_at - (
             float(seconds) + step + self._timing(request).setup_seconds + dump_seconds
         )
         now = self._opening_utime
         if step > 0.0 and now is not None:
             at = now + math.floor((at - now) / step) * step
-        return max(opening, at)
+        return max(earliest, at)
+
+    def _dump_before_opening(self) -> float:
+        """How long before a request's opening a target can give way to it
+        (see :meth:`_cut_time`): the time of a thruster dump that may be
+        called for when the target's observation ends, where the opening
+        does not already allow for one (see :meth:`_dump_lead`) and the
+        dump is fired at the attitude the spacecraft has. Zero otherwise."""
+        dump = self._thruster_dump()
+        if (
+            dump is None
+            or self.slew_seconds_between is None
+            or getattr(getattr(dump, "attitude", None), "kind", None) != "inherited"
+        ):
+            return 0.0
+        seconds = float(dump.duration_seconds) + 2.0 * self._dispatch_step()
+        return max(0.0, seconds - self._dump_lead())
 
     def get(
         self,
