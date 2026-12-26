@@ -226,6 +226,7 @@ class TargetQueue:
         roll_deg: float | None = None,
         roll_offset_deg: float | None = None,
         protect_opening: bool = False,
+        collect_at_opening: bool = False,
     ) -> Pointing:
         """Add a pointing target to the queue.
 
@@ -259,6 +260,8 @@ class TargetQueue:
                 at, in degrees; give this or ``roll_deg``, not both
             protect_opening: Keep the target's window from its opening, rather
                 than from the latest start that meets its deadline
+            collect_at_opening: Select the target a slew and its setup before
+                its window opens, so that collection begins at the opening
 
         Returns:
             The added target.
@@ -286,6 +289,7 @@ class TargetQueue:
             roll_deg=roll_deg,
             roll_offset_deg=roll_offset_deg,
             protect_opening=protect_opening,
+            collect_at_opening=collect_at_opening,
         )
         if pointing.visit_windows:
             pointing.exptime = pointing.visits * pointing.per_visit_seconds
@@ -364,7 +368,8 @@ class TargetQueue:
         )
 
     def _visible_now(self, target: Pointing) -> bool:
-        """Whether ``target`` is visible at the queue's current time."""
+        """Whether ``target`` is visible at the queue's current time, or at
+        the later time its visibility has to begin (:meth:`_visible_from`)."""
         # Cached per utime: the same utime is checked many times per fetch.
         utime = self.utime
         if getattr(target, "_vis_cache_utime", None) != utime:
@@ -376,7 +381,8 @@ class TargetQueue:
                 if isinstance(getattr(target, "visit_windows", None), list)
                 else target
             )
-            target._vis_cache_result = visit.visible(utime, utime)  # type: ignore[attr-defined]
+            at = self._visible_from(visit, utime)
+            target._vis_cache_result = visit.visible(at, at)  # type: ignore[attr-defined]
         return getattr(target, "_vis_cache_result", None) is not False
 
     def _target_tie_breaker(self, target: Pointing) -> int:
@@ -441,6 +447,8 @@ class TargetQueue:
         This is only an impossibility filter. If zero slew cannot fit the
         immediate visibility/deadline window, any nonnegative slew also cannot.
         """
+        dispatch_time = utime
+        utime = self._visible_from(target, utime)
         zero_slew_endtime = (
             utime
             + float(snapshot_min_seconds(target))
@@ -462,7 +470,7 @@ class TargetQueue:
             return False
         if collection_deadline is None:
             return True
-        deadline = collection_deadline(target, utime)
+        deadline = collection_deadline(target, dispatch_time)
         collection_seconds = self._candidate_collection_seconds(
             target=target,
             visibility_window=visibility_window,
@@ -494,6 +502,7 @@ class TargetQueue:
         optimistic score cannot beat the current best score, the real score
         cannot either.
         """
+        utime = self._visible_from(target, utime)
         zero_slew_endtime = (
             utime
             + float(snapshot_min_seconds(target))
@@ -616,7 +625,53 @@ class TargetQueue:
         if not self._within_budget(target):
             return False
         # Selected now, it collects after now.
-        return start is None or utime >= start
+        if start is None or utime >= start:
+            return True
+        # A target that collects at its opening is selected ahead of it.
+        return self._collects_at_opening(target) and utime >= start - (
+            self._opening_lead(target, self._slew_allowance())
+        )
+
+    def _visible_from(self, target: Pointing, utime: float) -> float:
+        """The time from which ``target`` has to be visible when it is
+        selected at ``utime``: ``utime``, or for a target that collects at
+        an opening still ahead, the time its setup begins where that is
+        later. The slew to such a target may begin before the target is
+        visible."""
+        if not self._collects_at_opening(target):
+            return utime
+        start = self._bounds(target, utime)[0]
+        if start is None:
+            return utime
+        return max(utime, float(start) - self._timing(target).setup_seconds)
+
+    @staticmethod
+    def _collects_at_opening(target: Pointing) -> bool:
+        """Whether ``target`` asks to be collecting when its window opens
+        (:attr:`Pointing.collect_at_opening`)."""
+        return getattr(target, "collect_at_opening", False) is True
+
+    def _opening_lead(self, target: Pointing, allowance: float | None) -> float:
+        """How long before its opening dispatch keeps time for a target that
+        collects at its opening: the slew ``allowance`` (see
+        :meth:`_slew_allowance`) and its setup."""
+        return (allowance or 0.0) + self._timing(target).setup_seconds
+
+    def _dispatch_step(self) -> float:
+        """The step dispatch selects on, where the ephemeris gives one; else 0."""
+        step = getattr(self.ephem, "step_size", None)
+        if isinstance(step, (int, float)) and not isinstance(step, bool):
+            return float(step)
+        return 0.0
+
+    def collection_opening(self, target: Pointing, utime: float) -> float | None:
+        """When an observation of ``target`` selected at ``utime`` begins
+        collecting at the earliest, for a target that collects at its
+        opening: the start of its window, narrowed by its group's. None for
+        any other target, which collects as soon as it is ready."""
+        if not self._collects_at_opening(target):
+            return None
+        return self._bounds(target, utime)[0]
 
     def _finished(self, target: Pointing) -> bool:
         """Whether ``target`` takes no more science: done, or with less
@@ -886,10 +941,14 @@ class TargetQueue:
         opening itself when it asks (``protect_opening``). A target not
         visible then is kept from the latest earlier time it is visible for
         what it must collect, or, without one, from its first visibility
-        after. None for a target with no deadline that does not ask, which
-        is not protected, and for one that cannot meet its deadline."""
+        after. A target that collects at its opening
+        (``collect_at_opening``) is kept from its opening less the slew
+        allowance and its setup, which may be before ``utime``. None for a
+        target with no deadline that does not ask, which is not protected,
+        and for one that cannot meet its deadline."""
         start, deadline = self._bounds(target, utime)
-        protect = getattr(target, "protect_opening", False) is True
+        early = self._collects_at_opening(target) and start is not None
+        protect = getattr(target, "protect_opening", False) is True or early
         if deadline is None and not protect:
             return None
         opening = max(float(start), utime) if start is not None else utime
@@ -908,6 +967,8 @@ class TargetQueue:
                 protected = earlier
         if deadline is not None and protected > deadline:
             return None
+        if early:
+            return float(protected) - self._opening_lead(target, allowance)
         return float(protected)
 
     def _can_wait_for(
@@ -971,9 +1032,14 @@ class TargetQueue:
             protected = self._protected_start(visit, utime, allowance)
             if protected is None:
                 continue
-            if protected <= utime:
+            if protected <= utime and not (
+                self._collects_at_opening(visit)
+                and utime < protected + (allowance or 0.0)
+            ):
                 # Its protected start has come: a candidate that can wait
-                # for it gives way to it now.
+                # for it gives way to it now. A request that collects at
+                # its opening is kept time for until its setup must begin,
+                # so nothing is started that would end after its slew does.
                 self._due_requests.append(other)
                 continue
             value = float(other.merit) * (1.0 + self._bonus(other))
@@ -1262,7 +1328,19 @@ class TargetQueue:
             )
 
             # A target must start collecting by its deadline.
-            _, deadline = self._bounds(target, utime)
+            start, deadline = self._bounds(target, utime)
+            if (
+                start is not None
+                and self._collects_at_opening(target)
+                and utime
+                + self._dispatch_step()
+                + float(target.slewtime)
+                + self._timing(target).setup_seconds
+                <= start
+            ):
+                # A slew begun a step later still has it collecting at its
+                # opening: it is selected then.
+                continue
             if (
                 deadline is not None
                 and utime + float(target.slewtime) + self._timing(target).setup_seconds
@@ -1280,12 +1358,29 @@ class TargetQueue:
                 + self._visit_overhead(target)
             )
 
+            # A target that collects at its opening has to be visible from
+            # the time its setup begins, which is after the slew that is
+            # begun now, and for its observation from the opening.
+            visible_from = utime
+            if (
+                start is not None
+                and self._collects_at_opening(target)
+                and start - timing.setup_seconds > utime
+            ):
+                visible_from = start - timing.setup_seconds
+                endtime = (
+                    start
+                    + snapshot_min_seconds(target)
+                    + timing.post_collection_seconds
+                    + self._visit_overhead(target)
+                )
+
             # If the end time exceeds ephemeris, clamp it
             if endtime > last_unix:
                 endtime = last_unix
 
             # Check if target is visible for full observation
-            visibility_window = target.visible(utime, endtime)
+            visibility_window = target.visible(visible_from, endtime)
             # Reservation and repoint cuts limit this snapshot, not the
             # target's last chance to observe. Score its physical visibility
             # window so identical dispatch and planned visits have one value.

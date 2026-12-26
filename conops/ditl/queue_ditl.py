@@ -2870,6 +2870,24 @@ class QueueDITL(DITLMixin, DITLStats):
             )
         return deadline
 
+    def _collection_opening(self, ppt: Pointing, utime: float) -> float | None:
+        """When ``ppt`` begins collecting at the earliest where its request
+        collects at its opening (:attr:`Pointing.collect_at_opening`); None
+        for any other observation. The first step of a sequence visit takes
+        its target's."""
+        opening = getattr(self.queue, "collection_opening", None)
+        # A test double's queue has no such requests.
+        if not callable(opening):
+            return None
+        if (
+            self._sequence is not None
+            and self._sequence.index == 0
+            and ppt.obsid == self._sequence.parent.obsid
+        ):
+            ppt = self._sequence.parent
+        start = opening(ppt, utime)
+        return float(start) if isinstance(start, (int, float)) else None
+
     def _own_deadline(self, ppt: Pointing) -> float | None:
         """:meth:`_ppt_deadline` without the target's group."""
         if (
@@ -5808,7 +5826,18 @@ class QueueDITL(DITLMixin, DITLStats):
             if cut is not None:
                 deadlines.append((cut[0], f"request {cut[1]} must start"))
 
-        visibility_end = self._current_ppt_visibility_deadline(slew_end, target=target)
+        # A candidate that collects at its opening has to be visible from
+        # the time its setup begins, which may be after its slew ends.
+        visible_from = slew_end
+        if target is not None:
+            opening = self._collection_opening(target, current_time)
+            if opening is not None:
+                visible_from = max(
+                    slew_end, opening - self._ppt_timing(target).setup_seconds
+                )
+        visibility_end = self._current_ppt_visibility_deadline(
+            visible_from, target=target
+        )
         if visibility_end is not None:
             deadlines.append((visibility_end, "visibility window"))
 
@@ -6474,8 +6503,16 @@ class QueueDITL(DITLMixin, DITLStats):
             requested = min(requested, float(limit))
         if requested < snapshot_min_seconds(target):
             return None
-        # Check if target is visible
-        visstart = target.next_vis(utime)
+        # Check if target is visible. A target that collects at its opening
+        # has to be visible from the time its setup begins, so its slew may
+        # begin before then.
+        opening = self._collection_opening(target, utime)
+        visible_from = (
+            utime
+            if opening is None
+            else max(utime, opening - self._ppt_timing(target).setup_seconds)
+        )
+        visstart = target.next_vis(visible_from)
         if not visstart:
             self.log.log_event(
                 utime=utime,
@@ -6503,7 +6540,7 @@ class QueueDITL(DITLMixin, DITLStats):
             )
 
         # Wait for target visibility if constrained
-        if visstart and visstart > execution_time:
+        if visstart and visstart > max(execution_time, visible_from):
             self.log.log_event(
                 utime=utime,
                 event_type="SLEW",
@@ -6597,6 +6634,10 @@ class QueueDITL(DITLMixin, DITLStats):
             slew_end,
             slew_end + self._ppt_timing(target).setup_seconds,
         )
+        opening = self._collection_opening(target, utime)
+        if opening is not None:
+            # Ready before its window opens, it collects from the opening.
+            collection_start = max(collection_start, opening)
         deadline = self._ppt_deadline(target)
         if deadline is not None and collection_start > deadline:
             self.log.log_event(
