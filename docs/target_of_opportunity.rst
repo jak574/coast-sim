@@ -178,7 +178,7 @@ In a program file the trigger is a mapping inside the TOO:
 
 A program saved after a run writes ``released`` and the ``submit_time`` that the trigger set, so the TOO loads again as one submitted at that time.
 
-Triggers are evaluated in dispatch (``QueueDITL``) and in rolling replanning (:class:`~conops.ditl.RollingHorizonDITL`). In rolling replanning the TOO joins the target pool at the step at which its trigger holds, and it can start a rapid replan in the same way as a TOO with a ``submit_time``. The plans built before that step do not include the TOO, because the time of the trigger depends on the attitudes the run goes through. A planned run takes no TOOs, with or without a trigger, and ``create_ditl`` raises an error for one.
+Triggers are evaluated in dispatch (``QueueDITL``) and in rolling replanning (:class:`~conops.ditl.RollingHorizonDITL`). In rolling replanning the TOO joins the target pool at the step at which its trigger holds, and it can start a rapid replan in the same way as a TOO with a ``submit_time``. The plans built before that step do not include the TOO, because the time of the trigger depends on the attitudes the run goes through. The rolling run evaluates the trigger and its ``not_after`` itself at each step, so they apply in the same way with every planner kind. A planned run takes no TOOs, with or without a trigger, and ``create_ditl`` raises an error for one.
 
 How TOO Interrupts Work
 -----------------------
