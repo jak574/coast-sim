@@ -11,6 +11,7 @@ from pydantic import BaseModel, ConfigDict
 
 from conops.common.enums import ACSMode, ObsType
 from conops.common.vector import (
+    angular_separation,
     attitude_to_quat,
     body_vector_to_eci,
     quaternion_attitude_delta,
@@ -18,6 +19,7 @@ from conops.common.vector import (
 )
 from conops.config.groundstation import GroundStation, effective_downlink_rate_mbps
 
+from ..common.common import dtutcfromtimestamp
 from ..common.ephemeris import orbit_at, position_vectors, velocity_vectors
 from ..config import (
     FaultManagementRun,
@@ -440,6 +442,36 @@ class DITLMixin:
         )
         self.too_register.append(too)
         return too
+
+    def _release_triggered_toos(self, utime: float, ra: float, dec: float) -> None:
+        """Submit each ToO whose trigger first holds at ``utime``, with the
+        spacecraft boresight at ``ra`` and ``dec``. From then on it is a ToO
+        submitted at ``utime``."""
+        pending = [too for too in self.too_register if too.pending_trigger]
+        if not pending:
+            return
+        index = self.ephem.index(dtutcfromtimestamp(utime))
+        sun_angle = angular_separation(
+            float(self.ephem.sun_ra_deg[index]),
+            float(self.ephem.sun_dec_deg[index]),
+            ra,
+            dec,
+        )
+        for too in pending:
+            assert too.trigger is not None
+            if not too.trigger.holds(utime, sun_angle):
+                continue
+            too.release(utime)
+            self.log.log_event(
+                utime=utime,
+                event_type="TOO",
+                description=(
+                    f"TOO {too.name} (obsid={too.obsid}) triggered: the boresight "
+                    f"is {sun_angle:.2f} deg from the Sun"
+                ),
+                obsid=too.obsid,
+                acs_mode=self.acs.acsmode,
+            )
 
     @property
     def fault_management(self) -> FaultManagementRun:
