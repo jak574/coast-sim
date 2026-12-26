@@ -29,6 +29,7 @@ from pydantic import BaseModel, ConfigDict
 from ..common import ObsType
 from ..common.numerics import TIME_TOLERANCE_S
 from ..config import MissionConfig
+from ..config.activity_attitude import ActivityAttitude
 from ..ditl.ditl_log import DITLLog
 from ..ditl.plan_validator import PLAN_SCIENCE_OBSTYPES, entry_obstype
 from ..targets import Plan, PlanEntry, Pointing, ScheduledActivity
@@ -514,6 +515,7 @@ class LocalSearchScheduler(PriorityScheduler):
         )
         occupied = {activity.obsid for activity in self.activities}
         occupied.update(int(target.obsid) for target in self.targets)
+        quiet = bool(self._quiet_targets())
         dumps = []
         for entry in seed:
             start, end = entry.activity_hold_begin, entry.activity_hold_end
@@ -528,12 +530,21 @@ class LocalSearchScheduler(PriorityScheduler):
                 or abs(end - start - firing.duration_seconds) > TIME_TOLERANCE_S
             ):
                 continue
+            attitude = firing.attitude
+            held = (float(entry.ra), float(entry.dec), float(entry.roll))
+            if quiet and self._quiet_pointing(None, held) is None:
+                # The seed's dump fires where the seed's plan put it, away
+                # from the pointings that take no dump, whatever this plan
+                # places before it.
+                attitude = ActivityAttitude(
+                    kind="fixed", ra_deg=held[0], dec_deg=held[1], roll_deg=held[2]
+                )
             dumps.append(
                 ScheduledActivity(
                     name=entry.name or "Desaturation",
                     begin=start,
                     duration_seconds=firing.duration_seconds,
-                    attitude=firing.attitude,
+                    attitude=attitude,
                     desaturation=True,
                     obsid=int(entry.obsid),
                 )

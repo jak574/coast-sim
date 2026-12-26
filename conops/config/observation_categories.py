@@ -128,16 +128,15 @@ class ObservationCategory(ConfigModel):
     thruster_dumps_at_pointing: bool = Field(
         default=True,
         description=(
-            "Whether dispatch may take a thruster dump while the spacecraft is "
-            "at the pointing of one of the category's observations. False: a "
+            "Whether a thruster dump may be taken while the spacecraft is at "
+            "the pointing of one of the category's observations. False: a "
             "dump that holds the attitude the spacecraft has is not begun "
             "during such an observation, nor while the boresight is at the "
             "right ascension and declination of one of the category's queued "
             "targets, which covers the time directly before and after the "
             "observation; a dump that the capacity would force there is taken "
             "before the slew to that pointing instead. A dump at the wheels' "
-            "capacity that no earlier dump prevents is still taken, and logged. "
-            "A dispatch setting: a planned or rolling run refuses it"
+            "capacity that no earlier dump prevents is still taken, and logged"
         ),
     )
 
