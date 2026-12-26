@@ -184,6 +184,18 @@ class ObservationGroup(ConfigModel):
             return self.start_deadline
         return min(self.window_deadline, self.start_deadline)
 
+    def can_begin(self, opens: float, windows: Iterable[tuple[float, float]]) -> bool:
+        """Whether collection on the first member can still begin by the
+        start deadline, given the time it ``opens`` (the later of now and
+        its earliest start) and the ``windows`` it is visible in. True for
+        a group with no start deadline."""
+        if self.start_deadline is None:
+            return True
+        return any(
+            max(start, opens) <= self.start_deadline and max(start, opens) < end
+            for start, end in windows
+        )
+
 
 def group_start_wait(
     start: float, needed: float, windows: Iterable[tuple[float, float]]

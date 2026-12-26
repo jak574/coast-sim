@@ -26,7 +26,7 @@ from conops.config.observation_categories import (
     ObservationCategories,
     ObservationCategory,
 )
-from conops.config.scheduler import ReplanSettings
+from conops.config.scheduler import AllocationSettings, ReplanSettings
 from conops.ditl import RollingHorizonDITL, create_ditl
 from conops.schedulers import CpSatScheduler, LocalSearchScheduler, PriorityScheduler
 from conops.targets import Plan, Pointing, ScheduledActivity
@@ -223,6 +223,7 @@ def use_kind(
     *,
     replan_seconds: float | None = None,
     horizon_seconds: float | None = None,
+    allocation: AllocationSettings | None = None,
 ) -> None:
     """Set ``config.scheduler`` to ``kind`` in ``mode`` with its fast options.
 
@@ -230,6 +231,7 @@ def use_kind(
     one plan reaches ``horizon_seconds`` ahead (the whole run if None), and a
     scheduled replan runs every ``replan_seconds`` after the start (never if
     None), so ``replan_seconds=1800`` replans half an hour into the run.
+    ``allocation`` gives a rolling run a long-range allocator.
     """
     if kind in SOLVER_KINDS:
         pytest.importorskip("ortools")
@@ -242,6 +244,7 @@ def use_kind(
             horizon_seconds=horizon_seconds or span,
             replan_interval_seconds=replan_seconds or 2 * span,
         ),
+        allocation=allocation,
         **KIND_OPTIONS[kind],
     )
 
@@ -262,6 +265,7 @@ def run_kind(
     end: datetime | None = None,
     replan_seconds: float | None = None,
     horizon_seconds: float | None = None,
+    allocation: AllocationSettings | None = None,
     check: bool = True,
 ) -> DITL:
     """Plan ``targets`` with ``kind`` in ``mode`` and return the finished run.
@@ -276,6 +280,7 @@ def run_kind(
         mode,
         replan_seconds=replan_seconds,
         horizon_seconds=horizon_seconds,
+        allocation=allocation,
     )
     run = create_ditl(config, targets, begin, end, activities=activities)
     assert isinstance(run, DITL)
@@ -318,6 +323,7 @@ def rolling_run(
     end: datetime | None = None,
     replan_seconds: float | None = None,
     horizon_seconds: float | None = None,
+    allocation: AllocationSettings | None = None,
     check: bool = True,
 ) -> RollingHorizonDITL:
     """Plan and execute ``targets`` with ``kind``, replanning while running."""
@@ -331,6 +337,7 @@ def rolling_run(
         end=end,
         replan_seconds=replan_seconds,
         horizon_seconds=horizon_seconds,
+        allocation=allocation,
         check=check,
     )
     assert isinstance(run, RollingHorizonDITL)
