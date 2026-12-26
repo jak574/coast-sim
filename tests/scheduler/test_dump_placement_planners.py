@@ -18,7 +18,6 @@ from conops.config.observation_categories import ObservationCategory
 from conops.targets import Pointing
 
 from .planning_scenario import (
-    KIND_OPTIONS,
     KIND_PARAMS,
     MIN,
     MODE_PARAMS,
@@ -187,27 +186,7 @@ def test_a_dump_is_taken_inside_an_interruptible_observation(
     assert stored(run).max() < LEVEL * CAPACITY + rate * (FIRING + 2 * STEP)
 
 
-_STAYS_WHOLE = (
-    "mip_only plans each stay its program selects as one snapshot of the "
-    "stay's length and leaves out a stay that does not fit, so it does not "
-    "shorten the observation to end at the reserved dump and plans it again "
-    "after the dump, where the next dump falls inside it in turn"
-)
-
-
-@pytest.mark.parametrize(
-    "kind",
-    [
-        pytest.param(
-            kind,
-            id=kind.value,
-            marks=pytest.mark.xfail(strict=True, reason=_STAYS_WHOLE)
-            if kind is SchedulerKind.MIP_ONLY
-            else (),
-        )
-        for kind in KIND_OPTIONS
-    ],
-)
+@pytest.mark.parametrize("kind", KIND_PARAMS)
 def test_an_interrupted_observation_collects_all_its_exposure(
     kind: SchedulerKind,
 ) -> None:

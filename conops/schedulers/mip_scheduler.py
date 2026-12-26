@@ -534,6 +534,7 @@ class SelectionProgram:
         lengths = self._lengths(k)
         usual = int(self.lead[k])
         stays: list[Stay] = []
+        left, closes, divisible = float(network.limits[k]), 0, self._divisible(k)
         for a in self._starts_of(k, lengths):
             if not network.enter[a, k] or not self.run[a, k]:
                 continue
@@ -555,18 +556,32 @@ class SelectionProgram:
                     lasts = int(np.ceil(network.occupancy[k] / step - _EPSILON))
                 else:
                     lasts = int(np.ceil(seconds / gain / step - _EPSILON))
+                # What the task is visible for: in whole slots, and all of it.
+                fitted = [(lasts, seconds)]
                 if lasts > visible:
-                    # What the task is visible for, in whole slots.
                     if sequence:
                         continue
-                    lasts = visible // self.per_slot * self.per_slot or visible
-                    seconds = min(seconds, lasts * step * gain)
-                    if seconds < least - _EPSILON:
+                    slots = visible // self.per_slot * self.per_slot
+                    fitted = [(slots, slots * step * gain), self._fitted(k, visible)]
+                for lasts, collected in fitted:
+                    collected = min(seconds, collected)
+                    if lasts < 1 or lasts in taken or collected < least - _EPSILON:
                         continue
-                if lasts < 1 or lasts in taken:
-                    continue
-                taken.add(lasts)
-                stays.append(Stay(k, a, lasts, lead, float(seconds)))
+                    taken.add(lasts)
+                    stays.append(Stay(k, a, lasts, lead, float(collected)))
+            if a >= closes and divisible:
+                # The first stay of a stretch the task is visible for: what
+                # is left once the stretches before it are filled.
+                closes = a + visible
+                filled = self._fitted(k, visible)[1]
+                lasts = int(np.ceil(left / gain / step - _EPSILON))
+                if left > filled + _EPSILON:
+                    left -= filled
+                    divisible = left >= least - _EPSILON
+                else:
+                    divisible = False
+                    if lasts not in taken:
+                        stays.append(Stay(k, a, lasts, lead, float(left)))
         return stays
 
     def _fitted(self, k: int, steps: int) -> tuple[int, float]:
@@ -1009,8 +1024,11 @@ class SelectionProgram:
         A stay is given no more science than fits its time in snapshots
         (see :meth:`_fitted`), and no more than was selected for it plus
         what its task, and each time budget the task counts against, has
-        left once the whole selection is counted. A sequence, and a stay
-        that is one visit, keep their lengths."""
+        left once the whole selection is counted. The last stay of a task
+        may also collect what the stays of the task before it were selected
+        for: the decoder gives it only the part of that they did not
+        collect. A sequence, and a stay that is one visit, keep their
+        lengths."""
         network = self.network
         step, steps = network.step, network.steps
         left = network.limits.astype(np.float64)
@@ -1018,6 +1036,8 @@ class SelectionProgram:
         for stay in order:
             left[stay.task] -= stay.seconds
             pools -= network.pools[:, stay.task] * stay.seconds
+        last = {stay.task: n for n, stay in enumerate(order)}
+        earlier = np.zeros(network.count)
         longer: list[Stay] = []
         n = 0
         while n < len(order):
@@ -1041,7 +1061,9 @@ class SelectionProgram:
             room = min(reach, closes) - first.begins
             counted = network.pools[:, k] > 0
             spare = max(0.0, min([float(left[k]), *pools[counted].tolist()]))
-            seconds = min(self._fitted(k, room)[1], selected + spare)
+            carried = float(earlier[k]) if last[k] < m else 0.0
+            seconds = min(self._fitted(k, room)[1], selected + spare + carried)
+            earlier[k] += max(seconds, selected)
             if not self._divisible(k) or (
                 m == n + 1 and seconds <= selected + _EPSILON
             ):

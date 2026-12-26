@@ -3134,8 +3134,14 @@ request, or each visit of a request whose visits have windows, and each time a s
 at it could begin, the program has one binary variable for each length the stay may
 have. A stay may begin at the start of any slot, at the first step it can be reached
 in each stretch the target is visible for, and at the last step from which it still
-fits that stretch. The program maximizes the planner's value of the science selected.
-Its constraints are:
+fits that stretch. The lengths are all the request has left, one longest snapshot,
+and what is left over after whole longest snapshots. A stay that would outlast the
+stretch is offered at the whole slots the stretch still has and at the exact time it
+still has. A request that may be observed in parts is also offered, at the first
+start of a stretch, the exposure still missing once the stretches before it are
+filled, so that an observation cut by a reserved block can be completed after the
+block. The program maximizes the planner's value of the science selected. Its
+constraints are:
 
 * one stay in a slot, where a stay takes the slots of its science and of the slew
   before it;
@@ -3249,8 +3255,9 @@ is visible for, the start of the slew to the next reserved block, or the start o
 slew to the next stay of another target at the time the program gave that stay. Stays of
 one target that follow one another within one stretch are decoded as one stay. A
 lengthened stay collects no more than its request and the request's time budgets have
-left. The decoded plan with the highest score is kept, so a lengthening that makes a
-later observation miss its window is not used.
+left. The last stay of a request may also collect what the decoder could not place of
+the request's earlier stays. The decoded plan with the highest score is kept, so a
+lengthening that makes a later observation miss its window is not used.
 
 In a configuration it is ``kind: mip_only``, with ``mip_solver``, ``mip_gap``,
 ``slot_seconds``, ``slew_share``, ``downlink_weight``, ``solver_time_limit`` and
