@@ -8,6 +8,7 @@ import numpy as np
 import pytest
 
 from conops import create_ditl
+from conops.common import separation
 from conops.common.enums import SlewAlgorithm
 from conops.common.ephemeris import sun_direction
 from conops.common.vector import (
@@ -20,7 +21,7 @@ from conops.config.acs import scheduled_slew_time
 from conops.ditl.queue_ditl import QueueDITL
 from conops.schedulers.context import SchedulingContext
 from conops.simulation.slew import Slew, legs_seconds, sun_line_legs
-from conops.targets import Pointing
+from conops.targets import MovingPointing, Pointing, track_from_table
 
 from .planning_scenario import BEGIN, HOUR, T0, patch_targets, planner, replay
 from .planning_scenario import make_config as _config
@@ -28,6 +29,11 @@ from .planning_scenario import make_config as _config
 HOURS = 4
 END = BEGIN + timedelta(hours=HOURS)
 STEP = 60
+
+
+def separation_deg(a: tuple[float, float], b: tuple[float, float]) -> float:
+    """The angle between two sky positions given as RA and Dec in degrees."""
+    return float(np.degrees(separation(np.radians(a), np.radians(b))))
 
 
 def _two_leg(**kw: object) -> MissionConfig:
@@ -134,6 +140,45 @@ class TestDispatch:
             assert len(slew._slew_segments) == 2
             assert estimate.slewtime == slew.slewtime
             assert estimate.slewdist == pytest.approx(slew.slewdist)
+
+    def test_moving_target_is_pointed_where_the_two_leg_slew_ends(self) -> None:
+        config = _two_leg(open_sky=True)
+        direct = _config(HOURS, open_sky=True)
+        sun_ra = float(config.constraint.ephem.sun_ra_deg[0])
+        # A target that crosses 30 degrees of sky in an hour.
+        track = track_from_table(
+            [T0, T0 + HOUR],
+            [(sun_ra + 150.0) % 360.0, (sun_ra + 180.0) % 360.0],
+            [20.0, 20.0],
+        )
+        mover = MovingPointing(
+            config=config, obsid=7, name="mover", exptime=1200, track=track
+        )
+        ditl = create_ditl(config, [mover], BEGIN, END)
+        assert isinstance(ditl, QueueDITL)
+        ditl.step_size = STEP
+        start = (ditl.acs.ra, ditl.acs.dec, ditl.acs.roll)
+        execution_time = ditl._ppt_slew_execution_time(T0)
+        rate = mover.track_rate_deg_per_s(execution_time)
+
+        estimate = ditl._estimate_ppt_slew(mover, T0)
+        assert estimate.instrument_roll is not None
+        end = (mover.ra, mover.dec, estimate.instrument_roll)
+        flown = _fresh_slew(config, start, end, execution_time)
+        assert len(flown._slew_segments) == 2
+        # The second leg adds enough time for the target to move visibly.
+        single = _fresh_slew(direct, start, end, execution_time)
+        assert (flown.slewtime - single.slewtime) * rate > 0.1
+        arrival = mover.position_at(execution_time + flown.slewtime)
+        assert separation_deg((mover.ra, mover.dec), arrival) < 2.0 * rate
+
+        # The slew dispatch then builds ends at the same position.
+        slew = Slew(config=config)
+        ditl._complete_ppt_slew(slew, mover, T0, execution_time)
+        slew.calc_slewtime()
+        assert len(slew._slew_segments) == 2
+        arrival = mover.position_at(slew.slewstart + slew.slewtime)
+        assert separation_deg((slew.endra, slew.enddec), arrival) < 2.0 * rate
 
 
 class TestPlanners:

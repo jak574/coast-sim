@@ -586,13 +586,13 @@ The :class:`~conops.config.AttitudeControlSystem` defines slew performance and p
     ``slew_constraint`` is not used.
 
     The attitude executed during the slew, the attitude telemetry, the slew estimate
-    that ``QueueDITL`` makes at target selection, the planners' shared slew model
+    that ``QueueDITL`` makes at target selection, the arrival time it uses to point
+    at a moving target, the planners' shared slew model
     (:class:`~conops.schedulers.context.SchedulingContext`) and the CP-SAT slew table
     all follow the two legs. The time reserved before a ground-station pass and the
     idle-safety reserve allow for two rotations of 180 degrees. The estimates that
     do not have both rolls still assume a single rotation: the queue's own estimate
-    when it is used without ``QueueDITL``, the sequential planner's estimate, and
-    the arrival time used to point at a moving target.
+    when it is used without ``QueueDITL`` and the sequential planner's estimate.
 
 * ``slew_constraint`` (ConstraintConfig | None): Optional rust-ephem constraint for slew path planning. When it is set and ``slew_algorithm`` is ``CONSTRAINT_AVOIDING``, this constraint is used in place of the spacecraft's general pointing constraint, so that slewing and science pointing can have different safety margins.
 * ``gsp_tracking_phase_step_deg`` (float, default 5): The increment, in degrees, of the search over roll phase for a ground-station pass's tracking attitude. A smaller value tries more candidate tracking attitudes and takes more computing time.
