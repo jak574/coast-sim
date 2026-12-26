@@ -229,3 +229,102 @@ class TestRecording:
             )
             assert slew.slewdist == pytest.approx(fresh.slewdist)
         assert slews[0].sun_vector_change_deg > 0.0
+
+
+ANGLE_TABLE = [
+    ThermalSettlingStep(max_slew_angle_deg=10.0, settle_seconds=20.0),
+    ThermalSettlingStep(max_slew_angle_deg=45.0, settle_seconds=200.0),
+    ThermalSettlingStep(max_slew_angle_deg=180.0, settle_seconds=500.0),
+]
+
+
+class TestSlewAngleTable:
+    """A table written in slew angles: the settle after a slew follows the
+    angle the spacecraft rotates through, whatever the slew does to the
+    Sun's direction in the body frame."""
+
+    def test_a_step_gives_one_angle(self) -> None:
+        with pytest.raises(ValidationError, match="and not both"):
+            ThermalSettlingStep(settle_seconds=20.0)
+        with pytest.raises(ValidationError, match="and not both"):
+            ThermalSettlingStep(
+                max_slew_angle_deg=10.0,
+                max_sun_vector_change_deg=10.0,
+                settle_seconds=20.0,
+            )
+
+    def test_a_table_is_in_one_quantity(self) -> None:
+        with pytest.raises(ValidationError, match="same angle"):
+            _acs([TABLE[0], ANGLE_TABLE[1]])
+        acs = _acs(list(reversed(ANGLE_TABLE)))
+        assert [s.max_slew_angle_deg for s in acs.thermal_settling] == [
+            10.0,
+            45.0,
+            180.0,
+        ]
+        assert acs.settles_by_slew_angle
+        assert not _acs(TABLE).settles_by_slew_angle
+        assert not _acs().settles_by_slew_angle
+
+    def test_settle_by_slew_angle(self) -> None:
+        acs = _acs(ANGLE_TABLE)
+        assert acs.settle_seconds(170.0, 3.0) == 20.0
+        assert acs.settle_seconds(0.0, 10.0) == 20.0
+        assert acs.settle_seconds(0.0, 45.0) == 200.0
+        assert acs.settle_seconds(0.0, 90.0) == 500.0
+        assert acs.settle_seconds(0.0, 270.0) == 500.0
+        with pytest.raises(ValueError, match="needs the slew's angle"):
+            acs.settle_seconds(0.0)
+        motion = acs.motion_time(30.0)
+        assert acs.slew_time(30.0, None, 0.0) == pytest.approx(motion + 200.0)
+        # Without the table asked for, the constant settle time as before.
+        assert acs.slew_time(30.0) == pytest.approx(motion + 120.0)
+
+    def test_rotation_about_the_sun_line_settles_for_its_angle(
+        self, ephem: TLEEphemeris
+    ) -> None:
+        """The Sun's direction in the body frame does not change in a
+        rotation about the Sun line, so a table in changes of that direction
+        gives its shortest settle; a table in slew angles gives the settle
+        of a 90 degree slew."""
+        sun = (float(ephem.sun_ra_deg[0]), float(ephem.sun_dec_deg[0]))
+        by_sun = _slew(_config(ephem, _acs(TABLE)), (*sun, 0.0), (*sun, 90.0))
+        assert by_sun.settle_seconds == 20.0
+        config = _config(ephem, _acs(ANGLE_TABLE))
+        slew = _slew(config, (*sun, 0.0), (*sun, 90.0))
+        assert slew.slewdist == pytest.approx(90.0)
+        assert slew.sun_vector_change_deg == pytest.approx(0.0, abs=1e-6)
+        assert slew.settle_seconds == 500.0
+        motion = config.spacecraft_bus.attitude_control.motion_time(slew.slewdist)
+        assert slew.slewtime == int(np.ceil(motion + 500.0))
+
+    def test_small_slew_settles_short_whatever_the_sun_does(
+        self, ephem: TLEEphemeris
+    ) -> None:
+        config = _config(ephem, _acs(ANGLE_TABLE))
+        sun_ra, sun_dec = float(ephem.sun_ra_deg[0]), float(ephem.sun_dec_deg[0])
+        slew = _slew(config, (sun_ra, sun_dec, 0.0), (sun_ra, sun_dec - 4.0, 0.0))
+        assert slew.sun_vector_change_deg == pytest.approx(4.0, abs=1e-6)
+        assert slew.settle_seconds == 20.0
+        slew = _slew(config, (sun_ra, sun_dec, 0.0), (sun_ra, sun_dec - 20.0, 0.0))
+        assert slew.settle_seconds == 200.0
+
+    def test_executor_accepts_the_settle(self, ephem: TLEEphemeris) -> None:
+        acs = _acs(ANGLE_TABLE)
+        config = _config(ephem, acs)
+        slew = _slew(config, (10.0, 20.0, 30.0), (12.0, 20.0, 30.0))
+        assert slew.settle_seconds == 20.0 < acs.settle_time
+        AttitudeTrajectory.from_slew(slew, acs)
+
+    def test_context_slew_matches_a_fresh_slew(self, ephem: TLEEphemeris) -> None:
+        config = _config(ephem, _acs(ANGLE_TABLE))
+        ctx = SchedulingContext(config, BEGIN, BEGIN + timedelta(hours=2))
+        start, finish = (10.0, 20.0, 30.0), (80.0, -10.0, 120.0)
+        fresh = _slew(config, start, finish)
+        assert fresh.settle_seconds == 500.0
+        assert ctx.slew(start, finish, UTIME).slewtime == fresh.slewtime
+        assert ctx.slew_seconds(start, finish, UTIME) == fresh.slewtime
+        assert (
+            ctx.slew_seconds_matrix([start], [(finish, UTIME, 0)])[0, 0]
+            == fresh.slewtime
+        )

@@ -1,6 +1,6 @@
 import numpy as np
 import numpy.typing as npt
-from pydantic import ConfigDict, Field, field_validator
+from pydantic import ConfigDict, Field, field_validator, model_validator
 from rust_ephem.constraints import ConstraintConfig
 
 from ..common import separation
@@ -19,10 +19,13 @@ def scheduled_slew_time(duration_s: float) -> int:
 
 
 class ThermalSettlingStep(ConfigModel):
-    """One step of the thermal settling table: a slew that moves the Sun by
-    up to an angle in the body frame settles in a time."""
+    """One step of the thermal settling table: a slew of up to an angle
+    settles in a time. The angle is the change of the Sun's direction in the
+    body frame (``max_sun_vector_change_deg``) or the angle of the slew
+    itself (``max_slew_angle_deg``); a step gives one of the two."""
 
-    max_sun_vector_change_deg: float = Field(
+    max_sun_vector_change_deg: float | None = Field(
+        default=None,
         gt=0.0,
         le=180.0,
         description=(
@@ -30,11 +33,43 @@ class ThermalSettlingStep(ConfigModel):
             "the slew's start and end attitudes, the step covers, in degrees"
         ),
     )
+    max_slew_angle_deg: float | None = Field(
+        default=None,
+        gt=0.0,
+        description=(
+            "The widest slew the step covers, in degrees, measured as the "
+            "angle the spacecraft rotates through. An alternative to "
+            "max_sun_vector_change_deg, for a table in which every slew "
+            "settles according to its size"
+        ),
+    )
     settle_seconds: float = Field(
         ge=0.0,
         allow_inf_nan=False,
         description="The settle after such a slew, in seconds",
     )
+
+    @model_validator(mode="after")
+    def _one_angle(self) -> "ThermalSettlingStep":
+        if (self.max_sun_vector_change_deg is None) == (
+            self.max_slew_angle_deg is None
+        ):
+            raise ValueError(
+                "a thermal settling step needs max_sun_vector_change_deg or "
+                "max_slew_angle_deg, and not both"
+            )
+        return self
+
+    @property
+    def max_angle_deg(self) -> float:
+        """The step's angle, of whichever quantity the step is written in."""
+        angle = (
+            self.max_slew_angle_deg
+            if self.max_sun_vector_change_deg is None
+            else self.max_sun_vector_change_deg
+        )
+        assert angle is not None
+        return angle
 
 
 class AttitudeControlSystem(ConfigModel):
@@ -95,7 +130,9 @@ class AttitudeControlSystem(ConfigModel):
             "Settle time by the change of the Sun's direction in the body frame "
             "a slew makes, in ascending angle: the settle after a slew is that of "
             "the first step wide enough for its change, or the last step's beyond "
-            "the table. Empty for the constant settle_time"
+            "the table. A table whose steps give max_slew_angle_deg instead "
+            "is read against the angle of the slew itself. Empty for the "
+            "constant settle_time"
         ),
     )
     max_roll_from_optimum_deg: float | None = Field(
@@ -329,14 +366,15 @@ class AttitudeControlSystem(ConfigModel):
         sun_vector_change_deg: float | None = None,
     ) -> float:
         """Total slew time (motion + settle) using bang-bang control. The
-        settle is the thermal settling table's for the Sun-vector change when
-        one is given, else ``settle_time``."""
+        settle is the thermal settling table's when a Sun-vector change is
+        given, else ``settle_time``. A table written in slew angles is read
+        at ``angle_deg``."""
         if angle_deg <= 0 or np.isnan(angle_deg):
             return 0.0
         settle = (
             self.settle_time
             if sun_vector_change_deg is None
-            else self.settle_seconds(sun_vector_change_deg)
+            else self.settle_seconds(sun_vector_change_deg, angle_deg)
         )
         return self.motion_time(angle_deg, rotation_axis_body) + settle
 
@@ -373,20 +411,44 @@ class AttitudeControlSystem(ConfigModel):
     def _steps_in_ascending_angle(
         cls, value: list[ThermalSettlingStep]
     ) -> list[ThermalSettlingStep]:
-        angles = [step.max_sun_vector_change_deg for step in value]
+        if len({step.max_slew_angle_deg is None for step in value}) > 1:
+            raise ValueError(
+                "thermal settling steps must all give the same angle: "
+                "max_sun_vector_change_deg or max_slew_angle_deg"
+            )
+        angles = [step.max_angle_deg for step in value]
         if len(set(angles)) != len(angles):
             raise ValueError("thermal settling steps must have distinct angles")
-        return sorted(value, key=lambda step: step.max_sun_vector_change_deg)
+        return sorted(value, key=lambda step: step.max_angle_deg)
 
-    def settle_seconds(self, sun_vector_change_deg: float) -> float:
+    @property
+    def settles_by_slew_angle(self) -> bool:
+        """Whether the thermal settling table is written in slew angles
+        (``max_slew_angle_deg``) and not in changes of the Sun's direction."""
+        return bool(self.thermal_settling) and (
+            self.thermal_settling[0].max_slew_angle_deg is not None
+        )
+
+    def settle_seconds(
+        self, sun_vector_change_deg: float, slew_angle_deg: float | None = None
+    ) -> float:
         """The settle after a slew that moves the Sun's direction in the body
-        frame by ``sun_vector_change_deg``: the first step of the thermal
-        settling table wide enough for it, the last step's beyond the table,
-        and ``settle_time`` without a table."""
+        frame by ``sun_vector_change_deg`` and rotates the spacecraft through
+        ``slew_angle_deg``: the first step of the thermal settling table wide
+        enough for the angle the table is written in, the last step's beyond
+        the table, and ``settle_time`` without a table. A table written in
+        slew angles needs ``slew_angle_deg``."""
         if not self.thermal_settling:
             return float(self.settle_time)
+        angle = sun_vector_change_deg
+        if self.settles_by_slew_angle:
+            if slew_angle_deg is None:
+                raise ValueError(
+                    "a thermal settling table in slew angles needs the slew's angle"
+                )
+            angle = slew_angle_deg
         for step in self.thermal_settling:
-            if sun_vector_change_deg <= step.max_sun_vector_change_deg + 1e-9:
+            if angle <= step.max_angle_deg + 1e-9:
                 return float(step.settle_seconds)
         return float(self.thermal_settling[-1].settle_seconds)
 
