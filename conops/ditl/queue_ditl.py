@@ -379,6 +379,9 @@ class QueueDITL(DITLMixin, DITLStats):
         self._exclusion_starts: dict[int, list[tuple[float, float]]] = {}
         """The request starts each activity with exclusions keeps clear of,
         by its obsid, as ``(start, seconds before it)``."""
+        self._parallel_taken_at: float | None = None
+        """The step in which the last stretch of a parallel activity was
+        taken, so that one step is not taken twice."""
         self._dump_stretches: list[ParallelActivity] = []
         """The stretches of parallel activities taken during the thruster
         dump under way, recorded on its plan entry when it ends."""
@@ -1177,6 +1180,9 @@ class QueueDITL(DITLMixin, DITLStats):
                 mode, utime, ra, dec, roll, obsid
             )
 
+            # Offer a parallel activity the slew or dump begun in this step
+            self._take_activities_in_parallel(utime, mode, begun_now=True)
+
             # Record pointing and mode
             self._record_pointing_data(ra, dec, roll, obsid, mode)
 
@@ -1370,15 +1376,24 @@ class QueueDITL(DITLMixin, DITLStats):
             return None
         return ppt
 
-    def _take_activities_in_parallel(self, utime: float, mode: ACSMode) -> None:
+    def _take_activities_in_parallel(
+        self, utime: float, mode: ACSMode, *, begun_now: bool = False
+    ) -> None:
         """Take a step of the first parallel activity that can be taken beside
         the observation collecting now (``ScheduledActivity.
         parallel_lead_seconds``): its instrument, in a non-observing mode in
         the observation, is put in the activity's mode for the step, the
         activity's data for the step is stored, and the block the activity
         would hold is shortened by the step, or dropped once nothing is left
-        of it."""
+        of it.
+
+        The call with ``begun_now`` follows the step's operations. It offers
+        the activity only a slew, settling wait or dump that those
+        operations began, and only where no stretch was taken in the step
+        before them."""
         if not self._parallel_whole:
+            return
+        if begun_now and self._parallel_taken_at == utime:
             return
         self._drop_untaken_activities(utime)
         ppt = self.ppt
@@ -1393,7 +1408,7 @@ class QueueDITL(DITLMixin, DITLStats):
                         float(getattr(ppt, "sun_vector_change_deg", 0.0) or 0.0),
                     )
                 )
-        host = self._parallel_host_at(utime, mode)
+        host = None if begun_now else self._parallel_host_at(utime, mode)
         span = None if host is not None else self._parallel_span_at(utime, mode)
         if host is not None:
             host_modes = host.instrument_modes_at(utime)
@@ -1604,12 +1619,12 @@ class QueueDITL(DITLMixin, DITLStats):
             if begin >= self.uend:
                 continue
             new = 1 + max(
-                ACTIVITY_OBSID - 1,
-                *(
+                (
                     a.obsid
                     for a in self.activities
                     if a.obsid is not None and ACTIVITY_OBSID <= a.obsid < CHARGE_OBSID
                 ),
+                default=ACTIVITY_OBSID - 1,
             )
             repeat = given.model_copy(
                 update={
@@ -1695,6 +1710,8 @@ class QueueDITL(DITLMixin, DITLStats):
         whole = self._parallel_whole.get(activity.obsid, activity)
         left = float(activity.duration_seconds)
         taken = min(float(self.step_size), left, until - utime)
+        if whole.parallel_only:
+            taken = min(taken, whole.parallel_until - utime)
         if taken <= 0.0:
             return
         data_gb = float(activity.data_gb) * taken / left
@@ -1709,6 +1726,7 @@ class QueueDITL(DITLMixin, DITLStats):
                 ),
             )
         end = utime + taken
+        self._parallel_taken_at = utime
         last = stretches[-1] if stretches else None
         record = self.parallel_activities[-1] if self.parallel_activities else None
         if (
