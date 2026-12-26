@@ -40,6 +40,7 @@ from ..targets import (
     ScheduledActivity,
     assign_obsids,
 )
+from ..targets.activity import refuse_dispatch_only
 from ..targets.activity import (
     CHARGE_OBSID,
     DUMP_WAIT_OBSID,
@@ -581,6 +582,7 @@ class PriorityScheduler:
         activities: Sequence[ScheduledActivity] = (),
         start_momentum_eci_n_m_s: Sequence[float] | None = None,
     ) -> None:
+        refuse_dispatch_only(activities)
         # Revalidate reused configurations before building an ephemeris.
         config.recorder_views(refresh=True)
         self.config = config

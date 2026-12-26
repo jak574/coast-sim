@@ -1,6 +1,7 @@
 from .activity import (
     ACTIVITY_OBSID,
     DESATURATION_OBSID,
+    ActivityExclusion,
     ScheduledActivity,
     assign_obsids,
 )
@@ -44,6 +45,7 @@ from .visits import VisitSeries, VisitWindow, cadence_windows, visit_windows
 __all__ = [
     "ACTIVITY_OBSID",
     "DESATURATION_OBSID",
+    "ActivityExclusion",
     "ScheduledActivity",
     "assign_obsids",
     "ObservationSequence",
