@@ -296,17 +296,6 @@ def test_only_a_consecutive_group_can_refuse_dumps() -> None:
         ObservationGroup(name="field", members=[1, 2], momentum_dumps_inside=False)
 
 
-@pytest.mark.parametrize("mode", [SchedulerMode.PLANNED, SchedulerMode.ROLLING])
-def test_a_planned_run_refuses_a_group_that_takes_no_dump(mode: SchedulerMode) -> None:
-    config = _config()
-    config.observation_groups = ObservationGroups(
-        groups=[_group([1, 2], momentum_dumps_inside=False)]
-    )
-    config.scheduler.mode = mode
-    with pytest.raises(ValueError, match="dispatch setting"):
-        create_ditl(config, [], BEGIN, END)
-
-
 def test_a_dump_goes_before_every_slew_to_a_new_target() -> None:
     targets = [(1, 600.0), (2, 600.0), (3, 600.0)]
     ditl, _ = _run(targets)

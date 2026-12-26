@@ -1349,11 +1349,11 @@ dump cannot be placed inside a sequence visit, but it can be placed between two
 members of a consecutive group.
 
 A consecutive group with ``momentum_dumps_inside`` set to false takes no thruster
-dump that dispatch calls for at the momentum planning level between its first
-observation and its last. The dump goes before the group or after it (see
-:doc:`momentum`, Dispatch). The setting is rejected on a group that is not
-consecutive, and ``create_ditl`` raises an error for a planned or rolling run with
-such a group, because the planners do not read it.
+dump called for at the momentum planning level between its first observation and
+its last. The dump goes before the group or after it, in dispatch and in the
+planners (see :doc:`momentum`, Dispatch and Planners). A member that would reach
+the wheels' capacity without a dump still gets one before it. The setting is
+rejected on a group that is not consecutive.
 
 A member whose observation category has ``thruster_dumps_at_pointing`` set to
 false takes no dump at its pointing, including a dump at the capacity that an

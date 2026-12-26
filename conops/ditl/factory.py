@@ -143,13 +143,6 @@ def create_ditl(
             "thruster_dump.before_every_slew is a dispatch setting: the "
             "planners place their dumps from a forecast and do not read it"
         )
-    for group in config.observation_groups.groups:
-        if not group.momentum_dumps_inside:
-            raise ValueError(
-                f"group {group.name!r} sets momentum_dumps_inside to false, a "
-                "dispatch setting: the planners place their dumps from a forecast "
-                "and do not read it"
-            )
     for category in config.observation_categories.categories:
         if not category.thruster_dumps_at_pointing:
             raise ValueError(

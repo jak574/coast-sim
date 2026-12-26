@@ -551,8 +551,7 @@ its observations is handled as described above for any observation, and a dump
 at the capacity is taken when the capacity is reached (see `At the capacity`_).
 A dump that such a forecast puts before one of the group's observations fires
 before that observation and does not wait for the group's last one.
-The setting is for dispatch, and ``create_ditl`` raises an error for a planned or
-rolling run with such a group.
+The planners apply the setting from their own forecast (see `Planners`_).
 
 An observation category (see :doc:`configuration`) with
 ``thruster_dumps_at_pointing`` set to false takes no thruster dump at the pointing
@@ -688,6 +687,34 @@ rolling run that starts where an earlier plan split an observation finds the
 level reached as the second part begins, and reserves the dump there again. A
 visit of an observation sequence and an observation of a category that is not
 interruptible are not split.
+
+A consecutive observation group with ``momentum_dumps_inside`` set to false is
+under way in a plan from the start of its first observation to the end of its
+last, and from the start of the plan where the group collected science before the
+plan was made, as in a replan of a rolling run that falls inside the group. Where
+the planning level is reached while the group is under way, the planner places
+the dump as follows. The forecast it uses is the plan's own, so it covers the
+members the group still has to observe together with the slews and waits between
+them.
+
+* Where the group has not begun, the planner forecasts the plan again with the
+  wheels unloaded where the group's first observation begins. If that forecast
+  stays under the planning level until the group's last observation has ended, the
+  dump goes before the first observation.
+* Otherwise the dump goes after the group's last observation, provided the
+  capacity is not reached before the dump would end there.
+* Where the capacity would be reached by then and the group has not begun, the
+  dump goes before the first observation if the group then stays within the
+  capacity. The planning level is then reached inside the group, and the dump that
+  calls for goes after the last observation.
+* Where the group has begun, or does not fit within the capacity from unloaded
+  wheels, the dump goes between two members: before the member in which the
+  capacity would be reached, or after the last member that ends before the
+  capacity is reached. No other science is planned between the members on either
+  side of that dump.
+
+``before_observation`` and ``inside_interruptible`` do not apply to the
+observations of such a group.
 
 Where the planning level is reached outside any observation, the dump goes at
 that time. If that time falls inside a scheduled activity or a tracked ground

@@ -1599,6 +1599,11 @@ class PriorityScheduler:
         assert self._momentum is not None
         dump = self.config.spacecraft_bus.attitude_control.stored_momentum.thruster_dump
         assert dump is not None
+        run = self._run_without_dumps(crossing)
+        if run is not None:
+            around = self._dump_around_run(*run, capacity)
+            if around is not None:
+                return around
         block = next(
             (
                 b
@@ -1617,12 +1622,16 @@ class PriorityScheduler:
         )
         # The wheels go on filling through the dump: it must end within the capacity.
         after = self.ctx.ceil_step(float(block.end))
-        if dump.before_observation and self._under_level_after_dump(block):
+        if (
+            run is None
+            and dump.before_observation
+            and self._under_level_after_dump(block)
+        ):
             return (
                 self.ctx.floor_step(float(block.entry.begin)),
                 f"before observation {obsid}, which would reach the planning level",
             )
-        if dump.inside_interruptible:
+        if run is None and dump.inside_interruptible:
             inside = self._dump_inside(block, crossing, at_capacity)
             if inside is not None:
                 return inside
@@ -1648,6 +1657,128 @@ class PriorityScheduler:
             self.ctx.ceil_step(crossing),
             f"inside observation {obsid}, which stores more than the capacity",
         )
+
+    def _run_without_dumps(
+        self, time: float
+    ) -> tuple[ObservationGroup, list[_Block]] | None:
+        """The consecutive group that takes no dump between its first
+        observation and its last (``ObservationGroup.momentum_dumps_inside``)
+        and is under way on the timeline at ``time``, with its members'
+        blocks in time order; None where there is none.
+
+        A group is under way from the start of its first block to the end
+        of its last. One that collected science before this plan, as a
+        rolling run's replan finds a group it cut through, is under way
+        from the plan's start."""
+        for group in self.config.observation_groups.consecutive:
+            if group.momentum_dumps_inside:
+                continue
+            members = set(group.members)
+            blocks = sorted(
+                (
+                    block
+                    for block in self.timeline
+                    if not block.is_fixed and int(block.entry.obsid) in members
+                ),
+                key=lambda block: float(block.entry.begin),
+            )
+            if not blocks:
+                continue
+            begin = (
+                self.ctx.ustart
+                if self._begun_before_horizon(group)
+                else float(blocks[0].entry.begin)
+            )
+            if begin <= time < float(blocks[-1].end):
+                return group, blocks
+        return None
+
+    def _dump_around_run(
+        self, group: ObservationGroup, blocks: Sequence[_Block], capacity: float | None
+    ) -> tuple[float, str] | None:
+        """Where the dump goes for a crossing of the planning level inside
+        the run of a group that takes no dump inside; None where the
+        capacity leaves it to the rules for any observation.
+
+        The forecast along the timeline covers the members the group still
+        has to observe, with the slews and waits between them. Where the
+        group has not begun, and the forecast with the wheels unloaded
+        where its first block begins stays under the planning level until
+        the group's last block has ended, the dump goes before the first
+        block. Otherwise the dump waits for the last block to end, as long
+        as the capacity is not reached before the dump would end there.
+
+        Where the capacity would be reached by then, a dump before the
+        first block is taken if the group then stays within the capacity.
+        If it does not, or the group has begun, the dump goes between two
+        members: before the member in which the capacity would be reached,
+        or after the last member that ends before it is reached."""
+        forecast = self._momentum
+        dump = self.config.spacecraft_bus.attitude_control.stored_momentum.thruster_dump
+        assert forecast is not None and dump is not None
+        level = forecast.level_n_m_s
+        assert level is not None
+        first, last = blocks[0], blocks[-1]
+        begin = self.ctx.floor_step(float(first.entry.begin))
+        after = self.ctx.ceil_step(float(last.end))
+        clear_by = after + dump.duration_seconds
+        name = repr(group.name)
+        may_precede = not self._begun_before_horizon(
+            group
+        ) and not self._unloaded_before(first)
+
+        def reached(limit: float, *, demand: bool = False) -> float | None:
+            # When the group reaches ``limit`` with a dump before its first block.
+            return forecast.first_crossing(
+                self.timeline,
+                limit,
+                after=begin,
+                reset_at=[*self._forecast_resets, begin],
+                demand=demand,
+            )
+
+        if may_precede:
+            at_level = reached(level)
+            if at_level is None or at_level > clear_by:
+                return begin, f"before group {name}, which takes no dump inside"
+        at_capacity = (
+            self._next_momentum_crossing(capacity, demand=True)
+            if capacity is not None
+            else None
+        )
+        if at_capacity is None or at_capacity > clear_by:
+            return after, f"after group {name}, which takes no dump inside"
+        assert capacity is not None
+        if may_precede:
+            full = reached(capacity, demand=True)
+            if full is None or full > clear_by:
+                return (
+                    begin,
+                    f"before group {name}, which would reach the capacity inside",
+                )
+        under_way = [b for b in blocks if float(b.entry.begin) <= at_capacity]
+        if not under_way:
+            return None
+        member = under_way[-1]
+        obsid = int(member.entry.obsid)
+        before = self.ctx.floor_step(float(member.entry.begin))
+        if at_capacity >= float(member.end):
+            return (
+                self.ctx.ceil_step(float(member.end)),
+                f"after observation {obsid} of group {name}: the capacity would "
+                "be reached before the group ends",
+            )
+        if (
+            member is not first or self._begun_before_horizon(group)
+        ) and at_capacity > before + dump.duration_seconds:
+            if self._unloaded_before(member):
+                return None
+            return (
+                before,
+                f"before observation {obsid} of group {name}, which would reach "
+                "the capacity",
+            )
+        return None
 
     def _unloaded_before(self, block: _Block) -> bool:
         """Whether a dump already ends where ``block`` begins: another dump
