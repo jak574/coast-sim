@@ -207,6 +207,7 @@ class PlanEntry(BaseModel):
             "obstype",
             "collection_begin",
             "collection_end",
+            "collection_pauses",
             "spacecraft_attitude",
             "visit",
             "slewpath",
@@ -385,6 +386,15 @@ class PlanEntry(BaseModel):
     )
     collection_end: float | None = Field(
         default=None, allow_inf_nan=False, exclude_if=lambda v: v is None
+    )
+    collection_pauses: list[tuple[float, float]] = Field(
+        default_factory=list,
+        exclude_if=lambda v: not v,
+        description=(
+            "The intervals inside the collection window in which nothing is "
+            "collected, as (begin, end) Unix times in increasing order: the "
+            "antenna repoints of an observation whose category pauses for them"
+        ),
     )
     obsid: int = 0
     station: str | None = None
@@ -764,9 +774,7 @@ class PlanEntry(BaseModel):
             return max(0, int(self.contact_end - contact_start))
         if self.collection_begin is not None and self.collection_end is not None:
             exposure = (
-                min(self.end, self.collection_end)
-                - max(self.begin, self.collection_begin)
-                - self.insaa
+                self.collection_seconds_between(self.begin, self.end) - self.insaa
             )
         else:
             exposure = self.end - self.begin - self.slewtime - self.insaa
@@ -811,9 +819,17 @@ class PlanEntry(BaseModel):
         return overlap_start, max(overlap_start, min(end, stop, self.end))
 
     def collection_seconds_between(self, begin: float, end: float) -> float:
-        """Seconds of overlap between one interval and the collection window."""
+        """Seconds of overlap between one interval and the collection window,
+        less the collection pauses in it."""
         start, stop = self.collection_interval_between(begin, end)
-        return stop - start
+        return stop - start - self.paused_seconds_between(start, stop)
+
+    def paused_seconds_between(self, begin: float, end: float) -> float:
+        """Seconds of ``[begin, end)`` inside this observation's collection pauses."""
+        return sum(
+            max(0.0, min(end, stop) - max(begin, start))
+            for start, stop in self.collection_pauses
+        )
 
     @computed_field  # type: ignore[prop-decorator]
     @property

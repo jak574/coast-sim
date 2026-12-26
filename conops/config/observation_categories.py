@@ -102,14 +102,26 @@ class ObservationCategory(ConfigModel):
             "if it defines one, and IDLE otherwise"
         ),
     )
-    antenna_repoints: Literal["allowed", "reported", "forbidden"] = Field(
+    antenna_repoints: Literal["allowed", "reported", "forbidden", "pauses"] = Field(
         default="allowed",
         description=(
             "What an antenna repoint during one of the category's observations "
             "means: nothing ('allowed'); it is counted and logged ('reported'); "
-            "or the observation must not contain one ('forbidden'), so the "
+            "the observation must not contain one ('forbidden'), so the "
             "schedulers and dispatch place the category's snapshots between "
-            "repoints"
+            "repoints; or the observation collects nothing from the start of "
+            "the repoint until repoint_reacquisition_seconds after the antenna "
+            "stops, and then goes on ('pauses', in dispatch only)"
+        ),
+    )
+    repoint_reacquisition_seconds: float = Field(
+        default=0.0,
+        ge=0.0,
+        allow_inf_nan=False,
+        description=(
+            "With antenna_repoints 'pauses': the seconds after the antenna "
+            "stops moving before the observation collects again, such as the "
+            "time to regain fine pointing"
         ),
     )
 
@@ -203,9 +215,15 @@ class ObservationCategories(ConfigModel):
 
     def antenna_repoints(self, obsid: int) -> str:
         """What an antenna repoint during an observation of ``obsid`` means:
-        "allowed", "reported" or "forbidden" (see
+        "allowed", "reported", "forbidden" or "pauses" (see
         :attr:`ObservationCategory.antenna_repoints`)."""
         return self.get_category(obsid).antenna_repoints
+
+    def repoint_reacquisition_seconds(self, obsid: int) -> float:
+        """The seconds after an antenna repoint before an observation of
+        ``obsid`` collects again (see
+        :attr:`ObservationCategory.repoint_reacquisition_seconds`)."""
+        return self.get_category(obsid).repoint_reacquisition_seconds
 
     def get_all_category_names(self) -> list[str]:
         """Get list of all defined category names including default."""
