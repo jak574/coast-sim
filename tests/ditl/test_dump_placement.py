@@ -6,6 +6,7 @@ import pytest
 
 from conops.common import ACSMode
 from conops.config import (
+    ActivityAttitude,
     MissionConfig,
     ObservationCategories,
     ObservationCategory,
@@ -269,3 +270,67 @@ def test_a_group_that_takes_no_dump_gets_none_before_its_slews() -> None:
     )
     names = [name for name, _, _ in _timeline(ditl)]
     assert names[:5] == ["dump", "1", "dump", "2", "3"]
+
+
+@pytest.mark.parametrize("setting", ["before_observation", "before_every_slew"])
+@pytest.mark.parametrize(
+    "attitude",
+    [
+        ActivityAttitude(),
+        ActivityAttitude(kind="fixed", ra_deg=200.0, dec_deg=0.0, roll_deg=0.0),
+    ],
+    ids=["inherited", "fixed"],
+)
+def test_a_dump_before_a_request_that_collects_at_its_opening_keeps_the_opening(
+    setting: str, attitude: ActivityAttitude
+) -> None:
+    """A dump at a fixed firing attitude adds the slew to that attitude and
+    the slew from it to the request: dispatch selects the request early
+    enough for both, and collection begins at the opening as it does after a
+    dump at the attitude the spacecraft already holds."""
+    step = 60
+    opening = BEGIN.timestamp() + 3600.0
+    config = _config(step)
+    config.constraint.earth_constraint = None
+    config.spacecraft_bus.attitude_control.stored_momentum = StoredMomentumConfig(
+        linear_buildup_rate_n_m=LEVEL * CAPACITY / 4000.0,
+        capacity_n_m_s=CAPACITY,
+        planning_level=LEVEL,
+        thruster_dump=ThrusterDumpConfig(
+            duration_seconds=120.0, attitude=attitude, **{setting: True}
+        ),
+    )
+    long = Pointing(
+        config=config,
+        obsid=1,
+        name="Long",
+        ra=20.0,
+        dec=0.0,
+        merit=60.0,
+        ss_min=600,
+        ss_max=3 * 3600,
+    )
+    long.exptime = 3 * 3600
+    timed = Pointing(
+        config=config,
+        obsid=2,
+        name="Timed",
+        ra=40.0,
+        dec=0.0,
+        merit=90.0,
+        ss_min=1800,
+        ss_max=1800,
+        earliest_start=opening,
+        collect_at_opening=True,
+    )
+    timed.exptime = 1800
+    ditl = create_ditl(config, [long, timed], BEGIN, END)
+    assert isinstance(ditl, QueueDITL)
+    ditl.step_size = step
+    assert ditl.calc()
+
+    index = next(i for i, entry in enumerate(ditl.plan) if entry.obsid == 2)
+    before, entry = ditl.plan[index - 1], ditl.plan[index]
+    assert before.desaturation
+    assert before.end <= entry.begin
+    assert entry.collection_begin == opening

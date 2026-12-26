@@ -1915,8 +1915,14 @@ Where dispatch may take a thruster dump before an observation
 (``thruster_dump.before_observation`` or ``before_every_slew``, see :doc:`momentum`),
 the time kept before the opening also covers one dump and the two steps on which the
 dump begins and the request is selected again. The request is then selected that much
-earlier. Where no dump is taken, it reaches its target early and waits there until the
-opening.
+earlier. A dump with a fixed firing attitude (``thruster_dump.attitude``) is preceded
+by a slew to that attitude, and the slew to the request then starts from it. For such
+a dump the time kept also covers the slew to the firing attitude, and the step on
+which the request is selected allows for that slew and for the slew from the firing
+attitude to the request. Dispatch estimates neither slew when it selects the request,
+so it takes each at the longest slew the ACS configuration allows. Where no dump is
+taken, or a slew is shorter than the time allowed for it, the request reaches its
+target early and waits there until the opening.
 The planners place a request's collection at its opening already, so the setting
 changes nothing in a planned or rolling run.
 

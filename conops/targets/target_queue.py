@@ -15,6 +15,7 @@ from ..config import (
     MissionConfig,
     ObservationTiming,
     ScienceData,
+    ThrusterDumpConfig,
 )
 from ..config.acs import scheduled_slew_time
 from ..config.config import housekeeping_while_waiting
@@ -680,7 +681,19 @@ class TargetQueue:
         its slew, where the configuration has dispatch take such dumps
         (``thruster_dump.before_observation`` or ``before_every_slew``): the
         dump and the two steps on which it begins and the target is selected
-        again. Zero otherwise."""
+        again, and, for a dump with a fixed firing attitude, the slew to that
+        attitude at the ACS slew upper bound. Zero otherwise."""
+        dump = self._dump_before_slew()
+        if dump is None:
+            return 0.0
+        lead = float(dump.duration_seconds) + 2.0 * self._dispatch_step()
+        if self._fires_at_fixed_attitude(dump):
+            lead += self._slew_bound() or 0.0
+        return lead
+
+    def _dump_before_slew(self) -> ThrusterDumpConfig | None:
+        """The thruster dump of a configuration that has dispatch take dumps
+        before an observation; None otherwise."""
         bus = getattr(self.config, "spacecraft_bus", None)
         momentum = getattr(
             getattr(bus, "attitude_control", None), "stored_momentum", None
@@ -690,8 +703,27 @@ class TargetQueue:
             getattr(dump, "before_observation", False) is True
             or getattr(dump, "before_every_slew", False) is True
         ):
-            return 0.0
-        return float(dump.duration_seconds) + 2.0 * self._dispatch_step()
+            return None
+        return cast(ThrusterDumpConfig, dump)
+
+    @staticmethod
+    def _fires_at_fixed_attitude(dump: ThrusterDumpConfig) -> bool:
+        """Whether ``dump`` fires at a fixed attitude, which the spacecraft
+        slews to before the dump and away from after it."""
+        return getattr(getattr(dump, "attitude", None), "kind", None) == "fixed"
+
+    def _slew_after_dump(self, target: Pointing) -> float:
+        """The slew to ``target`` to allow for after a thruster dump that
+        dispatch may take first: the ACS slew upper bound where the dump
+        fires at a fixed attitude, since the slew then starts from that
+        attitude, and the estimated slew from the present attitude
+        otherwise."""
+        dump = self._dump_before_slew()
+        if dump is not None and self._fires_at_fixed_attitude(dump):
+            bound = self._slew_bound()
+            if bound is not None:
+                return bound
+        return float(target.slewtime)
 
     def _dispatch_step(self) -> float:
         """The step dispatch selects on, where the ephemeris gives one; else 0."""
@@ -970,6 +1002,18 @@ class TargetQueue:
         start comes: the dispatch step on which it is selected, since an
         observation ends on a step, and the ACS slew upper bound. None where
         the configuration gives no bound."""
+        bound = self._slew_bound()
+        if bound is None:
+            return None
+        step = getattr(self.ephem, "step_size", None)
+        # A test double's ephemeris has no step.
+        if isinstance(step, (int, float)) and not isinstance(step, bool):
+            return bound + float(step)
+        return bound
+
+    def _slew_bound(self) -> float | None:
+        """The ACS slew upper bound in seconds; None where the configuration
+        gives none."""
         assert self.config is not None
         try:
             bound = Slew.duration_upper_bound(
@@ -979,10 +1023,6 @@ class TargetQueue:
             return None
         if not isinstance(bound, (int, float)):
             return None
-        step = getattr(self.ephem, "step_size", None)
-        # A test double's ephemeris has no step.
-        if isinstance(step, (int, float)) and not isinstance(step, bool):
-            return float(bound) + float(step)
         return float(bound)
 
     def _request_seconds(self, target: Pointing) -> float:
@@ -1423,7 +1463,7 @@ class TargetQueue:
                 and self._collects_at_opening(target)
                 and utime
                 + self._dispatch_step()
-                + float(target.slewtime)
+                + self._slew_after_dump(target)
                 + self._timing(target).setup_seconds
                 + self._dump_lead()
                 <= start
