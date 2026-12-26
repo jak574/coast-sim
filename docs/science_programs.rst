@@ -170,6 +170,10 @@ This differs from a category's ``cadence_seconds``, which spaces visits by a
 minimum interval without fixing when they happen. Use visit windows when the times
 themselves matter, and a category cadence when only the spacing does.
 
+A request that needs one visit and can take it in any one of its windows also sets
+``any_visit_window=True``. Dispatch then visits the target once and drops its other
+windows, and the planning schedulers refuse the request (see :doc:`planning`).
+
 Where the spacing matters but the first visit may be taken whenever it fits, give
 the target a :class:`~conops.targets.VisitSeries` in place of visit windows. The
 scheduler places the first visit; each later visit is then due a whole number of
@@ -301,6 +305,13 @@ observation IDs and gives them something in common:
   calibration followed by the observations that use it. A consecutive group with no
   window waits for a request whose own window would close while the group runs; give
   the group a window where it has to run by a given time (see :doc:`planning`).
+* ``start_deadline`` is the time by which a consecutive group must begin. It applies
+  to the first member's first observation and to nothing after it.
+
+Where one request only has to come after another, with other science allowed between
+them, the later request lists the earlier one's observation ID in ``observe_after``.
+Dispatch then selects the later request only once the earlier one has used its
+exposure, and the planning schedulers refuse the request (see :doc:`planning`).
 
 Use a group for requests that only make sense together, such as the tiles of a
 mosaic or the targets of one redshift bin. Groups are stored in the program, not in

@@ -9,9 +9,10 @@ from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, model_validator
 
 from ..common import roll_over_angle, separation, unixtime2date
 from ..common.enums import ObsType, SlewAlgorithm
-from ..common.ephemeris import sun_vector_change_deg
+from ..common.ephemeris import sun_direction, sun_vector_change_deg
 from ..common.numerics import ATTITUDE_TOLERANCE_DEG
 from ..common.vector import (
+    _batch_quat_slerp,
     _batch_quat_to_attitudes,
     _quat_mul,
     _quaternion_delta,
@@ -22,6 +23,7 @@ from ..common.vector import (
     quat_slerp_at,
     quat_to_attitude,
     quaternion_attitude_delta,
+    quaternion_rotate_vector,
     quaternion_slew_path,
 )
 from ..config import AttitudeControlSystem, Constraint, MissionConfig, SpacecraftFrame
@@ -57,11 +59,127 @@ def pointing_great_circle_deg(
 _MAX_CONSTRAINT_AVOIDING_SEGMENTS = 2
 
 
+# The Sun-line law flies at most two legs.
+_SUN_LINE_SEGMENTS = 2
+# Below this sine or cosine, two directions are taken as parallel.
+_PARALLEL = 1e-9
+
+
 class _SlewSegment(NamedTuple):
     distance_deg: float
     axis_body: tuple[float, float, float]
     start_quat: npt.NDArray[np.float64]
     end_quat: npt.NDArray[np.float64]
+
+
+def boresight_body(config: object) -> tuple[float, float, float]:
+    """The science boresight of ``config`` as a body axis: the declared
+    spacecraft frame's, and +X without one."""
+    frame = getattr(getattr(config, "spacecraft_bus", None), "frame", None)
+    if isinstance(frame, SpacecraftFrame):
+        return frame.boresight
+    return (1.0, 0.0, 0.0)
+
+
+def _unit(vector: npt.NDArray[np.float64]) -> npt.NDArray[np.float64] | None:
+    """``vector`` at unit length; None where it is too short to give a direction."""
+    norm = float(np.linalg.norm(vector))
+    return None if norm < _PARALLEL else vector / norm
+
+
+def _sun_line_first_leg(
+    sun_start: npt.NDArray[np.float64],
+    sun_end: npt.NDArray[np.float64],
+    boresight: npt.NDArray[np.float64],
+) -> tuple[npt.NDArray[np.float64], float]:
+    """The body axis and the angle, in radians, of the rotation that takes
+    the Sun's direction in the body frame from ``sun_start`` to ``sun_end``
+    (unit vectors that differ), with the angle between ``boresight`` and the
+    Sun changing in one direction only.
+
+    The axis of the shortest such rotation is perpendicular to both
+    directions. Along it the Sun's direction follows a great circle, and the
+    angle from the boresight can pass through a least or greatest value
+    between the two ends. The axis is then tilted toward the bisector of
+    the two directions by the least amount that puts that value at one end.
+    """
+    bisector = _unit(sun_start + sun_end)
+    if bisector is None:
+        # Opposite directions: a half turn about the part of the boresight
+        # perpendicular to them, or about any perpendicular where the
+        # boresight lies along them.
+        axis = _unit(boresight - float(boresight @ sun_start) * sun_start)
+        if axis is None:
+            axis = _unit(np.cross(sun_start, np.roll(boresight, 1)))
+        assert axis is not None
+        return axis, float(np.pi)
+    axis = _unit(np.cross(sun_start, sun_end))
+    assert axis is not None
+    # The angle from the boresight has its least and greatest values where
+    # the Sun's direction crosses the plane of the axis and the boresight.
+    # The two ends are on one side of that plane when these have one sign.
+    side_start = float(axis @ np.cross(boresight, sun_start))
+    side_end = float(axis @ np.cross(boresight, sun_end))
+    if side_start * side_end < 0.0:
+        lean = float(bisector @ np.cross(boresight, sun_start))
+        if abs(lean) < _PARALLEL:
+            axis = bisector
+        else:
+            tilt = min(-side_start / lean, side_end / lean, key=abs)
+            tilted = _unit(axis + tilt * bisector)
+            assert tilted is not None
+            axis = tilted
+    across_start = sun_start - float(sun_start @ axis) * axis
+    across_end = sun_end - float(sun_end @ axis) * axis
+    angle = float(
+        np.arctan2(axis @ np.cross(across_start, across_end), across_start @ across_end)
+    )
+    return axis, angle
+
+
+def sun_line_legs(
+    start_quat: npt.NDArray[np.float64],
+    end_quat: npt.NDArray[np.float64],
+    sun: npt.NDArray[np.float64],
+    boresight: tuple[float, float, float] | npt.NDArray[np.float64] = (1.0, 0.0, 0.0),
+) -> list[_SlewSegment]:
+    """The legs of a slew between two attitude quaternions under
+    :attr:`SlewAlgorithm.SUN_LINE_TWO_LEG`, with the Sun in the inertial
+    direction ``sun`` and the boresight along the body axis ``boresight``.
+
+    The first leg is one rotation that takes the Sun's direction in the body
+    frame to where it is at the end attitude (see
+    :func:`_sun_line_first_leg`). The second is the rotation that remains,
+    which is about the line to the Sun and leaves that direction where it
+    is. A slew that needs one of the two only is the direct rotation.
+    """
+    direct_distance, direct_axis = _quaternion_delta(start_quat, end_quat)
+    direct = [_SlewSegment(direct_distance, direct_axis, start_quat, end_quat)]
+    sun_unit = _unit(np.asarray(sun, dtype=np.float64))
+    if sun_unit is None:
+        return direct
+    sun_start = quaternion_rotate_vector(start_quat, sun_unit)
+    sun_end = quaternion_rotate_vector(end_quat, sun_unit)
+    if float(np.linalg.norm(np.cross(sun_start, sun_end))) < _PARALLEL and (
+        float(sun_start @ sun_end) > 0.0
+    ):
+        return direct
+    axis, angle = _sun_line_first_leg(
+        sun_start, sun_end, np.asarray(boresight, dtype=np.float64)
+    )
+    # Attitude quaternions map inertial into body coordinates, so a
+    # rotation of the vectors seen from the body multiplies on the left.
+    turn = np.array([np.cos(angle / 2.0), *(np.sin(angle / 2.0) * axis)])
+    waypoint = _quat_mul(turn, start_quat)
+    waypoint /= float(np.linalg.norm(waypoint))
+    first_distance, first_axis = _quaternion_delta(start_quat, waypoint)
+    second_distance, second_axis = _quaternion_delta(waypoint, end_quat)
+    if min(first_distance, second_distance) <= ATTITUDE_TOLERANCE_DEG:
+        return direct
+    return [
+        _SlewSegment(first_distance, first_axis, start_quat, waypoint),
+        _SlewSegment(second_distance, second_axis, waypoint, end_quat),
+    ]
 
 
 def _mounted_cones_in_reference_frame(
@@ -107,12 +225,35 @@ def _mounted_cones_in_reference_frame(
     return None
 
 
+def legs_seconds(
+    acs: AttitudeControlSystem,
+    legs: Sequence[_SlewSegment],
+    sun_vector_change_deg: float | None = None,
+) -> float:
+    """Seconds to fly ``legs`` one after another, each from rest to rest,
+    and settle once at the end, as :class:`Slew` times a path of several
+    segments. The settle is the thermal settling table's when a Sun-vector
+    change is given, else ``settle_time``; nothing for legs of no length."""
+    distance = sum(leg.distance_deg for leg in legs)
+    if distance <= 0.0:
+        return 0.0
+    motion = sum(acs.motion_time(leg.distance_deg, leg.axis_body) for leg in legs)
+    settle = (
+        acs.settle_time
+        if sun_vector_change_deg is None
+        else acs.settle_seconds(sun_vector_change_deg, distance)
+    )
+    return float(motion + settle)
+
+
 class Slew(BaseModel):
     """Class defines a Spacecraft Slew. Calculates slew time and slew path.
 
-    Supports two path algorithms selected via the ACS configuration:
+    Supports three path algorithms selected via the ACS configuration:
     - QUATERNION (default): full SO(3) SLERP coupling pointing and roll changes.
     - CONSTRAINT_AVOIDING: generalized constraint-avoiding SLERP.
+    - SUN_LINE_TWO_LEG: two rest-to-rest rotations, the second about the
+      line to the Sun.
     """
 
     model_config = ConfigDict(arbitrary_types_allowed=True)
@@ -497,6 +638,8 @@ class Slew(BaseModel):
             segments = 1
         elif acs_config.slew_algorithm == SlewAlgorithm.CONSTRAINT_AVOIDING:
             segments = _MAX_CONSTRAINT_AVOIDING_SEGMENTS
+        elif acs_config.slew_algorithm == SlewAlgorithm.SUN_LINE_TWO_LEG:
+            segments = _SUN_LINE_SEGMENTS
         else:
             raise ValueError("No slew duration bound for the configured algorithm")
 
@@ -581,15 +724,18 @@ class Slew(BaseModel):
         )
         limits = self.motion_limits
         # The settle depends on how far the slew moves the Sun in the body
-        # frame when a thermal settling table is configured. A test double's
-        # configuration has no table.
+        # frame when a thermal settling table is configured, or on the angle
+        # the slew rotates through where the table is written in slew
+        # angles. A test double's configuration has no table.
         acs = limits
         table = self._thermal_settling_table()
         self.sun_vector_change_deg = self.sun_vector_change() if table else 0.0
         if distance <= 0.0:
             self.settle_seconds = 0.0
         elif table:
-            self.settle_seconds = acs.settle_seconds(self.sun_vector_change_deg)
+            self.settle_seconds = acs.settle_seconds(
+                self.sun_vector_change_deg, distance
+            )
         elif isinstance(acs.settle_time, (int, float)):
             self.settle_seconds = float(acs.settle_time)
         else:
@@ -632,6 +778,11 @@ class Slew(BaseModel):
             Earth, Moon, and other exclusion zones.  Falls back to QUATERNION
             when no constraint violation is detected on the direct arc.
 
+        SUN_LINE_TWO_LEG:
+            Two rest-to-rest rotations with a stop between them, the second
+            about the line to the Sun where it is at the slew's start (see
+            :func:`sun_line_legs`).
+
         In all cases self.slewdist is the total angular distance (degrees).
         self.slewpath retains sampled RA/Dec values for route inspection and
         visualization; executed attitudes are evaluated from quaternion segment
@@ -642,6 +793,8 @@ class Slew(BaseModel):
         steps = 100
         if self.acs_config.slew_algorithm == SlewAlgorithm.CONSTRAINT_AVOIDING:
             self._predict_slew_constraint_avoiding(steps)
+        elif self.acs_config.slew_algorithm == SlewAlgorithm.SUN_LINE_TWO_LEG:
+            self._predict_slew_sun_line(steps, sample_path)
         else:
             self._predict_slew_quaternion(steps, sample_path)
 
@@ -680,6 +833,43 @@ class Slew(BaseModel):
                 end_quat=attitude_to_quat(self.endra, self.enddec, self.endroll),
             )
         ]
+
+    def _predict_slew_sun_line(self, steps: int, sample_path: bool = True) -> None:
+        """Compute the two legs of a Sun-line slew, with the Sun where it is
+        at the slew's start. The spacecraft comes to rest at the waypoint
+        between them and starts the second leg at once."""
+        assert self.ephem is not None, "Ephemeris must be set to predict slew"
+        legs = sun_line_legs(
+            attitude_to_quat(self.startra, self.startdec, self.startroll),
+            attitude_to_quat(self.endra, self.enddec, self.endroll),
+            sun_direction(self.ephem, float(self.slewstart)),
+            boresight_body(self.config),
+        )
+        if len(legs) == 1:
+            self._predict_slew_quaternion(steps, sample_path)
+            return
+        self._slew_segments = legs
+        self.slewdist = sum(leg.distance_deg for leg in legs)
+        self._rotation_axis_body = None
+        if not sample_path:
+            return
+        # Split the samples by distance, as the progress along the path is.
+        first_steps = min(
+            steps - 1, max(1, round(steps * legs[0].distance_deg / self.slewdist))
+        )
+        samples = [
+            _batch_quat_to_attitudes(
+                _batch_quat_slerp(leg.start_quat, leg.end_quat, leg_steps)
+            )
+            for leg, leg_steps in zip(legs, (first_steps, steps - first_steps))
+        ]
+        # The waypoint is the last sample of one leg and the first of the next.
+        ras, decs, rolls = (
+            [*map(float, first), *map(float, second[1:])]
+            for first, second in zip(*samples)
+        )
+        self.slewpath = (ras, decs)
+        self._quat_roll_path = rolls
 
     def _predict_slew_constraint_avoiding(self, steps: int) -> None:
         """Compute constraint-avoiding slew path using quaternion SLERP segments.

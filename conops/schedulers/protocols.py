@@ -127,6 +127,7 @@ class DispatchPolicy(Protocol):
         roll_deg: float | None = None,
         roll_offset_deg: float | None = None,
         protect_opening: bool = False,
+        collect_at_opening: bool = False,
     ) -> Pointing:
         """Add a target and return it, as QueueDITL does for a Target of Opportunity.
 
@@ -142,6 +143,8 @@ class DispatchPolicy(Protocol):
                 at, in degrees; give this or ``roll_deg``, not both.
             protect_opening: Keep the target's window from its opening rather
                 than from the latest start that meets its deadline.
+            collect_at_opening: Select the target a slew and its setup before
+                its window opens, so that collection begins at the opening.
         """
         ...
 

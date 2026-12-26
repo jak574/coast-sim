@@ -11,6 +11,7 @@ from pydantic import BaseModel, ConfigDict
 
 from conops.common.enums import ACSMode, ObsType
 from conops.common.vector import (
+    angular_separation,
     attitude_to_quat,
     body_vector_to_eci,
     quaternion_attitude_delta,
@@ -18,6 +19,7 @@ from conops.common.vector import (
 )
 from conops.config.groundstation import GroundStation, effective_downlink_rate_mbps
 
+from ..common.common import dtutcfromtimestamp
 from ..common.ephemeris import orbit_at, position_vectors, velocity_vectors
 from ..config import (
     FaultManagementRun,
@@ -191,6 +193,18 @@ class DITLMixin:
             active = getattr(self, "_active_activity", None)
             modes = getattr(active, "instrument_modes", None)
             if isinstance(modes, dict):
+                # A parallel activity taken during a dump has its instrument
+                # in its own mode.
+                stretches = getattr(self, "_dump_stretches", None)
+                beside = (
+                    stretches[-1] if isinstance(stretches, list) and stretches else None
+                )
+                if (
+                    utime is not None
+                    and beside is not None
+                    and beside.begin <= utime < beside.end
+                ):
+                    return {**modes, **beside.instrument_modes}
                 return dict(modes)
             ppt = getattr(self, "ppt", None)
             if getattr(ppt, "obstype", None) == ObsType.ACTIVITY:
@@ -202,6 +216,12 @@ class DITLMixin:
             # The slew into an observation: its category's or group's modes.
             slewing = getattr(ppt, "slew_instrument_modes", None)
             resolved = slewing() if callable(slewing) else None
+            # A parallel activity taken during the slew has its instrument
+            # in its own mode.
+            beside = getattr(ppt, "parallel_modes_at", None)
+            extra = beside(utime) if utime is not None and callable(beside) else None
+            if isinstance(extra, dict) and extra:
+                return {**(resolved if isinstance(resolved, dict) else {}), **extra}
             return resolved if isinstance(resolved, dict) else None
         if acs_mode is not ACSMode.SCIENCE or ppt is None:
             return None
@@ -440,6 +460,36 @@ class DITLMixin:
         )
         self.too_register.append(too)
         return too
+
+    def _release_triggered_toos(self, utime: float, ra: float, dec: float) -> None:
+        """Submit each ToO whose trigger first holds at ``utime``, with the
+        spacecraft boresight at ``ra`` and ``dec``. From then on it is a ToO
+        submitted at ``utime``."""
+        pending = [too for too in self.too_register if too.pending_trigger]
+        if not pending:
+            return
+        index = self.ephem.index(dtutcfromtimestamp(utime))
+        sun_angle = angular_separation(
+            float(self.ephem.sun_ra_deg[index]),
+            float(self.ephem.sun_dec_deg[index]),
+            ra,
+            dec,
+        )
+        for too in pending:
+            assert too.trigger is not None
+            if not too.trigger.holds(utime, sun_angle):
+                continue
+            too.release(utime)
+            self.log.log_event(
+                utime=utime,
+                event_type="TOO",
+                description=(
+                    f"TOO {too.name} (obsid={too.obsid}) triggered: the boresight "
+                    f"is {sun_angle:.2f} deg from the Sun"
+                ),
+                obsid=too.obsid,
+                acs_mode=self.acs.acsmode,
+            )
 
     @property
     def fault_management(self) -> FaultManagementRun:
@@ -1280,7 +1330,54 @@ class DITLMixin:
             if self.ppt.forbids_eclipse() is True
             else None
         )
-        return (begin, end if eclipse is None else max(begin, eclipse))
+        if eclipse is not None:
+            end = max(begin, eclipse)
+        paused = self.ppt.paused_seconds_between(begin, end)
+        if paused > 0:
+            # One interval is reported for the step: what was collected, at
+            # the end of the step's collection unless a pause is under way there.
+            collected = end - begin - paused
+            if self.ppt.paused_seconds_between(end - collected, end) > 0:
+                return begin, begin + collected
+            return end - collected, end
+        return begin, end
+
+    def _paused_collection_span(
+        self, target: PlanEntry, begin: float, seconds: float, limit: float
+    ) -> float:
+        """How long an observation of ``target`` that begins collecting at
+        ``begin`` takes to collect ``seconds``, with its pauses for antenna
+        repoints before ``limit``: ``seconds`` itself without any."""
+        cursor, left = begin, seconds
+        for start, stop in self._repoint_pauses(target, begin, limit):
+            if start - cursor >= left:
+                break
+            left -= start - cursor
+            cursor = stop
+        return cursor + left - begin
+
+    def _repoint_pauses(
+        self, target: PlanEntry, begin: float, end: float
+    ) -> list[tuple[float, float]]:
+        """When an observation of ``target`` collecting over ``[begin, end)``
+        is paused by antenna repoints: from each repoint's start until the
+        category's re-acquisition time after the antenna stops, merged and
+        clipped to the interval. Empty unless the category pauses for repoints."""
+        if self.coverage is None or self._antenna_repoints(target) != "pauses":
+            return []
+        wait = self.config.observation_categories.repoint_reacquisition_seconds(
+            int(target.obsid)
+        )
+        pauses: list[tuple[float, float]] = []
+        for start, stop in self.coverage.repoint_cuts(begin - wait, end):
+            start, stop = max(begin, start), min(end, stop + wait)
+            if stop <= start:
+                continue
+            if pauses and start <= pauses[-1][1]:
+                pauses[-1] = (pauses[-1][0], max(pauses[-1][1], stop))
+            else:
+                pauses.append((start, stop))
+        return pauses
 
     def _add_activity_data(self, data_gb: float, entry: object | None = None) -> None:
         """Store an activity's fixed data now and report it on the next step."""
@@ -1516,16 +1613,20 @@ class DITLMixin:
         self, begin: float, end: float, collection_seconds: float
     ) -> None:
         """Log the antenna repoints in ``[begin, end)``, and note each that
-        falls in an observation whose category reports or forbids them."""
+        falls in an observation whose category reports, forbids or pauses for
+        them."""
         assert self.coverage is not None
         for repoint in self.coverage.repoints_in(begin, end):
             description = f"Antenna repoint to {repoint.station} ({repoint.kind}"
             if repoint.maneuver_deg is not None:
                 description += f", {repoint.maneuver_deg:.1f} deg"
             description += ")"
-            if self.ppt is not None and collection_seconds > 0:
+            if self.ppt is not None and (
+                collection_seconds > 0
+                or self.ppt.paused_seconds_between(begin, end) > 0
+            ):
                 setting = self._antenna_repoints(self.ppt)
-                if setting in ("reported", "forbidden"):
+                if setting != "allowed":
                     obsid = int(self.ppt.obsid)
                     self.repoints_in_observations.append((repoint.time, obsid, setting))
                     description += f" during observation {obsid} ({setting})"

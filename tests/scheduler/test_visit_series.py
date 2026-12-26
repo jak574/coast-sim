@@ -9,7 +9,13 @@ from conops import QueueDITL, create_ditl
 from conops.config import SchedulerConfig, SchedulerKind, SchedulerMode
 from conops.ditl import RollingHorizonDITL
 from conops.schedulers import PriorityScheduler
-from conops.targets import Pointing, Program, VisitSeries
+from conops.targets import (
+    ObservationSequence,
+    Pointing,
+    Program,
+    SequenceStep,
+    VisitSeries,
+)
 
 from .planning_scenario import BEGIN, HOUR, MIN, PATCH, T0, planner, science_entries
 from .planning_scenario import make_config as _config
@@ -91,6 +97,34 @@ def test_a_series_is_not_given_with_windows_or_a_deadline() -> None:
             deadline=T0 + HOUR,
             visit_series=series,
         )
+
+
+def _sequence_series(config, **given) -> Pointing:  # type: ignore[no-untyped-def]
+    return Pointing(
+        config=config,
+        obsid=1,
+        ra=10.0,
+        dec=10.0,
+        sequence=ObservationSequence(
+            steps=[SequenceStep(name="science", duration_seconds=600.0)]
+        ),
+        visit_series=VisitSeries(count=3, interval_seconds=HOUR, slack_seconds=600.0),
+        **given,
+    )
+
+
+def test_a_sequence_with_a_series_starts_with_every_visits_science() -> None:
+    target = _sequence_series(_config(HOURS))
+    assert target.exptime == target.exporig == 1800.0
+    target.open_series(T0)
+    target.record_collection(T0 + 600.0, 600.0, visit=0, step=60)
+    assert target.exptime == 1200.0
+    assert target.exporig == 1800.0
+
+
+def test_a_sequence_with_a_series_keeps_an_exposure_it_is_given() -> None:
+    target = _sequence_series(_config(HOURS), exptime=5000.0)
+    assert target.exptime == target.exporig == 5000.0
 
 
 def test_dispatch_keeps_the_cadence_from_the_first_visit() -> None:

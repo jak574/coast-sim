@@ -1,6 +1,7 @@
 from .activity import (
     ACTIVITY_OBSID,
     DESATURATION_OBSID,
+    ActivityExclusion,
     ScheduledActivity,
     assign_obsids,
 )
@@ -37,13 +38,14 @@ from .pointing import MovingPointing, Pointing
 from .program import Program
 from .sequence import ObservationSequence, SequenceStep
 from .target_queue import Queue, TargetQueue, TargetSlewEstimate
-from .too import TOORequest
+from .too import SunAngleTrigger, TOORequest
 from .track import TrackPoint, body_track, track_from_table
 from .visits import VisitSeries, VisitWindow, cadence_windows, visit_windows
 
 __all__ = [
     "ACTIVITY_OBSID",
     "DESATURATION_OBSID",
+    "ActivityExclusion",
     "ScheduledActivity",
     "assign_obsids",
     "ObservationSequence",
@@ -68,6 +70,7 @@ __all__ = [
     "Pointing",
     "Plan",
     "Program",
+    "SunAngleTrigger",
     "TOORequest",
     "PlanSchema",
     "PlanEntrySchema",

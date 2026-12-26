@@ -40,6 +40,7 @@ from ..targets import (
     ScheduledActivity,
     assign_obsids,
 )
+from ..targets.activity import refuse_dispatch_only
 from ..targets.activity import (
     CHARGE_OBSID,
     DUMP_WAIT_OBSID,
@@ -338,7 +339,14 @@ class _Request(BaseModel):
             if self.timed and self.visit is not None
             else self.target.deadline
         )
-        group_deadline = self.group.window_deadline if self.group is not None else None
+        group_deadline = (
+            self.group.deadline_for(
+                int(self.target.obsid),
+                self.placed_before or self.target.collected_seconds > 0,
+            )
+            if self.group is not None
+            else None
+        )
         if group_deadline is None:
             return own
         return group_deadline if own is None else min(own, group_deadline)
@@ -581,16 +589,41 @@ class PriorityScheduler:
         activities: Sequence[ScheduledActivity] = (),
         start_momentum_eci_n_m_s: Sequence[float] | None = None,
     ) -> None:
+        refuse_dispatch_only(activities)
         # Revalidate reused configurations before building an ephemeris.
         config.recorder_views(refresh=True)
         self.config = config
+        if any(
+            category.antenna_repoints == "pauses"
+            for category in config.observation_categories.categories
+        ):
+            raise ValueError(
+                "antenna_repoints 'pauses' is not planned: the planners do not "
+                "place the pauses in an observation. Run the configuration in "
+                "dispatch mode, or set the category to 'allowed', 'reported' "
+                "or 'forbidden'"
+            )
         self.targets = list(targets)
+        for target in self.targets:
+            if getattr(target, "any_visit_window", False) is True:
+                raise ValueError(
+                    f"target {target.obsid} is visited in any one of its visit "
+                    "windows (any_visit_window), which the planning schedulers "
+                    "do not support; use dispatch"
+                )
         self._targets_by_obsid: dict[int, Pointing] = {
             int(target.obsid): target for target in self.targets
         }
         """The targets by obsid (see :meth:`_target_of`)."""
         self.activities = assign_obsids(activities)
         """Fixed-time activities to reserve, in time order."""
+        for activity in self.activities:
+            if activity.parallel_only:
+                raise ValueError(
+                    f"activity {activity.name!r} is parallel_only: it is taken "
+                    "beside observations while a run executes, by dispatch or "
+                    "a rolling run, and a plan cannot reserve it"
+                )
         self.dumps: list[ScheduledActivity] = []
         self.skipped_activities: list[ScheduledActivity] = []
         """Activities the plan does not reserve, the instrument each serves
@@ -669,6 +702,13 @@ class PriorityScheduler:
         """The stored momentum in inertial coordinates when the horizon
         starts; the configured initial momentum if None."""
         self.held = frozenset(int(obsid) for obsid in held)
+        for target in self.targets:
+            if getattr(target, "observe_after", None):
+                raise ValueError(
+                    f"target {target.obsid} follows other requests "
+                    "(observe_after), which the planning schedulers do not "
+                    "support; use dispatch"
+                )
         self.start_drive_state = start_drive_state
         """Where the solar-array drive is when the horizon starts; its
         configured initial state if None."""

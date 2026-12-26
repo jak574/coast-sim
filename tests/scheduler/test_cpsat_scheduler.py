@@ -1185,6 +1185,22 @@ class TestSlewSettle:
         )
         assert slews[0, 1] > scheduled_slew_time(acs.slew_time(distance, axis))
 
+    def test_a_table_in_slew_angles_settles_for_the_slew_angle(self) -> None:
+        config = _config(6)
+        acs = config.spacecraft_bus.attitude_control
+        acs.thermal_settling = [
+            ThermalSettlingStep(max_slew_angle_deg=10.0, settle_seconds=60.0),
+            ThermalSettlingStep(max_slew_angle_deg=180.0, settle_seconds=1200.0),
+        ]
+        scheduler = _scheduler([_target(config, 1, *PATCH[0])], 6)
+        ra, dec = PATCH[0]
+        for end, settle in (((ra, dec + 3.0, 0.0), 60.0), ((ra, dec, 90.0), 1200.0)):
+            distance, axis = quaternion_attitude_delta(ra, dec, 0.0, *end)
+            slews = scheduler._slews(self._tasks((ra, dec, 0.0), end), T0)
+            assert slews[0, 1] == scheduled_slew_time(
+                acs.motion_time(distance, axis) + settle
+            )
+
     def test_the_table_of_many_tasks_matches_each_pair(self) -> None:
         """The slew table is computed for every pair at once; each entry is
         the scheduled slew between that pair's attitudes, with the settle for

@@ -142,6 +142,7 @@ class SchedulingContext:
         # settle follows the Sun where a thermal settling table is configured.
         # A constraint-avoiding path is decided at the slew's start rounded
         # to the ephemeris step, so it is predicted once per pair and step.
+        # So is a Sun-line path, which takes the Sun's direction at that step.
         self._slew_cache: dict[
             tuple[Attitude, Attitude, ObsType, int, float, float | None], Slew
         ] = {}
@@ -153,8 +154,9 @@ class SchedulingContext:
         """The fraction of the configured slew rates the slew into each
         target is flown at, by obsid, where a planner found its momentum
         does not fit the wheels at full rate; full rate where unset."""
-        self._avoiding_paths = (
-            attitude_control.slew_algorithm == SlewAlgorithm.CONSTRAINT_AVOIDING
+        self._avoiding_paths = attitude_control.slew_algorithm in (
+            SlewAlgorithm.CONSTRAINT_AVOIDING,
+            SlewAlgorithm.SUN_LINE_TWO_LEG,
         )
         self._window_cache: dict[
             tuple[object, ...], tuple[list[TrackPoint], int, list[tuple[float, float]]]
@@ -358,7 +360,8 @@ class SchedulingContext:
             key = (start, end, obstype, obsid, fraction, None)
         elif self._avoiding_paths:
             # The path's constraint checks are made at the start rounded to
-            # the ephemeris step (see Slew._predict_slew_constraint_avoiding).
+            # the ephemeris step (see Slew._predict_slew_constraint_avoiding),
+            # and a Sun-line path takes the Sun's direction at that step.
             key = (
                 start,
                 end,

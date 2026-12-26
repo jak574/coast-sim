@@ -317,7 +317,11 @@ class DITLStats:
         """Each visit of the run against its plan: the window it was taken
         in and when, its science against what was planned, the slew into it
         and its roll. ``targets``, or the run's own requests, give the
-        windows; a window of theirs with no visit is a ``missed`` row.
+        windows; a window of theirs with no visit is a ``missed`` row,
+        unless the target is visited in any one of its windows
+        (``any_visit_window``) and a whole visit was taken in another. A
+        visit up to a step short is ``complete`` in its own row and does not
+        remove the other windows, which dispatch keeps open after it.
         A visit with less science than planned, less a step, is ``cut``.
 
         Every attempt is a row, so a visit cut short and taken again within
@@ -333,6 +337,9 @@ class DITLStats:
         step = float(getattr(self, "step_size", 0) or 0)
         rows: list[VisitRecord] = []
         taken: dict[tuple[int, int], bool] = {}
+        # The requests with a whole visit collected, as dispatch counts one:
+        # no step of tolerance.
+        whole: set[int] = set()
         for visit in self._science_visits():
             first = visit.first
             obsid = int(first.obsid)
@@ -353,6 +360,8 @@ class DITLStats:
             status = "cut" if exposure < planned - step - 1e-6 else "complete"
             if index is not None and status == "complete":
                 taken[(obsid, index)] = True
+            if index is not None and exposure >= planned - 1e-6:
+                whole.add(obsid)
             rows.append(
                 VisitRecord(
                     obsid=obsid,
@@ -375,6 +384,12 @@ class DITLStats:
                 )
             )
         for target in requests:
+            if (
+                getattr(target, "any_visit_window", False) is True
+                and int(target.obsid) in whole
+            ):
+                # Visited in one of its windows: the others are not missed.
+                continue
             for index, window in enumerate(target.visit_windows):
                 obsid = int(target.obsid)
                 if (obsid, index) in taken:

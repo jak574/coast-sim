@@ -36,11 +36,12 @@ import numpy.typing as npt
 from pydantic import BaseModel, ConfigDict, Field
 
 from ..common import ACSMode
+from ..common.enums import SlewAlgorithm
 from ..common.ephemeris import sun_direction
 from ..common.vector import attitude_to_quat, quaternion_deltas, scbodyvectors
 from ..config import MissionConfig
 from ..config.acs import scheduled_slew_time
-from ..simulation.slew import Slew
+from ..simulation.slew import Slew, boresight_body, legs_seconds, sun_line_legs
 from ..targets import Plan, Pointing
 from ..targets.merit import MeritModel
 from ..targets.plan_entry import (
@@ -2769,7 +2770,9 @@ class CpSatScheduler(LocalSearchScheduler):
         makes to the Sun's direction in the body frame, the Sun where it is
         at ``origin_time``, unless the task's category skips the thermal
         settle; without one, every slew settles for the ACS's settle time,
-        as a slew the scheduler's exact checks fly does.
+        as a slew the scheduler's exact checks fly does. A Sun-line slew is
+        timed along its two legs, also with the Sun where it is at
+        ``origin_time``.
         """
         acs = self.config.spacecraft_bus.attitude_control
         categories = self.config.observation_categories
@@ -2788,10 +2791,16 @@ class CpSatScheduler(LocalSearchScheduler):
         # moves by in the body frame between them.
         outs = [before.attitude_out for before in tasks]
         ins = [after.attitude_in for after in tasks]
-        distances, axes = quaternion_deltas(
-            np.array([attitude_to_quat(*a) for a in outs], dtype=np.float64),
-            np.array([attitude_to_quat(*a) for a in ins], dtype=np.float64),
+        quats_out = np.array([attitude_to_quat(*a) for a in outs], dtype=np.float64)
+        quats_in = np.array([attitude_to_quat(*a) for a in ins], dtype=np.float64)
+        distances, axes = quaternion_deltas(quats_out, quats_in)
+        leg_sun = (
+            sun_direction(ephem, origin_time)
+            if acs.slew_algorithm == SlewAlgorithm.SUN_LINE_TWO_LEG
+            and ephem is not None
+            else None
         )
+        boresight = boresight_body(self.config)
         changes: np.ndarray | None = None
         if sun is not None:
             tiled = np.tile(np.asarray(sun, dtype=np.float64), (size, 1))
@@ -2824,6 +2833,10 @@ class CpSatScheduler(LocalSearchScheduler):
                     if settles[j] and changes is not None and distance > 0.0
                     else None
                 )
+                if leg_sun is not None:
+                    legs = sun_line_legs(quats_out[i], quats_in[j], leg_sun, boresight)
+                    result[i, j] = scheduled_slew_time(legs_seconds(acs, legs, change))
+                    continue
                 key = (distance, axis, change)
                 seconds = cache.get(key)
                 if seconds is None:
