@@ -15,7 +15,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 
 from ..common import ObsType
-from ..config import Payload
+from ..config import MissionConfig, Payload
 from ..targets.activity import ScheduledActivity
 from ..targets.plan_entry import ParallelActivity, PlanEntry
 
@@ -105,6 +105,35 @@ def _setup_until(entry: PlanEntry, payload: Payload, name: str, at: float) -> fl
     return collects
 
 
+def stretch_data(
+    stretch: ParallelActivity,
+    begin: float,
+    end: float,
+    step_size: float,
+    config: MissionConfig,
+) -> list[PlanEntry]:
+    """The data ``stretch`` generates between ``begin`` and ``end`` as the
+    run that flies the plan stores it: one activity entry for each
+    simulation step, counted from ``begin``, which is itself a step. The
+    entry holds the step's share of the stretch's data and names the
+    stretch's instrument modes."""
+    begin, end = max(begin, float(stretch.begin)), min(end, float(stretch.end))
+    pieces: list[PlanEntry] = []
+    if stretch.data_gb <= 0.0 or stretch.obsid is None or end <= begin:
+        return pieces
+    rate = stretch.data_gb / (float(stretch.end) - float(stretch.begin))
+    while begin < end:
+        piece = PlanEntry(config=config)
+        piece.name, piece.obsid = stretch.name, stretch.obsid
+        piece.obstype = ObsType.ACTIVITY
+        piece.instrument_modes = dict(stretch.instrument_modes)
+        piece.begin, piece.end = begin, min(begin + step_size, end)
+        piece.fixed_data_gb = rate * (float(piece.end) - begin)
+        pieces.append(piece)
+        begin += step_size
+    return pieces
+
+
 def parallel_stretches(
     entries: Sequence[PlanEntry],
     activities: Sequence[ScheduledActivity],
@@ -155,7 +184,9 @@ def parallel_stretches(
         kept_from: For an activity, a host entry and the time a stretch
             would run from and to: how far the activity's exclusions and
             the requests that wait after it let the stretch run, at most
-            its start where no part of it may be taken.
+            its start where no part of it may be taken. A stretch is
+            taken as far as the time returned, where that is after its
+            start, so the function may count what it lets through.
     """
     result = ParallelPlan(last_owner=last_owner)
     pool = sorted(

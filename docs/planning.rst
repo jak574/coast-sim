@@ -799,8 +799,19 @@ the instrument in the activity's mode over each stretch, stores the stretch's
 share of the data and counts its seconds, a simulation step at a time. A rolling
 planned run passes what has been flown and what its committed entries still hold
 to the next plan, so a replan inside a stretch does not take any of it twice.
-This is done after the plan is built, for every planner kind, so the planners'
-battery and recorder ledgers do not count the stretches.
+
+The stretches are derived after the plan is built, for every planner kind, so the
+placement of science does not count them. Each stretch is checked as it is derived
+against the recorder's planning limit (``OnboardRecorder.planning_limit``) and the
+battery's planning level (``Battery.planning_level``). Its data is added to the
+plan's recorder forecast at the simulation steps it is stored on, and the power of
+the activity's mode, in place of the mode its instrument would otherwise be in, is
+added to the plan's battery forecast. A stretch that would take the recorder to its
+limit or the battery below its level is cut to the whole simulation steps that fit,
+and is left out where its first step does not fit. Data that a stretch takes from a
+block in the plan is counted once. In a rolling run the recorder volume and the battery charge
+a new plan starts from include the stretches still to be flown beside the
+committed entries.
 
 Until the block begins, its time still limits the science before it: dispatch
 starts no observation whose collection would run into it. An observation that is

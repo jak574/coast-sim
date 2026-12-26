@@ -876,10 +876,43 @@ class BatteryLedger(ConsumableLedger[Additions, Addition]):
         self._walk_memo[key] = (deltas, peak, level)
         return peak, level
 
-    def first_over_limit(self, planned: Sequence[Additions]) -> float | None:
-        """The first time the deficit exceeds the limit, or None if it never does."""
+    def beside_draw(
+        self, entry: PlanEntry, beside: Mapping[str, str], begin: float, end: float
+    ) -> dict[float, float]:
+        """What each grid step that starts in ``[begin, end)`` draws more,
+        in Wh, with the instruments named in ``beside`` in the modes given
+        there than :meth:`addition` counts for ``entry``, by the time the
+        step starts: a stretch of a scheduled activity taken beside the
+        entry (``PlanEntry.parallel_activities``)."""
+        science = entry_obstype(entry) in PLAN_SCIENCE_OBSTYPES
+        arrival = float(entry.begin) + float(entry.slewtime or 0)
+        more: dict[float, float] = {}
+        for utime in map(float, self.steps(begin, end)):
+            modes: Modes
+            if not science:
+                mode, modes = entry.activity_mode, entry.effective_instrument_modes()
+            elif utime < arrival:
+                mode, modes = ACSMode.SLEWING, entry.slew_instrument_modes()
+            else:
+                mode, modes = ACSMode.SCIENCE, entry.instrument_modes_at(utime)
+            eclipse = self.in_eclipse(utime)
+            watts = self._watts(mode, eclipse, {**(modes or {}), **beside})
+            more[utime] = (
+                (watts - self._watts(mode, eclipse, modes)) * self.step_size / 3600.0
+            )
+        return more
+
+    def first_over_limit(
+        self,
+        planned: Sequence[Additions],
+        beside: Mapping[float, float] | None = None,
+    ) -> float | None:
+        """The first time the deficit exceeds the limit, or None if it never
+        does. ``beside`` gives what a step draws beyond the plan's
+        additions, in Wh, by the time the step starts."""
         if self.limit is None:
             return None
+        more = beside or {}
         level = self.start
         angles = self.drive_start
         cursor = self.bounds[0]
@@ -889,19 +922,21 @@ class BatteryLedger(ConsumableLedger[Additions, Addition]):
                     for step in self.steps(cursor, addition.begin):
                         stop = min(float(step) + self.step_size, addition.begin)
                         _, level = self._idle(level, float(step), stop)
+                        level += more.get(float(step), 0.0)
                         if level > self.limit + 1e-9:
                             return float(step)
                 deltas, angles = self.driven_deltas(addition, angles)
                 for step, delta in zip(
                     self.steps(addition.begin, addition.end), deltas
                 ):
-                    level = self._after(level, delta)
+                    level = self._after(level, delta + more.get(float(step), 0.0))
                     if level > self.limit + 1e-9:
                         return float(step)
                 cursor = max(cursor, addition.end)
         for step in self.steps(cursor, self.bounds[-1]):
             stop = min(float(step) + self.step_size, self.bounds[-1])
             _, level = self._idle(level, float(step), stop)
+            level += more.get(float(step), 0.0)
             if level > self.limit + 1e-9:
                 return float(step)
         return None

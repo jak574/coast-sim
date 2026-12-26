@@ -26,6 +26,7 @@ from ..schedulers.context import (
     tracking_rest,
 )
 from ..schedulers.local_search_scheduler import LocalSearchScheduler
+from ..schedulers.parallel import stretch_data
 from ..schedulers.priority_scheduler import PriorityScheduler, StartState
 from ..schedulers.recorder import (
     RecorderAmount,
@@ -1245,6 +1246,18 @@ class RollingHorizonDITL(DITL):
         )
         volumes: list[RecorderAmount] = [0.0] * ledger.segments
         for entry in committed:
+            # The stretches of parallel activities still to be flown beside
+            # the entry store their data step by step.
+            for stretch in entry.parallel_activities:
+                for piece in stretch_data(
+                    stretch,
+                    utime,
+                    min(start, float(entry.end)),
+                    self.step_size,
+                    self.config,
+                ):
+                    for segment, volume in ledger.activity_additions(piece):
+                        volumes[segment] = combine_amounts(volumes[segment], volume)
             if (
                 entry_obstype(entry) == ObsType.ACTIVITY
                 and utime <= activity_data_time(entry) < start
@@ -1343,6 +1356,24 @@ class RollingHorizonDITL(DITL):
                     )
                 add(addition)
                 cursor = max(cursor, addition.end)
+            # The stretches of parallel activities still to be flown beside
+            # the entry draw the power of their own modes.
+            for stretch in entry.parallel_activities:
+                more = ledger.beside_draw(
+                    entry,
+                    stretch.instrument_modes,
+                    max(float(stretch.begin), utime),
+                    min(float(stretch.end), float(entry.end), start),
+                )
+                if any(more.values()):
+                    add(
+                        Addition(
+                            min(more),
+                            max(more) + self.step_size,
+                            sum(more.values()),
+                            tuple(more.values()),
+                        )
+                    )
             previous = self._rest_after(entry)[1]
         if start > cursor:
             add(ledger.hold_addition(previous, ACSMode.IDLE, cursor, start))

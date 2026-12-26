@@ -3,18 +3,22 @@ the plan carries each stretch on the entry that hosts it, and the run that
 flies the plan puts the instrument in the activity's mode, stores the
 stretch's data and counts its time once."""
 
+from collections.abc import Callable
 from math import ceil
 
 import pytest
 
+from conops.common import ACSMode
 from conops.config import (
+    Battery,
     BudgetStep,
     MissionConfig,
     ObservationTiming,
+    OnboardRecorder,
     SchedulerKind,
     SchedulerMode,
 )
-from conops.ditl import DITL
+from conops.ditl import DITL, RollingHorizonDITL
 from conops.targets import ActivitySlew, Pointing, ScheduledActivity
 from conops.targets.sequence import ObservationSequence, SequenceStep
 
@@ -471,11 +475,12 @@ def lead_run(
     mode: SchedulerMode,
     activity: ScheduledActivity,
     instrument: str = IMAGER,
+    config: MissionConfig | None = None,
 ) -> DITL:
     """A 25-minute observation that has to begin collecting five minutes
     into the run, so that it collects up to the block, and three one-hour
     observations. A rolling run replans 24 minutes into the run."""
-    config = _config()
+    config = config or _config()
     first = make_target(
         config,
         4,
@@ -534,3 +539,174 @@ class TestParallelLead:
         assert planned(ditl) == []
         assert sum(blocks(ditl)) == 20 * MIN
         assert len(lamp_steps(ditl)) * 60 == 20 * MIN
+
+
+LIMIT_GB = 0.8
+
+
+def small_recorder() -> MissionConfig:
+    """A recorder of 1 Gb that plans keep below 0.8 Gb. No ground station
+    is configured, so nothing is downlinked."""
+    config = _config()
+    config.recorder = OnboardRecorder(capacity_gb=1.0, planning_limit=LIMIT_GB)
+    return config
+
+
+def beside_gb(ditl: DITL) -> float:
+    """The data of the stretches on the run's plan."""
+    return sum(s.data_gb for e in ditl.plan for s in e.parallel_activities)
+
+
+def assert_within_recorder(ditl: DITL) -> None:
+    """The run never entered safe mode, and the recorder stayed below the
+    planning limit."""
+    assert ACSMode.SAFE not in ditl.mode
+    assert max(ditl.recorder_volume_gb) < LIMIT_GB
+
+
+@pytest.mark.parametrize("mode", MODE_PARAMS)
+@pytest.mark.parametrize("kind", KIND_PARAMS)
+class TestRecorderLimit:
+    """The stretches of a plan count against the recorder's planning limit
+    at the times they are taken."""
+
+    def test_a_stretch_is_shortened_to_the_steps_the_recorder_has_room_for(
+        self, kind: SchedulerKind, mode: SchedulerMode
+    ) -> None:
+        """The activity generates 0.1 Gb a minute and seventeen minutes of
+        it fit before its cutoff, which is 1.7 Gb. A rolling run replans
+        inside the stretch."""
+        ditl = run(
+            kind, mode, [part_fits()], config=small_recorder(), replan_seconds=5 * MIN
+        )
+        assert_within_recorder(ditl)
+        ((begin, end),) = planned(ditl)
+        assert begin == step_at(min(b for _, b, _ in science(ditl)))
+        # Seven minutes store 0.7 Gb, and an eighth would reach the limit.
+        assert end - begin == 7 * MIN
+        assert beside_gb(ditl) == pytest.approx(0.7)
+        assert flown(ditl) == pytest.approx(7 * MIN)
+        assert stored_gb(ditl) < LIMIT_GB
+        if mode is SchedulerMode.ROLLING:
+            assert any(begin < r.utime < end for r in ditl.replans)
+
+    def test_a_replan_counts_the_stretches_already_committed(
+        self, kind: SchedulerKind, mode: SchedulerMode
+    ) -> None:
+        """Three hours of an activity may be taken beside every observation.
+        A rolling run replans while the first observation, which is
+        committed with its stretch, has taken part of it: the plan made then
+        starts from a recorder that holds the whole stretch, and adds
+        nothing beside the later observations."""
+        ditl = run(
+            kind,
+            mode,
+            [long_calibration()],
+            config=small_recorder(),
+            replan_seconds=5 * MIN,
+        )
+        assert_within_recorder(ditl)
+        stretches = planned(ditl)
+        begin, end = stretches[0]
+        assert end - begin == 7 * MIN
+        # Later stretches are the part of a step that ends an observation.
+        taken = sum(e - b for b, e in stretches)
+        assert taken < 8 * MIN
+        assert beside_gb(ditl) == pytest.approx(0.1 * taken / MIN)
+        assert flown(ditl) == pytest.approx(taken)
+        if mode is SchedulerMode.ROLLING:
+            assert any(begin < r.utime < end for r in ditl.replans)
+
+    def test_data_moved_from_a_block_to_a_stretch_is_counted_once(
+        self, kind: SchedulerKind, mode: SchedulerMode
+    ) -> None:
+        """The activity's 0.75 Gb fit the recorder once. Twelve of its
+        twenty minutes are taken beside science, as they are with a large
+        recorder, and the block stores the rest."""
+        ditl = lead_run(kind, mode, lead(data_gb=0.75), config=small_recorder())
+        assert_within_recorder(ditl)
+        assert planned(ditl) == [(LEAD_BEGIN - 12 * MIN, LEAD_BEGIN)]
+        (block,) = [e for e in ditl.plan if e.name == CALIBRATION]
+        assert float(block.end) - LEAD_BEGIN == 8 * MIN
+        assert beside_gb(ditl) == pytest.approx(0.75 * 12 / 20)
+        assert block.fixed_data_gb == pytest.approx(0.75 * 8 / 20)
+
+
+def long_calibration() -> ScheduledActivity:
+    """Three hours that are never a block, at 0.1 Gb a minute, which may
+    be taken beside every observation."""
+    return _calibration(
+        begin=T0,
+        duration_seconds=3 * HOUR,
+        data_gb=18.0,
+        parallel_lead_seconds=1.0,
+        parallel_only=True,
+    )
+
+
+def tight_battery() -> MissionConfig:
+    """No panel is configured, and the run without an activity draws 830 Wh.
+    The plan may draw 834.2 Wh, and a minute with the lamp on draws 0.5 Wh
+    more than a minute without."""
+    config = _config()
+    config.battery = Battery(watthour=10_000.0, planning_level=1 - 0.08342)
+    return config
+
+
+@pytest.mark.parametrize("mode", MODE_PARAMS)
+@pytest.mark.parametrize("kind", KIND_PARAMS)
+class TestBatteryLevel:
+    """The stretches of a plan count against the battery's planning level
+    over the steps they are taken on."""
+
+    @pytest.mark.parametrize("activity", [part_fits, long_calibration])
+    def test_a_stretch_is_shortened_to_the_steps_the_battery_has_charge_for(
+        self,
+        kind: SchedulerKind,
+        mode: SchedulerMode,
+        activity: Callable[[], ScheduledActivity],
+    ) -> None:
+        """Eight minutes of the activity fit. A rolling run replans inside
+        the stretch, which is committed with the first observation: the plan
+        made then starts from the charge left once the whole stretch is
+        flown, and takes nothing beside the later observations."""
+        plain = run(kind, mode, [], config=tight_battery(), replan_seconds=5 * MIN)
+        ditl = run(
+            kind, mode, [activity()], config=tight_battery(), replan_seconds=5 * MIN
+        )
+        assert science(ditl) == science(plain)
+        ((begin, end),) = planned(ditl)
+        assert begin == step_at(min(b for _, b, _ in science(ditl)))
+        assert end - begin == 8 * MIN
+        assert flown(ditl) == pytest.approx(8 * MIN)
+        assert min(plain.batterylevel) == pytest.approx(1 - 0.0830)
+        assert min(ditl.batterylevel) == pytest.approx(1 - 0.0834)
+        assert ACSMode.SAFE not in ditl.mode
+        if mode is SchedulerMode.ROLLING:
+            assert any(begin < r.utime < end for r in ditl.replans)
+
+
+def test_a_new_plan_starts_from_what_the_committed_stretches_leave() -> None:
+    """Seven minutes of a stretch on a committed observation are still to be
+    flown at a replan five minutes into the run: 0.7 Gb, and 3.5 Wh more
+    than the observation draws without the lamp. The recorder volume and the
+    battery deficit a new plan would start from at the observation's end
+    include them."""
+    planned_run = run(SchedulerKind.PRIORITY, SchedulerMode.PLANNED, [part_fits()])
+    host = next(e for e in planned_run.plan if e.parallel_activities)
+    (stretch,) = host.parallel_activities
+    assert (stretch.begin, stretch.end) == (T0 + 3 * MIN, T0 + 20 * MIN)
+    host.parallel_activities = [
+        stretch.model_copy(update={"end": T0 + 12 * MIN, "data_gb": 0.9})
+    ]
+    bare = host.model_copy(update={"parallel_activities": []})
+    rolling = run(SchedulerKind.PRIORITY, SchedulerMode.ROLLING, [part_fits()])
+    assert isinstance(rolling, RollingHorizonDITL)
+    now, start = T0 + 5 * MIN, float(host.end)
+    volume = rolling._recorder_volume_at(now, start, [host])
+    assert isinstance(volume, float)
+    without = rolling._recorder_volume_at(now, start, [bare])
+    assert isinstance(without, float)
+    assert volume == pytest.approx(without + 0.7)
+    deficit = rolling._battery_start(now, start, [host])[0]
+    assert deficit == pytest.approx(rolling._battery_start(now, start, [bare])[0] + 3.5)
