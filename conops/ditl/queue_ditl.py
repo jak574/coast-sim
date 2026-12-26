@@ -2780,6 +2780,15 @@ class QueueDITL(DITLMixin, DITLStats):
             # observation is passed over, and no second dump is called for.
             if norms.max() < capacity:
                 return True
+            called = self._dump_called_for()
+            if (
+                called is not None
+                and called.obsid is not None
+                and self._group_deferring_dumps(utime) is not None
+            ):
+                # The group's next member cannot begin without the dump
+                # that is waiting, so the group does not defer it.
+                self._dumps_for_member.add(called.obsid)
             self._retry_fetch_without_current_ppt(utime, ra, dec)
             return False
         visit = self._sequence is not None
