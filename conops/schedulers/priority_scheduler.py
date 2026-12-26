@@ -20,7 +20,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from ..common import ACSMode, ObsType, unixtime2date
 from ..common.ephemeris import sun_vector_change_deg
 from ..common.numerics import ROLL_TOLERANCE_DEG, TIME_TOLERANCE_S
-from ..common.vector import quaternion_attitude_delta
+from ..common.vector import angular_separation, quaternion_attitude_delta
 from ..config import MissionConfig
 from ..config.acs import scheduled_slew_time
 from ..config.activity_attitude import ActivityAttitude
@@ -64,6 +64,9 @@ TrackingProfile = list[tuple[float, float, float]]
 _CHARGE_ENERGY_TOLERANCE_WH = 1e-9
 
 _MAX_DUMPS = 50
+_SAME_POINTING_DEG = 1e-3
+"""Two pointings within this many degrees are the same pointing, as in
+dispatch, where a category takes no thruster dump at its pointing."""
 """How many thruster dumps a plan reserves at most."""
 
 
@@ -639,6 +642,13 @@ class PriorityScheduler:
         it (see :meth:`_park_before_dump`)."""
         """The thruster dumps this scheduler has reserved where its momentum
         forecast reached the level, in time order."""
+        self._firing_away: dict[float, Attitude] = {}
+        """Where a dump called for at the time given fires, in place of the
+        attitude held then, which is a pointing that takes no dump (see
+        :meth:`_dump_away_from_quiet`)."""
+        self._fired_at_quiet: set[float] = set()
+        """When the dumps begin that stay at a pointing that takes no dump,
+        no other place keeping the wheels within their capacity."""
         self._dump_floors: dict[int, float] = {}
         """The earliest each dump the planner called for may be reserved, by
         obsid, once an earlier reservation of it could not be placed (see
@@ -890,6 +900,8 @@ class PriorityScheduler:
         self._momentum_cache: SpanCache = {}
         self._momentum_seed = None
         self._dump_floors = {}
+        self._firing_away = {}
+        self._fired_at_quiet = set()
         build = self._postponing_dumps(build)
         plan = build()
         forecast = self._momentum
@@ -953,6 +965,12 @@ class PriorityScheduler:
                         self._momentum_seed = plan
                         plan = build()
                         continue
+            moved = self._move_dump_from_quiet(capacity)
+            if moved is not None:
+                self._keep_before(moved)
+                self._momentum_seed = plan
+                plan = build()
+                continue
             if level is None:
                 self._log_forecast_past_capacity()
                 return plan
@@ -966,7 +984,9 @@ class PriorityScheduler:
                 crossing = self._next_momentum_crossing(level, waiting=True)
                 if crossing is None:
                     break
-                placement = self._dump_placement(crossing, capacity)
+                placement = self._dump_away_from_quiet(
+                    self._dump_placement(crossing, capacity), capacity
+                )
                 if placement is None:
                     # The visit the crossing falls in is left out: the plan
                     # before it stands, and what followed it is placed again.
@@ -1026,10 +1046,11 @@ class PriorityScheduler:
         horizon, and the dump is left to the next plan."""
         dump = self.config.spacecraft_bus.attitude_control.stored_momentum.thruster_dump
         assert dump is not None
+        away = self._firing_away.get(begin)
         begin = max(begin, self._dump_floors.get(obsid, begin))
         if begin + dump.duration_seconds > self.ctx.uend:
             return None
-        fixed = dump.attitude.fixed_pointing
+        fixed = away or dump.attitude.fixed_pointing
         if fixed is not None:
             before = [b for b in self.timeline if b.end <= begin]
             pred = before[-1] if before else self._origin
@@ -1050,13 +1071,18 @@ class PriorityScheduler:
             if firing is None:
                 return None
             begin = firing
+        attitude = dump.attitude
+        if away is not None:
+            attitude = ActivityAttitude(
+                kind="fixed", ra_deg=away[0], dec_deg=away[1], roll_deg=away[2]
+            )
         return ScheduledActivity(
             name="Desaturation",
             begin=begin,
             duration_seconds=dump.duration_seconds,
             desaturation=True,
             obsid=obsid,
-            attitude=dump.attitude,
+            attitude=attitude,
         )
 
     def _park_tail(self) -> bool:
@@ -1203,6 +1229,18 @@ class PriorityScheduler:
         self.dumps = self.dumps[:index]
         self._dump_waits.pop(dump.obsid, None)
         self._dump_floors[dump.obsid] = dump.begin + self._longest_slew_steps()
+        away = dump.attitude.fixed_pointing
+        configured = (
+            self.config.spacecraft_bus.attitude_control.stored_momentum.thruster_dump
+        )
+        if (
+            away is not None
+            and configured is not None
+            and configured.attitude.fixed_pointing is None
+        ):
+            # Tried later, the dump fires at the attitude it was given away
+            # from a pointing that takes no dump.
+            self._firing_away[dump.begin] = away
         later = self._dump_activity(dump.begin, dump.obsid)
         if later is None:
             self._dump_floors[dump.obsid] = self.ctx.uend
@@ -1854,6 +1892,8 @@ class PriorityScheduler:
             return None
         if not self._merit_model.category(target).interruptible:
             return None
+        if self._quiet_pointing(block, block.attitude_out) is not None:
+            return None
         budget = self.ctx.timing_for(obsid).post_collection_seconds
         collects = float(entry.collection_begin)
         ss_min = float(snapshot_min_seconds(target))
@@ -1883,6 +1923,261 @@ class PriorityScheduler:
                 "before its minimum snapshot is collected",
             )
         return None
+
+    def _quiet_targets(self) -> list[Pointing]:
+        """The targets of the categories that take no thruster dump at the
+        pointing of their observations
+        (``ObservationCategory.thruster_dumps_at_pointing``); empty where
+        the dumps fire at a fixed attitude of their own, which is at no
+        target's pointing."""
+        dump = self.config.spacecraft_bus.attitude_control.stored_momentum.thruster_dump
+        if (
+            dump is None
+            or dump.attitude.kind != "inherited"
+            or all(
+                category.thruster_dumps_at_pointing
+                for category in self.config.observation_categories.categories
+            )
+        ):
+            return []
+        model = MeritModel(self.config)
+        return [
+            target
+            for target in self.targets
+            if not model.category(target).thruster_dumps_at_pointing
+        ]
+
+    def _quiet_pointing(self, block: _Block | None, attitude: Attitude) -> int | None:
+        """The obsid of the target at whose pointing the spacecraft is while
+        it holds ``attitude`` after ``block``, where that target's category
+        takes no thruster dump there; None where a dump may fire.
+
+        The spacecraft is at a target's pointing after a plain observation
+        of the target, wherever a visit window pointed that observation. It
+        is also there while the boresight, or the coordinates of the
+        observation it holds the attitude of, are those of the target, of
+        one of the target's visit windows or of the attitude the target is
+        observed at, which differs from the target's coordinates for an
+        instrument mounted off the boresight."""
+        quiet = self._quiet_targets()
+        if not quiet:
+            return None
+        here = [(float(attitude[0]), float(attitude[1]))]
+        if block is not None and block is not self._origin and not block.is_fixed:
+            obsid = int(block.entry.obsid)
+            if not block.steps and any(int(t.obsid) == obsid for t in quiet):
+                return obsid
+            here.append((float(block.entry.ra), float(block.entry.dec)))
+        for target in quiet:
+            body = target.target_body_attitude()
+            there = [
+                (float(target.ra), float(target.dec)),
+                (float(body[0]), float(body[1])),
+                *(
+                    (float(window.ra), float(window.dec))
+                    for window in target.visit_windows
+                    if window.ra is not None and window.dec is not None
+                ),
+            ]
+            if any(
+                angular_separation(ra, dec, other_ra, other_dec) <= _SAME_POINTING_DEG
+                for ra, dec in here
+                for other_ra, other_dec in there
+            ):
+                return int(target.obsid)
+        return None
+
+    def _held_at(self, time: float) -> tuple[_Block | None, Attitude]:
+        """The attitude a dump that begins at ``time`` would hold, and the
+        block the spacecraft was last slewed to; None for the attitude the
+        plan starts from. An observation under way at ``time`` is that
+        block: a dump reserved inside it follows its first part."""
+        ended = [
+            block
+            for block in sorted(self.timeline, key=lambda b: float(b.entry.begin))
+            if float(block.end) <= time + TIME_TOLERANCE_S
+            or (
+                not block.is_fixed
+                and float(block.entry.begin) < time - TIME_TOLERANCE_S
+            )
+        ]
+        if not ended:
+            return None, self._start_attitude(self._origin, time)
+        attitude = ended[-1].attitude_out
+        slewed_to = next(
+            (block for block in reversed(ended) if not block.follows), None
+        )
+        if slewed_to is not None and slewed_to.attitude_out != attitude:
+            slewed_to = None
+        return slewed_to, attitude
+
+    def _dump_away_from_quiet(
+        self, placement: tuple[float, str] | None, capacity: float | None
+    ) -> tuple[float, str] | None:
+        """``placement``, the place found for a dump, or another place
+        where the dump would fire at the pointing of a target whose
+        category takes no thruster dump there
+        (``ObservationCategory.thruster_dumps_at_pointing``).
+
+        The attitude tested is the one the dump would hold: that of the
+        block the spacecraft was last slewed to before the dump begins, or
+        the attitude the plan starts from. Where it is such a pointing,
+        the forecast along the timeline is followed to the first block
+        after it that leaves the spacecraft at another attitude. The
+        timeline holds the waits before that block, such as the wait for a
+        time with no antenna repoint before an observation that takes
+        none, so the forecast covers them. The dump goes, in this order of
+        preference:
+
+        * after that block, where the capacity is not reached before the
+          dump would end there;
+        * before that block, at the attitude of that block, where that
+          block is an observation and the capacity is not reached before
+          the dump would end;
+        * before the slew to the first of the observations that keep the
+          spacecraft at the pointing, where the wheels unloaded there stay
+          within the capacity until a dump can next be taken;
+        * where ``placement`` put it, logged as taken at the pointing,
+          where none of these keeps the wheels within the capacity.
+
+        With nothing later on the timeline that leaves the pointing and the
+        capacity not reached, the dump is left to the next plan."""
+        if placement is None:
+            return None
+        begin, where = placement
+        self._firing_away.pop(begin, None)
+        at = self._quiet_pointing(*self._held_at(begin))
+        if at is None:
+            return placement
+        dump = self.config.spacecraft_bus.attitude_control.stored_momentum.thruster_dump
+        assert dump is not None and self._momentum is not None
+        duration = dump.duration_seconds
+        rule = f"the pointing of {at}, whose category takes no thruster dump there"
+        blocks = sorted(self.timeline, key=lambda b: float(b.entry.begin))
+        at_capacity = (
+            self._next_momentum_crossing(capacity, demand=True)
+            if capacity is not None
+            else None
+        )
+        # When the last block that keeps the spacecraft at the pointing ends.
+        leaves = begin
+        away: _Block | None = None
+        for block in blocks:
+            if float(block.end) <= begin or block.follows:
+                continue
+            if self._quiet_pointing(block, block.attitude_out) is None:
+                away = block
+                break
+            leaves = max(leaves, self.ctx.ceil_step(float(block.end)))
+        until = leaves
+        if away is not None:
+            name = away.entry.name or str(away.entry.obsid)
+            after = self.ctx.ceil_step(float(away.end))
+            if at_capacity is None or at_capacity > after + duration:
+                return after, f"after {name}, away from {rule}"
+            # The slew the block is reached by is flown before the firing.
+            fired = leaves + (float(away.ready) - float(away.entry.begin)) + duration
+            until = fired
+            if not away.is_fixed and at_capacity > fired:
+                self._firing_away[leaves] = away.attitude_in
+                return leaves, f"at the attitude of {name}, away from {rule}"
+        elif at_capacity is None:
+            self._log(
+                begin,
+                f"A thruster dump is called for at {rule}, and nothing planned "
+                "later leaves it; the dump is left to the next plan",
+            )
+            return self.ctx.uend, where
+        assert capacity is not None
+        earlier = self._dump_before_quiet(begin, until, capacity)
+        if earlier is not None:
+            first, obsid = earlier
+            return (
+                first,
+                f"before the slew to observation {obsid}: the capacity would be "
+                f"reached before a dump can be taken away from {rule}",
+            )
+        return begin, f"{where}, at {rule}: no earlier dump keeps within the capacity"
+
+    def _move_dump_from_quiet(self, capacity: float | None) -> float | None:
+        """Move the first reserved dump that the plan as built leaves at a
+        pointing that takes no dump, and return the time to plan on from;
+        None where no dump is moved.
+
+        A dump is placed against the plan it was called for in. The plan
+        built with the dump reserved can differ before it, for one where a
+        planner leaves out the first part of an observation the dump was
+        to split, and the dump then holds the attitude of whatever that
+        plan has before it. Such a dump is placed again against the plan
+        as built (see :meth:`_dump_away_from_quiet`), and the dumps after
+        it are found again."""
+        if not self._quiet_targets():
+            return None
+        for index, dump in enumerate(self.dumps):
+            begin = dump.begin
+            if (
+                dump.attitude.fixed_pointing is not None
+                or begin in self._fired_at_quiet
+                or self._quiet_pointing(*self._held_at(begin)) is None
+            ):
+                continue
+            assert dump.obsid is not None
+            placed = self._dump_away_from_quiet(
+                (begin, "where it was placed"), capacity
+            )
+            assert placed is not None
+            if placed[0] == begin and begin not in self._firing_away:
+                self._fired_at_quiet.add(begin)
+                self._log(begin, f"Thruster dump taken {placed[1]}", dump.obsid)
+                continue
+            self.dumps = self.dumps[:index]
+            later = self._dump_activity(placed[0], dump.obsid)
+            if later is not None and later.end <= self.ctx.uend:
+                self.dumps.append(later)
+            self._log(
+                begin,
+                f"The plan leaves the dump reserved at {unixtime2date(begin)} at "
+                f"a pointing that takes none; it is reserved {placed[1]}",
+                dump.obsid,
+            )
+            return min(begin, placed[0])
+        return None
+
+    def _dump_before_quiet(
+        self, begin: float, until: float, capacity: float
+    ) -> tuple[float, int] | None:
+        """When a dump goes before the observations that keep the
+        spacecraft at a pointing that takes no dump at ``begin``, and the
+        obsid of the first of them; None where no such dump keeps the
+        wheels within ``capacity`` until ``until``, or the spacecraft has
+        been at the pointing since the plan started."""
+        assert self._momentum is not None
+        ended = [
+            block
+            for block in sorted(self.timeline, key=lambda b: float(b.entry.begin))
+            if float(block.end) <= begin + TIME_TOLERANCE_S and not block.follows
+        ]
+        first: _Block | None = None
+        while ended:
+            first = ended.pop()
+            before = self._held_at(float(first.entry.begin))
+            if self._quiet_pointing(*before) is None:
+                break
+        else:
+            return None
+        start = self.ctx.floor_step(float(first.entry.begin))
+        if first.is_fixed or start < self.ctx.ustart or self._unloaded_before(first):
+            return None
+        full = self._momentum.first_crossing(
+            self.timeline,
+            capacity,
+            after=start,
+            reset_at=[*self._forecast_resets, start],
+            demand=True,
+        )
+        if full is not None and full <= until:
+            return None
+        return start, int(first.entry.obsid)
 
     def _dump_around_fixed(
         self, crossing: float, capacity: float | None, duration: float
@@ -5215,6 +5510,8 @@ class PriorityScheduler:
         """
         self._successor_blocked = False
         target = request.pointing
+        if succ is not None and self._dump_would_fire_at(target, succ):
+            return None
         timing = self.ctx.timing_for(int(target.obsid))
         ss_min = request.remaining if request.whole else request.minimum_snapshot
         budget_left = request.budget_left
@@ -5516,6 +5813,22 @@ class PriorityScheduler:
                     return None
             start += self.ctx.step_size
         return None
+
+    def _dump_would_fire_at(self, target: Pointing, succ: _Block) -> bool:
+        """Whether ``succ`` is a dump the planner called for that holds the
+        attitude it finds, and an observation of ``target`` placed before
+        it would leave the spacecraft at a pointing that takes no thruster
+        dump (see :meth:`_quiet_pointing`)."""
+        if not (succ.follows and succ.entry.desaturation):
+            return False
+        if not any(dump.obsid == succ.entry.obsid for dump in self.dumps):
+            return False
+        quiet = self._quiet_targets()
+        if not quiet:
+            return False
+        if any(int(t.obsid) == int(target.obsid) for t in quiet):
+            return True
+        return self._quiet_pointing(None, target.target_body_attitude()) is not None
 
     @staticmethod
     def _minimum_sequence_end(

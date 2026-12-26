@@ -1357,9 +1357,9 @@ rejected on a group that is not consecutive.
 
 A member whose observation category has ``thruster_dumps_at_pointing`` set to
 false takes no dump at its pointing, including a dump at the capacity that an
-earlier dump can prevent. Dispatch then takes that dump before the slew to the
-pointing, where necessary before an earlier member of the group at the same
-pointing (see :doc:`momentum`, Dispatch).
+earlier dump can prevent. Dispatch and the planners then take that dump before
+the slew to the pointing, where necessary before an earlier member of the group
+at the same pointing (see :doc:`momentum`, Dispatch and Planners).
 
 The group ends early at a member that can no longer be observed. The members after
 it are then not observed, because they follow it in the order. Members that are not

@@ -44,15 +44,18 @@ def dump_config(
     level: float = LEVEL,
     interruptible: bool = True,
     cleanup: float = 0.0,
+    categories: list[ObservationCategory] | None = None,
     **dump: bool,
 ) -> MissionConfig:
     """An open sky and wheels that fill at a fixed rate, reaching ``level``
     of their capacity ``INTERVAL`` after a dump. Every target is of one
-    category, with ``cleanup`` seconds after each collection."""
+    category, with ``cleanup`` seconds after each collection, unless
+    ``categories`` are given."""
     config = make_config(
         hours,
         open_sky=True,
-        categories=[
+        categories=categories
+        or [
             ObservationCategory(
                 name="Science",
                 obsid_min=1,

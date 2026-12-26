@@ -615,8 +615,8 @@ nothing else to observe until the wheels are full. The setting does not change
 where a dump with a fixed firing attitude is taken, and it does not apply to the
 ``momentum_dump`` steps of an observation sequence or to a scheduled desaturation
 activity. With ``enforce_capacity`` on, observations are admitted by the capacity
-enforcement and the look-ahead is not made. The setting is for dispatch, and
-``create_ditl`` raises an error for a planned or rolling run with such a category.
+enforcement and the look-ahead is not made. The planners apply the setting from
+their own forecast (see `Planners`_).
 
 At the capacity
 ^^^^^^^^^^^^^^^
@@ -693,9 +693,9 @@ under way in a plan from the start of its first observation to the end of its
 last, and from the start of the plan where the group collected science before the
 plan was made, as in a replan of a rolling run that falls inside the group. Where
 the planning level is reached while the group is under way, the planner places
-the dump as follows. The forecast it uses is the plan's own, so it covers the
-members the group still has to observe together with the slews and waits between
-them.
+the dump by the first of the rules below that applies. The forecast it uses is
+the plan's own, so it covers the members the group still has to observe together
+with the slews and waits between them.
 
 * Where the group has not begun, the planner forecasts the plan again with the
   wheels unloaded where the group's first observation begins. If that forecast
@@ -705,8 +705,8 @@ them.
   capacity is not reached before the dump would end there.
 * Where the capacity would be reached by then and the group has not begun, the
   dump goes before the first observation if the group then stays within the
-  capacity. The planning level is then reached inside the group, and the dump that
-  calls for goes after the last observation.
+  capacity. The planning level is then reached inside the group, and the dump
+  called for there goes after the last observation.
 * Where the group has begun, or does not fit within the capacity from unloaded
   wheels, the dump goes between two members: before the member in which the
   capacity would be reached, or after the last member that ends before the
@@ -715,6 +715,58 @@ them.
 
 ``before_observation`` and ``inside_interruptible`` do not apply to the
 observations of such a group.
+
+An observation category with ``thruster_dumps_at_pointing`` set to false takes no
+thruster dump at the pointing of its observations, as in dispatch. The planner
+applies it to a dump that holds the attitude the spacecraft has, which is the
+default ``thruster_dump.attitude``. Once the planner has found a place for a dump
+as described above, it tests the attitude the dump would hold there: the attitude
+of the plan entry the spacecraft was last slewed to before the dump begins, or the
+attitude the plan starts from. The spacecraft is at a target's pointing after a
+plain observation of the target, including one that a visit window points
+elsewhere than the request (``VisitWindow.ra``), for as long as it stays there
+before the next slew. It is also at the pointing while the boresight, or the
+coordinates of the observation whose attitude it holds, are within 0.001° of the
+target's coordinates, of one of its visit windows, or of the attitude the target
+is observed at with an instrument mounted off the boresight. A replan of a
+rolling run that starts at such a pointing is covered by the test on the attitude
+the plan starts from.
+
+Where the dump would fire at such a pointing, the planner follows its forecast
+along the plan to the first later entry that leaves the spacecraft at another
+attitude. The plan holds every wait before that entry, such as the wait for a
+time with no antenna repoint before an observation whose category forbids
+repoints, so the forecast covers those waits. The dump is then placed by the
+first of these rules that applies:
+
+* The dump goes after that entry, where the capacity is not reached before the
+  dump would end there.
+* The dump goes before that entry and fires at that entry's attitude, where the
+  entry is an observation and the capacity is not reached before the dump would
+  end. The spacecraft slews from the pointing to that attitude and fires there
+  before the observation begins.
+* The dump goes before the slew to the first of the observations that keep the
+  spacecraft at the pointing, where the wheels unloaded there stay within the
+  capacity until a dump can next be taken. This is the case of a consecutive
+  group whose second member is at the pointing of its first and would reach the
+  capacity: the dump goes before the first member.
+* Otherwise the dump stays where it was placed, and the log entry of the dump
+  names the target whose pointing it is taken at.
+
+Where nothing later in the plan leaves the pointing and the capacity is not
+reached, no dump is reserved, and the log says that the dump is left to the next
+plan. The planner places no observation at such a pointing directly before a
+reserved dump that holds the attitude it finds, so a search that moves
+observations cannot bring a dump to the pointing. A plan built with a dump
+reserved can still differ before the dump from the plan the dump was placed in,
+for example where a planner leaves out the first part of an observation that the
+dump was to split. The planner therefore tests every reserved dump again against
+each plan it builds, and places a dump that the plan leaves at such a pointing
+again by the rules above. ``inside_interruptible`` splits no observation at such
+a pointing. The setting does not apply to a dump with a
+fixed firing attitude, to the ``momentum_dump`` steps of an observation sequence,
+to a scheduled desaturation activity, or to the dump that the planner reserves
+before an observation whose slew would reach the capacity (see `Slews`_).
 
 Where the planning level is reached outside any observation, the dump goes at
 that time. If that time falls inside a scheduled activity or a tracked ground

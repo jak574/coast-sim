@@ -2744,11 +2744,11 @@ Each :class:`~conops.config.ObservationCategory` also has:
   `Science in eclipse`_)
 * ``interruptible`` (bool, default ``True``): Whether a Target of Opportunity may cut
   short the category's observations (see :doc:`target_of_opportunity`)
-* ``thruster_dumps_at_pointing`` (bool, default ``True``): Whether dispatch may
-  take a thruster dump while the spacecraft is at the pointing of one of the
+* ``thruster_dumps_at_pointing`` (bool, default ``True``): Whether a thruster
+  dump may be taken while the spacecraft is at the pointing of one of the
   category's observations. With ``False``, a dump that the capacity would force
-  there is taken before the slew to that pointing. The setting is applied in
-  dispatch mode only (see :doc:`momentum`)
+  there is taken before the slew to that pointing. Dispatch and the planners both
+  apply the setting (see :doc:`momentum`)
 * ``slew_instrument_modes`` (mapping of instrument name to mode name, default empty):
   The mode each named instrument is in during the slew into one of the category's
   observations. An instrument that is not named is in its mode called
