@@ -9,6 +9,7 @@ from conops.config import (
     MissionConfig,
     ObservationCategories,
     ObservationCategory,
+    ObservationTiming,
     SchedulerMode,
     StoredMomentumConfig,
     ThrusterDumpConfig,
@@ -150,6 +151,68 @@ def test_both_settings_place_a_dump_before_a_fitting_observation_only() -> None:
     rest = names[3:]
     assert rest.count("3") >= 2
     assert rest[rest.index("3") + 1] == "dump"
+
+
+def _run_with_cleanup(snapshot_min: float) -> QueueDITL:
+    """Dispatch over one interruptible target of 7200 s that takes a dump
+    inside it, with a planning level of 0.9 of the capacity reached an hour
+    from empty wheels and 600 s of cleanup after collection. From the level,
+    the momentum built up through the cleanup and the 120 s firing of a dump
+    would pass the capacity."""
+    config = _config()
+    config.constraint.earth_constraint = None
+    config.spacecraft_bus.attitude_control.stored_momentum = StoredMomentumConfig(
+        linear_buildup_rate_n_m=0.9 * CAPACITY / INTERVAL,
+        capacity_n_m_s=CAPACITY,
+        planning_level=0.9,
+        thruster_dump=ThrusterDumpConfig(
+            duration_seconds=120.0, inside_interruptible=True
+        ),
+    )
+    config.observation_categories = ObservationCategories(
+        categories=[
+            ObservationCategory(
+                name="Science",
+                obsid_min=1,
+                obsid_max=100,
+                observation_timing=ObservationTiming(cleanup_seconds=600.0),
+            )
+        ]
+    )
+    target = Pointing(
+        config=config,
+        obsid=1,
+        name="Target 1",
+        ra=80.0,
+        dec=-20.0,
+        merit=999.0,
+        ss_min=snapshot_min,
+        ss_max=7200.0,
+    )
+    target.exptime = 7200.0
+    ditl = create_ditl(config, [target], BEGIN, END)
+    assert isinstance(ditl, QueueDITL)
+    ditl.step_size = STEP
+    assert ditl.calc()
+    return ditl
+
+
+def test_an_observation_ends_early_where_a_dump_inside_it_would_fire_too_late() -> None:
+    """The observation ends where the level is reached, with its cleanup
+    paid by then, so the dump fires at the level and the capacity holds."""
+    ditl = _run_with_cleanup(snapshot_min=600.0)
+    timeline = _timeline(ditl)
+    assert [name for name, _, _ in timeline[:3]] == ["1", "dump", "1"]
+    assert timeline[1][1] == pytest.approx(INTERVAL, abs=3 * STEP)
+    assert _norm(ditl).max() < CAPACITY
+
+
+def test_a_snapshot_is_held_out_where_a_dump_inside_it_would_fire_too_late() -> None:
+    """The minimum snapshot ends past the level, too late for the dump that
+    follows it to fire within the capacity, so the target is not observed."""
+    ditl = _run_with_cleanup(snapshot_min=3600.0)
+    assert all(entry.desaturation for entry in ditl.plan)
+    assert _norm(ditl).max() < CAPACITY
 
 
 @pytest.mark.parametrize("mode", [SchedulerMode.PLANNED, SchedulerMode.ROLLING])

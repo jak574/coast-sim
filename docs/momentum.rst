@@ -494,11 +494,19 @@ paid, and the dump is held. At the first selection after the dump, dispatch
 offers only the interrupted target, so that target is observed again for the
 exposure it has left where it can still be admitted. Where it cannot, the
 selection is made among all targets. Each part of the observation is a plan entry
-of its own. With this setting on, an interruptible observation whose forecast
-reaches the capacity is not shortened to end at the planning level, because the
-dump is taken inside it when the level is reached. An observation of a category
-that is not interruptible is handled as it is without the setting, and the dump
-follows it.
+of its own. The wheels are unloaded only when the dump's firing ends, so before
+dispatch begins such an observation it forecasts the stored momentum from the
+time the level is reached to the end of the cleanup and handoff budget and of
+the firing that follows it. Where that forecast stays under the capacity, the
+observation is not shortened and the dump is taken inside it when the level is
+reached. Where the forecast reaches the capacity, the observation is shortened to
+end at the planning level, with its cleanup and handoff paid by then, and the
+dump follows it. A minimum snapshot can end later than the planning level; where
+the dump that follows it would then fire too late to stay under the capacity, the
+dump is taken first if the snapshot and the dump after it fit from emptied
+wheels, and the target is held out of the selection if they do not. An
+observation of a category that is not interruptible is handled as it is without
+the setting, and the dump follows it.
 
 Both settings apply to dispatch only. ``create_ditl`` raises an error for a
 planned or rolling run that sets either of them, because the planners place their
