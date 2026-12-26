@@ -224,6 +224,41 @@ class TestDispatch:
         queued = next(t for t in ditl.queue.targets if int(t.obsid) == 900)
         assert queued.done and len(queued.visits_done) == 1
 
+    def test_a_visit_cut_within_a_step_of_its_end_keeps_the_other_windows(
+        self,
+    ) -> None:
+        """A target of opportunity cuts the visit less than a step before
+        its end, and the run ends before the visit is taken again. The
+        report counts the visit as complete within its tolerance of one
+        step, while dispatch has no whole visit, so the windows left are
+        reported as missed."""
+        config = _config(HOURS)
+        end = BEGIN + timedelta(minutes=95)
+        ditl = create_ditl(config, [_either(config), *_fillers(config)], BEGIN, end)
+        assert isinstance(ditl, QueueDITL)
+        ditl.step_size = STEP
+        ditl.submit_too(
+            obsid=30001,
+            ra=PATCH[0][0] + 2.0,
+            dec=PATCH[0][1],
+            merit=1000.0,
+            exptime=25 * MIN,
+            name="Urgent",
+            submit_time=STARTS[0] + 12 * MIN,
+        )
+        assert ditl.calc()
+        visits = _visits(ditl)
+        assert len(visits) == 1
+        assert VISIT * MIN - STEP < visits[0].exposure < VISIT * MIN
+        queued = next(t for t in ditl.queue.targets if int(t.obsid) == 900)
+        assert not queued.done and queued.visits_done == frozenset()
+        rows = [r for r in ditl.visit_table() if r.obsid == 900]
+        assert [(r.visit, r.status) for r in rows] == [
+            (0, "complete"),
+            (1, "missed"),
+            (2, "missed"),
+        ]
+
     def test_no_window_met_reports_each_as_missed(self) -> None:
         config = _config(HOURS)
         windows = visit_windows([T0 - 3 * HOUR, T0 - 2 * HOUR], 10 * MIN)
