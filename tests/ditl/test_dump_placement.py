@@ -18,6 +18,7 @@ from conops.config import (
 )
 from conops.ditl import QueueDITL, create_ditl
 from conops.targets import Pointing
+from conops.targets.sequence import ObservationSequence, SequenceStep
 
 from .test_momentum_dumps import BEGIN, END, STEP, _config
 
@@ -322,6 +323,59 @@ def test_no_dump_goes_between_two_snapshots_of_one_target() -> None:
     ditl, _ = _run([(1, 1200.0), (2, 600.0)], snapshot=600.0, before_every_slew=True)
     names = [name for name, _, _ in _timeline(ditl)]
     assert names[:5] == ["dump", "1", "1", "dump", "2"]
+
+
+def test_a_visit_that_ends_in_a_dump_step_gets_no_dump_after_it() -> None:
+    """The last step of the visit is a momentum dump, which unloads the
+    wheels as a dump activity does, so the slew to the next target follows
+    it without another dump."""
+    config = _config()
+    config.constraint.earth_constraint = None
+    config.spacecraft_bus.attitude_control.stored_momentum = StoredMomentumConfig(
+        linear_buildup_rate_n_m=LEVEL * CAPACITY / INTERVAL,
+        capacity_n_m_s=CAPACITY,
+        planning_level=LEVEL,
+        thruster_dump=ThrusterDumpConfig(
+            duration_seconds=120.0, before_every_slew=True
+        ),
+    )
+    visit = Pointing(
+        config=config,
+        obsid=1,
+        name="Visit",
+        ra=80.0,
+        dec=-20.0,
+        merit=999.0,
+        sequence=ObservationSequence(
+            steps=[
+                SequenceStep(name="observe", duration_seconds=600),
+                SequenceStep(
+                    name="dump", duration_seconds=120, science=False, momentum_dump=True
+                ),
+            ]
+        ),
+        visits=1,
+    )
+    other = Pointing(
+        config=config,
+        obsid=2,
+        name="Target 2",
+        ra=80.0,
+        dec=-20.0,
+        merit=998.0,
+        ss_min=600.0,
+        ss_max=600.0,
+    )
+    other.exptime = 600.0
+    ditl = create_ditl(config, [visit, other], BEGIN, END)
+    assert isinstance(ditl, QueueDITL)
+    ditl.step_size = STEP
+    assert ditl.calc()
+    entries = [
+        "dump" if entry.desaturation else entry.step or str(entry.obsid)
+        for entry in ditl.plan
+    ]
+    assert entries[:4] == ["dump", "observe", "dump", "2"]
 
 
 def test_a_group_that_takes_no_dump_gets_none_before_its_slews() -> None:

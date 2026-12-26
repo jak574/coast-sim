@@ -515,7 +515,8 @@ slew to an observation of a target other than the one it observed last, whatever
 the wheels hold. The dump is held at the attitude ``thruster_dump.attitude``
 gives, and the observation is selected again when the dump has ended. No second
 dump is taken where one has already ended since the last slew to an observation,
-for example a dump called for at the planning level after the observation before.
+for example a dump called for at the planning level after the observation before,
+or a ``momentum_dump`` step that ends a visit of an observation sequence.
 A further snapshot of the target observed last gets no dump, and neither do the
 slews between the steps of a visit. A Target of Opportunity that interrupts an
 observation is slewed to without a dump. The dumps called for at the planning
