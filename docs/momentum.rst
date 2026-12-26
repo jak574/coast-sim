@@ -496,18 +496,27 @@ paid, and the dump is held. At the first selection after the dump, dispatch
 offers only the interrupted target, so that target is observed again for the
 exposure it has left where it can still be admitted. Where it cannot, the
 selection is made among all targets. Each part of the observation is a plan entry
-of its own. With this setting on, an interruptible observation whose forecast
-reaches the capacity is not shortened to end at the planning level, because the
-dump is taken inside it when the level is reached. An observation of a category
-that is not interruptible is handled as it is without the setting, and the dump
-follows it.
+of its own. The wheels are unloaded only when the dump's firing ends, so before
+dispatch begins such an observation it forecasts the stored momentum from the
+time the level is reached to the end of the cleanup and handoff budget and of
+the firing that follows it. Where that forecast stays under the capacity, the
+observation is not shortened and the dump is taken inside it when the level is
+reached. Where the forecast reaches the capacity, the observation is shortened to
+end at the planning level, with its cleanup and handoff paid by then, and the
+dump follows it. A minimum snapshot can end later than the planning level; where
+the dump that follows it would then fire too late to stay under the capacity, the
+dump is taken first if the snapshot and the dump after it fit from emptied
+wheels, and the target is held out of the selection if they do not. An
+observation of a category that is not interruptible is handled as it is without
+the setting, and the dump follows it.
 
 With ``thruster_dump.before_every_slew`` set, dispatch takes a dump before each
 slew to an observation of a target other than the one it observed last, whatever
 the wheels hold. The dump is held at the attitude ``thruster_dump.attitude``
 gives, and the observation is selected again when the dump has ended. No second
 dump is taken where one has already ended since the last slew to an observation,
-for example a dump called for at the planning level after the observation before.
+for example a dump called for at the planning level after the observation before,
+or a ``momentum_dump`` step that ends a visit of an observation sequence.
 A further snapshot of the target observed last gets no dump, and neither do the
 slews between the steps of a visit. A Target of Opportunity that interrupts an
 observation is slewed to without a dump. The dumps called for at the planning
@@ -539,6 +548,8 @@ under way. The capacity still
 applies inside the group: a forecast that would reach the capacity during one of
 its observations is handled as described above for any observation, and a dump
 at the capacity is taken when the capacity is reached (see `At the capacity`_).
+A dump that such a forecast puts before one of the group's observations fires
+before that observation and does not wait for the group's last one.
 The setting is for dispatch, and ``create_ditl`` raises an error for a planned or
 rolling run with such a group.
 

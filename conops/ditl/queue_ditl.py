@@ -325,6 +325,8 @@ class QueueDITL(DITLMixin, DITLStats):
         self._activity_started: float = 0.0
         self._activity_hold_begin: float = 0.0
         self._automatic_dumps: set[int] = set()
+        self._dumps_for_member: set[int] = set()
+        """Dumps a group's member needs before it begins: no group defers them."""
         # When safe mode was first on during the activity under way, and
         # whether it took the spacecraft from an attitude the activity asked for.
         self._activity_safe_mode: float | None = None
@@ -2201,6 +2203,7 @@ class QueueDITL(DITLMixin, DITLStats):
         fixed = activity.attitude.fixed_pointing
         if (
             activity.obsid in self._automatic_dumps
+            and activity.obsid not in self._dumps_for_member
             and not self.acs.in_safe_mode
             and self._group_deferring_dumps(utime) is not None
             and not self._wheels_at_capacity()
@@ -2816,6 +2819,15 @@ class QueueDITL(DITLMixin, DITLStats):
             # The group under way takes no dump inside: the one the level
             # calls for waits for the group's last observation.
             return True
+        state = self._momentum_forecast_state(attitude_at(begin))
+        # Whether a dump called for at the level begins inside the observation.
+        inside = (
+            not deferred
+            and at_level > collects
+            and not visit
+            and dump.inside_interruptible
+            and self.merit_model.category(ppt).interruptible
+        )
         if (
             not deferred
             and at_level > collects
@@ -2835,12 +2847,12 @@ class QueueDITL(DITLMixin, DITLStats):
                 f"Stored momentum would reach the planning level {level:.3f} N m s "
                 f"during {name}: thruster dump first"
             )
-        elif (
-            not deferred
-            and at_level > collects
-            and not visit
-            and dump.inside_interruptible
-            and self.merit_model.category(ppt).interruptible
+        elif inside and self._dump_fires_within_capacity(
+            begin,
+            min(end, at_level + self._ppt_timing(ppt).post_collection_seconds),
+            attitude_at,
+            state,
+            motions,
         ):
             # The dump begins inside the observation where the level is
             # reached, and the observation is taken up again after it.
@@ -2856,13 +2868,16 @@ class QueueDITL(DITLMixin, DITLStats):
                 )
             )
             reason = f"{reached} before {name} collects: thruster dump first"
-        elif norms.max() < capacity:
+        elif norms.max() < capacity and not inside:
             return True
         elif not visit:
             # The observation ends where the level is reached, with its minimum
             # snapshot collected: past the level, within the capacity, where
             # the level comes first. Too little within the capacity: from
-            # empty wheels if that gives the minimum, else not at all.
+            # empty wheels if that gives the minimum, else not at all. Where
+            # the dump would have begun inside the observation, the capacity
+            # has to hold until the dump that follows the shortened
+            # observation has fired as well.
             timing = self._ppt_timing(ppt)
             was_end = ppt.end
             floor_cut = (
@@ -2880,6 +2895,10 @@ class QueueDITL(DITLMixin, DITLStats):
                 ppt.set_collection_window(timing)
             cut = float(ppt.end)
             within = cut <= was_end and bool(norms[times <= cut].max() < capacity)
+            if inside:
+                within = within and self._dump_fires_within_capacity(
+                    begin, cut, attitude_at, state, motions
+                )
             if within:
                 self.log.log_event(
                     utime=utime,
@@ -2902,7 +2921,16 @@ class QueueDITL(DITLMixin, DITLStats):
             from_empty = self._forecast_momentum(
                 begin, cut, attitude_at, start_eci_n_m_s=None, slew=motions
             ).norms
-            if cut > was_end or (len(from_empty) and from_empty.max() >= capacity):
+            if (
+                cut > was_end
+                or (len(from_empty) and from_empty.max() >= capacity)
+                or (
+                    inside
+                    and not self._dump_fires_within_capacity(
+                        begin, cut, attitude_at, None, motions
+                    )
+                )
+            ):
                 self.log.log_event(
                     utime=utime,
                     event_type="MOMENTUM",
@@ -3002,7 +3030,37 @@ class QueueDITL(DITLMixin, DITLStats):
         self._ppt_unavailable = True
         # Activities are managed before the fetch at each step: due at the next.
         self._add_dump(utime + self.step_size)
+        called = self._dump_called_for()
+        if (
+            called is not None
+            and called.obsid is not None
+            and self._group_deferring_dumps(utime) is not None
+        ):
+            # The group's next member cannot begin without this dump.
+            self._dumps_for_member.add(called.obsid)
         return False
+
+    def _dump_fires_within_capacity(
+        self,
+        begin: float,
+        due: float,
+        attitude_at: Callable[[float], tuple[float, float, float]],
+        start_eci_n_m_s: npt.ArrayLike | None,
+        motions: Sequence[Slew],
+    ) -> bool:
+        """Whether the stored momentum forecast from ``begin`` stays under
+        the capacity until a dump due at ``due`` has fired. The wheels are
+        unloaded when the firing ends, so the momentum goes on building up
+        through the firing. The dump begins a step after it is due, and the
+        forecast holds the observation's attitude through the firing."""
+        stored = self.config.spacecraft_bus.attitude_control.stored_momentum
+        assert stored.thruster_dump is not None
+        assert stored.total_capacity_n_m_s is not None
+        fired = due + 2 * self.step_size + stored.thruster_dump.duration_seconds
+        norms = self._forecast_momentum(
+            begin, fired, attitude_at, start_eci_n_m_s=start_eci_n_m_s, slew=motions
+        ).norms
+        return bool(len(norms) == 0 or norms.max() < stored.total_capacity_n_m_s)
 
     def _momentum_forecast_begin(self, utime: float) -> float:
         """Where a forecast from the wheels as they are starts: the tracker's
@@ -3745,6 +3803,7 @@ class QueueDITL(DITLMixin, DITLStats):
             self._unload_stored_momentum(utime, run.parent.obsid)
             # The wheels are empty: nothing called for before the dump stands.
             self._dump_pending = False
+            self._slew_dump_taken = True
         last = run.index + 1 == len(run.sequence.steps)
         if not complete or (run.ending and not last):
             self._cut_sequence(utime)
