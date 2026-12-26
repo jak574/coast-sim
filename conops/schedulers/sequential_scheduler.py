@@ -4,9 +4,10 @@
 point, observes the first target in list order whose attitude stays clear of
 constraints long enough. It is simple and quick, and list order acts as
 priority. It is myopic: it never looks ahead or back, observes each target at
-most once, and stops at the first time nothing fits. It does not reserve
-ground passes or model slews and observation timing the way
-:class:`~conops.ditl.DITL` executes them.
+most once, and stops at the first time nothing fits. Each slew is timed by
+the model :class:`~conops.ditl.DITL` flies it with. It does not reserve
+ground passes or model observation timing the way
+:class:`~conops.ditl.DITL` executes it.
 """
 
 import bisect
@@ -24,6 +25,7 @@ from ..simulation.roll import optimum_body_roll, optimum_instrument_roll
 from ..simulation.saa import SAA
 from ..targets import MovingPointing, Plan, PlanEntry
 from ..targets.plan_entry import observing_constraint_of
+from .context import SchedulingContext
 
 Attitude = tuple[float, float, float]
 
@@ -109,6 +111,8 @@ class SequentialScheduler:
         self.unplaced: list[PlanEntry] = []
         """Targets left with exposure unplanned."""
         self.plan = Plan()
+        self._ctx: SchedulingContext | None = None
+        """The slew model, made when the first slew is timed."""
 
     # ── Public API ────────────────────────────────────────────────────────
 
@@ -218,7 +222,7 @@ class SequentialScheduler:
             if target.obsid in self.scheduled:
                 continue
             roll, attitude = self._point(target, utime)
-            slewtime = self._slewtime(target, utime)
+            slewtime = self._slewtime(target, utime, attitude)
             if self._before_group_start(target, utime + slewtime):
                 continue
             assert target.exptime is not None
@@ -301,22 +305,20 @@ class SequentialScheduler:
         target.spacecraft_attitude = attitude if mounted else None
         return roll, attitude
 
-    def _slewtime(self, target: PlanEntry, utime: float | None = None) -> float:
-        """Return the slew time into ``target`` from the previous observation."""
+    def _slewtime(self, target: PlanEntry, utime: float, attitude: Attitude) -> float:
+        """Return the time of the slew into ``target`` at ``attitude`` from
+        the previous observation, begun at ``utime``, as
+        :class:`~conops.simulation.Slew` times it, settle included."""
         if len(self.plan) == 0:
             return FIRST_SLEW_SECONDS
         last = self.plan[-1]
         last_attitude = last.spacecraft_attitude or (last.ra, last.dec, last.roll)
-        table = getattr(
-            self.config.spacecraft_bus.attitude_control, "thermal_settling", None
-        )
-        estimate = (
-            target.calc_slewtime(*last_attitude, utime=utime)
-            if isinstance(table, list) and table
-            else target.calc_slewtime(*last_attitude)
-        )
-        if estimate is not None:
-            target.slewtime = estimate
+        if self._ctx is None:
+            self._ctx = SchedulingContext(self.config, self.begin, self.end)
+        slew = self._ctx.slew(last_attitude, attitude, utime, obsid=int(target.obsid))
+        target.slewtime = int(slew.slewtime)
+        target.slewdist = float(slew.slewdist)
+        target.great_circle_deg = slew.great_circle_deg
         return target.slewtime
 
     def _clear_seconds(

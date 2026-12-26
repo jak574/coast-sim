@@ -2214,6 +2214,45 @@ from the battery the committed activities, charges included, leave by the time t
 plan takes over. CP-SAT has the battery in its model (see `Optimizing plans with
 CP-SAT`_).
 
+The queue and sequential schedulers
+-----------------------------------
+
+:class:`~conops.schedulers.QueueScheduler` builds a plan by asking a target queue
+(:class:`~conops.targets.TargetQueue`) for one target after another without
+simulating the spacecraft, and :class:`~conops.schedulers.SequentialScheduler` takes
+the first target in list order that fits at each time. Neither can be selected in the
+``scheduler`` section of a configuration, so both are constructed directly.
+
+Both time each slew with the slew model the planners use
+(:class:`~conops.schedulers.context.SchedulingContext`), from the attitude of the
+previous entry and at the time the slew begins. The planned time is therefore the
+time of the slew that :class:`~conops.ditl.ditl.DITL` flies. It includes both legs of
+a ``SUN_LINE_TWO_LEG`` slew, the blend at the waypoint when
+``stop_at_slew_waypoint`` is False, a change of roll with no change of pointing, and
+the settle. The first slew of a ``SequentialScheduler`` plan is still a fixed 180 s,
+because that plan has no starting attitude, and a ``QueueScheduler`` plan starts from
+the attitude (0, 0, 0).
+
+Several of the queue's rules depend on what has been observed and when, which
+dispatch reports to the queue during a run. ``QueueScheduler`` keeps the same record
+while it builds the plan:
+
+* It subtracts the collection of each entry from the target's exposure. A target with
+  at least its minimum snapshot left is offered again, so a long request is planned as
+  several snapshots, and a request with ``observe_after`` is planned once the requests
+  it follows have used their exposure.
+* It reports the end of each entry's collection to the queue, so a request with
+  ``wait_after`` on a request or a category is held until the wait has passed. This
+  scheduler places no scheduled activities, so a wait after an activity never applies.
+* When the queue selects nothing, it moves to the next dispatch step and asks again
+  for as long as a target with exposure left can still be selected. A request whose
+  window opens later, or whose wait has not passed, is planned when it can be
+  selected.
+* A request with ``collect_at_opening`` is selected on the last step from which its
+  slew and setup end by the opening, and the ``collection_begin`` of its entry is the
+  opening. The observation before it ends when the slew from its own attitude to the
+  request has to begin (see `Timed requests in dispatch`_).
+
 Limitations
 -----------
 
