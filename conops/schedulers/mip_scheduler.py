@@ -569,6 +569,39 @@ class SelectionProgram:
                 stays.append(Stay(k, a, lasts, lead, float(seconds)))
         return stays
 
+    def _fitted(self, k: int, steps: int) -> tuple[int, float]:
+        """The longest stay at the task that fits ``steps`` steps, as the
+        steps it lasts and the science it collects: the snapshots it is cut
+        into, with the time between one snapshot and the next at the same
+        target taken out. Zero of both where no snapshot fits."""
+        network = self.network
+        step, gain = network.step, float(network.yields[k])
+        # A snapshot begins on a step, after the one before it has ended.
+        between = max(1, int(np.ceil(network.slews[k, k] / step - _EPSILON)))
+        longest = float(network.longest[k])
+        pieces, seconds = 1, steps * step * gain
+        while longest > 0 and seconds > pieces * longest + _EPSILON:
+            seconds = max(pieces * longest, (steps - pieces * between) * step * gain)
+            pieces += 1
+        seconds = min(seconds, float(network.cap[k]))
+        if seconds < network.shortest[k] - _EPSILON:
+            return 0, 0.0
+        asked = Visit(network.obsids[k], seconds, 0.0, network.visits[k])
+        snapshots = network.snapshots(asked)
+        seconds = float(sum(snapshots))
+        lasts = int(np.ceil(seconds / gain / step - _EPSILON))
+        return min(steps, lasts + (len(snapshots) - 1) * between), seconds
+
+    def _divisible(self, k: int) -> bool:
+        """Whether the task's exposure may be collected in stays of any
+        length from its shortest snapshot: not one visit or one sequence to
+        a stay."""
+        network = self.network
+        return bool(
+            network.cap[k] >= network.limits[k] - _EPSILON
+            and network.occupancy[k] <= network.shortest[k] + _EPSILON
+        )
+
     def _slots_of(self, stay: Stay) -> range:
         """The slots a stay takes: those of its science, to the nearest
         slot, and those of its slew before them."""
@@ -959,6 +992,68 @@ class SelectionProgram:
             placed.append((stay, begins - slew, begins))
             at, previous = begins + stay.steps, stay.task
         return placed
+
+    def lengthened(self, order: Sequence[Stay]) -> list[Stay]:
+        """``order``, a selection in the order of its times, with each stay
+        as long as its place allows.
+
+        The program offers a stay at set lengths and gives each one whole
+        slots. A stay it selects can therefore end before the task stops
+        being visible, before the slew to the next placed block has to
+        start, or before the slew to the next stay of another task has to
+        start, where the program put that stay. Here a stay runs on to the
+        first of those times. Stays of one task that follow one another in
+        one stretch the task is visible for become one stay from the first
+        of them, since the slots the program gave them can overlap.
+
+        A stay is given no more science than fits its time in snapshots
+        (see :meth:`_fitted`), and no more than was selected for it plus
+        what its task, and each time budget the task counts against, has
+        left once the whole selection is counted. A sequence, and a stay
+        that is one visit, keep their lengths."""
+        network = self.network
+        step, steps = network.step, network.steps
+        left = network.limits.astype(np.float64)
+        pools = network.pool_limits.astype(np.float64)
+        for stay in order:
+            left[stay.task] -= stay.seconds
+            pools -= network.pools[:, stay.task] * stay.seconds
+        longer: list[Stay] = []
+        n = 0
+        while n < len(order):
+            first = order[n]
+            k = first.task
+            # The stays of the task up to the end of the stretch.
+            reach = first.begins + int(self.run[first.begins, k])
+            m = n + 1
+            while (
+                m < len(order)
+                and order[m].task == k
+                and order[m].begins < reach
+                and self._divisible(k)
+            ):
+                m += 1
+            selected = float(sum(stay.seconds for stay in order[n:m]))
+            closes = steps
+            if m < len(order):
+                slew = network.slews[k, order[m].task]
+                closes = order[m].begins - int(np.ceil(slew / step - _EPSILON))
+            room = min(reach, closes) - first.begins
+            counted = network.pools[:, k] > 0
+            spare = max(0.0, min([float(left[k]), *pools[counted].tolist()]))
+            seconds = min(self._fitted(k, room)[1], selected + spare)
+            if not self._divisible(k) or (
+                m == n + 1 and seconds <= selected + _EPSILON
+            ):
+                longer += order[n:m]
+            else:
+                fresh = min(spare, max(0.0, seconds - selected))
+                left[k] -= fresh
+                pools -= network.pools[:, k] * fresh
+                lasts = int(np.ceil(seconds / network.yields[k] / step - _EPSILON))
+                longer.append(first._replace(steps=lasts, seconds=float(seconds)))
+            n = m
+        return longer
 
     def slew_seconds(self, order: Sequence[Stay]) -> float:
         """Seconds of slew between the stays of ``order``."""

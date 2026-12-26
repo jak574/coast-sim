@@ -4,8 +4,10 @@
 (:class:`~conops.schedulers.bound.TimeNetwork`), solves the time-indexed
 selection program over it
 (:class:`~conops.schedulers.mip_scheduler.SelectionProgram`) and decodes what
-the solver selected with the planner's exact placement rules. The decoded
-plan is the plan.
+the solver selected with the planner's exact placement rules: as the program
+timed it, and with each stay lengthened to the time its place allows
+(``SelectionProgram.lengthened``). The decoded plan that scores highest is
+the plan.
 
 A consecutive group with no window of its own is first given a start by a
 program of the horizon that holds the group as one run it may place from any
@@ -445,6 +447,13 @@ class MipOnlyScheduler(GroupChoices, LocalSearchScheduler):
                 # Where the program put each stay, and packed from the start.
                 held = [(stay, stay.begins - stay.lead, stay.begins) for stay in stays]
                 candidates += [(stays, held), (stays, None)]
+                # The same stays, each as long as its place allows.
+                longer = program.lengthened(stays)
+                if longer != stays:
+                    held = [
+                        (stay, stay.begins - stay.lead, stay.begins) for stay in longer
+                    ]
+                    candidates += [(longer, held), (longer, None)]
                 if self.reorder_iterations:
                     shorter = program.reordered(stays, self.reorder_iterations)
                     if shorter != stays:
