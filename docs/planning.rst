@@ -798,7 +798,8 @@ falls inside it, although the activity could have been taken beside it. With
 Dispatch then ends no observation for the activity and passes none over. The
 activity is taken beside observations from ``parallel_lead_seconds`` before its
 start until the time its block would have ended at the latest, which is its
-start plus ``slide_seconds`` plus its duration. The part not taken by then is
+start plus ``slide_seconds`` plus its duration. A stretch under way at that
+time ends there, even inside a simulation step. The part not taken by then is
 left undone and puts no data on the recorder; ``untaken_activities`` on a
 dispatch run lists what was left of each such activity, and the log has an entry
 for it. A rolling planned run takes a parallel-only activity beside the
@@ -829,6 +830,8 @@ collection begins, and ``"dump"`` is the time a thruster dump activity fires.
 Dispatch takes the activity in those times under the same conditions as beside an
 observation: from ``parallel_lead_seconds`` before its start, and only where the
 slew, the setup or the dump does not put ``for_instrument`` in an observing mode.
+A stretch begins in the simulation step in which the slew or the dump begins, so
+a slew shorter than a step is used as well.
 For the time taken, ``for_instrument`` is in the activity's mode in place of the
 mode it would have had (see ``slew_instrument_modes`` for the modes during a
 slew), the payload draws that mode's power, and the activity's share of its data
@@ -1489,7 +1492,9 @@ for this reason, with the request each one waits for.
 
 While the follower is held, dispatch keeps no time for it in the look-ahead for
 timed requests (see `Timed requests in dispatch`_), and a Target of Opportunity that
-follows an unobserved request does not interrupt the observation under way. The
+follows an unobserved request does not interrupt the observation under way. A
+consecutive group with no window of its own, which otherwise waits for a request
+whose window would close while the group runs, does not wait for a held follower. The
 follower's own ``earliest_start``, ``deadline`` and visit windows apply as usual, so
 a follower whose deadline passes while it waits is not observed.
 
@@ -2099,8 +2104,14 @@ Where dispatch may take a thruster dump before an observation
 (``thruster_dump.before_observation`` or ``before_every_slew``, see :doc:`momentum`),
 the time kept before the opening also covers one dump and the two steps on which the
 dump begins and the request is selected again. The request is then selected that much
-earlier. Where no dump is taken, it reaches its target early and waits there until the
-opening.
+earlier. A dump with a fixed firing attitude (``thruster_dump.attitude``) is preceded
+by a slew to that attitude, and the slew to the request then starts from it. For such
+a dump the time kept also covers the slew to the firing attitude, and the step on
+which the request is selected allows for that slew and for the slew from the firing
+attitude to the request. Dispatch estimates neither slew when it selects the request,
+so it takes each at the longest slew the ACS configuration allows. Where no dump is
+taken, or a slew is shorter than the time allowed for it, the request reaches its
+target early and waits there until the opening.
 The planners place a request's collection at its opening already, so the setting
 changes nothing in a planned or rolling run.
 

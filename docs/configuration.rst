@@ -639,7 +639,8 @@ The :class:`~conops.config.AttitudeControlSystem` defines slew performance and p
     ``slew_constraint`` is not used.
 
     The attitude executed during the slew, the attitude telemetry, the slew estimate
-    that ``QueueDITL`` makes at target selection, the planners' shared slew model
+    that ``QueueDITL`` makes at target selection, the arrival time it uses to point
+    at a moving target, the planners' shared slew model
     (:class:`~conops.schedulers.context.SchedulingContext`) and the CP-SAT slew table
     all follow the two legs, and the blend when the waypoint is passed without
     stopping. The body rates from which the momentum of the reaction wheels is
@@ -648,8 +649,7 @@ The :class:`~conops.config.AttitudeControlSystem` defines slew performance and p
     degrees, each from rest to rest, which is at least as long as any blended slew.
     The estimates that
     do not have both rolls still assume a single rotation: the queue's own estimate
-    when it is used without ``QueueDITL``, the sequential planner's estimate, and
-    the arrival time used to point at a moving target.
+    when it is used without ``QueueDITL`` and the sequential planner's estimate.
 
 * ``stop_at_slew_waypoint`` (bool, default True): Whether a ``SUN_LINE_TWO_LEG`` slew comes to rest at the waypoint between its two legs. With False, the second leg starts before the first has stopped, as described under ``SUN_LINE_TWO_LEG`` above. The other slew algorithms cannot pass a waypoint without stopping, and a configuration that sets False with one of them is rejected.
 * ``slew_constraint`` (ConstraintConfig | None): Optional rust-ephem constraint for slew path planning. When it is set and ``slew_algorithm`` is ``CONSTRAINT_AVOIDING``, this constraint is used in place of the spacecraft's general pointing constraint, so that slewing and science pointing can have different safety margins.

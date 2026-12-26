@@ -402,6 +402,9 @@ class QueueDITL(DITLMixin, DITLStats):
         self._activities_kept_for: set[tuple[int, int]] = set()
         """Each parallel activity and timed request, by their obsids, for
         which the event that the activity is not taken has been logged."""
+        self._parallel_taken_at: float | None = None
+        """The step in which the last stretch of a parallel activity was
+        taken, so that one step is not taken twice."""
         self._dump_stretches: list[ParallelActivity] = []
         """The stretches of parallel activities taken during the thruster
         dump under way, recorded on its plan entry when it ends."""
@@ -1213,13 +1216,9 @@ class QueueDITL(DITLMixin, DITLStats):
                 mode, utime, ra, dec, roll, obsid
             )
 
-            # Offer a slew that began at this step to the activities tied to it
-            if (
-                self._has_slew_activities
-                and self.ppt is not None
-                and self.ppt is not self._parallel_host
-            ):
-                self._take_activities_in_parallel(utime, mode, slew_began=True)
+            # Offer a slew, settling wait or dump begun in this step to the
+            # parallel activities, including those tied to the slew
+            self._take_activities_in_parallel(utime, mode, begun_now=True)
 
             # Record pointing and mode
             self._record_pointing_data(ra, dec, roll, obsid, mode)
@@ -1417,7 +1416,7 @@ class QueueDITL(DITLMixin, DITLStats):
         return ppt
 
     def _take_activities_in_parallel(
-        self, utime: float, mode: ACSMode, *, slew_began: bool = False
+        self, utime: float, mode: ACSMode, *, begun_now: bool = False
     ) -> None:
         """Take a step of the first parallel activity that can be taken beside
         the observation collecting now (``ScheduledActivity.
@@ -1425,10 +1424,15 @@ class QueueDITL(DITLMixin, DITLStats):
         the observation, is put in the activity's mode for the step, the
         activity's data for the step is stored, and the block the activity
         would hold is shortened by the step, or dropped once nothing is left
-        of it. ``slew_began``: the call follows the start of a slew at this
-        step, and only the activities tied to that slew
-        (``ScheduledActivity.during_slew``) are taken."""
+        of it.
+
+        The call with ``begun_now`` follows the step's operations. It offers
+        the activity only a slew, settling wait or dump that those
+        operations began, and only where no stretch was taken in the step
+        before them."""
         if not self._parallel_whole:
+            return
+        if begun_now and self._parallel_taken_at == utime:
             return
         self._drop_untaken_activities(utime)
         ppt = self.ppt
@@ -1446,7 +1450,7 @@ class QueueDITL(DITLMixin, DITLStats):
             self._end_slew_activities(utime, slew_over=True)
             self._begin_slew_activities(ppt)
         self._end_slew_activities(utime)
-        host = self._parallel_host_at(utime, mode)
+        host = None if begun_now else self._parallel_host_at(utime, mode)
         span = None if host is not None else self._parallel_span_at(utime, mode)
         if host is not None:
             host_modes = host.instrument_modes_at(utime)
@@ -1455,10 +1459,11 @@ class QueueDITL(DITLMixin, DITLStats):
         else:
             return
         payload = self.config.payload
-        others = (
-            () if slew_began else (*self._parallel_only_left, *self._activities_left)
-        )
-        for activity in (*self._slew_activities_left, *others):
+        for activity in (
+            *self._slew_activities_left,
+            *self._parallel_only_left,
+            *self._activities_left,
+        ):
             if activity.parallel_from > utime:
                 continue
             name = activity.for_instrument
@@ -1858,12 +1863,12 @@ class QueueDITL(DITLMixin, DITLStats):
             if begin >= self.uend:
                 continue
             new = 1 + max(
-                ACTIVITY_OBSID - 1,
-                *(
+                (
                     a.obsid
                     for a in self.activities
                     if a.obsid is not None and ACTIVITY_OBSID <= a.obsid < CHARGE_OBSID
                 ),
+                default=ACTIVITY_OBSID - 1,
             )
             repeat = given.model_copy(
                 update={
@@ -1949,6 +1954,8 @@ class QueueDITL(DITLMixin, DITLStats):
         whole = self._parallel_whole.get(activity.obsid, activity)
         left = float(activity.duration_seconds)
         taken = min(float(self.step_size), left, until - utime)
+        if whole.parallel_only:
+            taken = min(taken, whole.parallel_until - utime)
         if taken <= 0.0:
             return
         data_gb = float(activity.data_gb) * taken / left
@@ -1963,6 +1970,7 @@ class QueueDITL(DITLMixin, DITLStats):
                 ),
             )
         end = utime + taken
+        self._parallel_taken_at = utime
         last = stretches[-1] if stretches else None
         record = self.parallel_activities[-1] if self.parallel_activities else None
         if (
@@ -3285,6 +3293,15 @@ class QueueDITL(DITLMixin, DITLStats):
             # The group under way takes no dump inside: the one the level
             # calls for waits for the group's last observation.
             return True
+        state = self._momentum_forecast_state(attitude_at(begin))
+        # Whether a dump called for at the level begins inside the observation.
+        inside = (
+            not deferred
+            and at_level > collects
+            and not visit
+            and dump.inside_interruptible
+            and self.merit_model.category(ppt).interruptible
+        )
         if (
             not deferred
             and not held
@@ -3305,12 +3322,12 @@ class QueueDITL(DITLMixin, DITLStats):
                 f"Stored momentum would reach the planning level {level:.3f} N m s "
                 f"during {name}: thruster dump first"
             )
-        elif (
-            not deferred
-            and at_level > collects
-            and not visit
-            and dump.inside_interruptible
-            and self.merit_model.category(ppt).interruptible
+        elif inside and self._dump_fires_within_capacity(
+            begin,
+            min(end, at_level + self._ppt_timing(ppt).post_collection_seconds),
+            attitude_at,
+            state,
+            motions,
         ):
             # The dump begins inside the observation where the level is
             # reached, and the observation is taken up again after it.
@@ -3326,13 +3343,16 @@ class QueueDITL(DITLMixin, DITLStats):
                 )
             )
             reason = f"{reached} before {name} collects: thruster dump first"
-        elif norms.max() < capacity:
+        elif norms.max() < capacity and not inside:
             return True
         elif not visit:
             # The observation ends where the level is reached, with its minimum
             # snapshot collected: past the level, within the capacity, where
             # the level comes first. Too little within the capacity: from
-            # empty wheels if that gives the minimum, else not at all.
+            # empty wheels if that gives the minimum, else not at all. Where
+            # the dump would have begun inside the observation, the capacity
+            # has to hold until the dump that follows the shortened
+            # observation has fired as well.
             timing = self._ppt_timing(ppt)
             was_end = ppt.end
             floor_cut = (
@@ -3350,6 +3370,10 @@ class QueueDITL(DITLMixin, DITLStats):
                 ppt.set_collection_window(timing)
             cut = float(ppt.end)
             within = cut <= was_end and bool(norms[times <= cut].max() < capacity)
+            if inside:
+                within = within and self._dump_fires_within_capacity(
+                    begin, cut, attitude_at, state, motions
+                )
             if within:
                 self.log.log_event(
                     utime=utime,
@@ -3372,7 +3396,16 @@ class QueueDITL(DITLMixin, DITLStats):
             from_empty = self._forecast_momentum(
                 begin, cut, attitude_at, start_eci_n_m_s=None, slew=motions
             ).norms
-            if cut > was_end or (len(from_empty) and from_empty.max() >= capacity):
+            if (
+                cut > was_end
+                or (len(from_empty) and from_empty.max() >= capacity)
+                or (
+                    inside
+                    and not self._dump_fires_within_capacity(
+                        begin, cut, attitude_at, None, motions
+                    )
+                )
+            ):
                 self.log.log_event(
                     utime=utime,
                     event_type="MOMENTUM",
@@ -3514,6 +3547,28 @@ class QueueDITL(DITLMixin, DITLStats):
         return ActivityAttitude(
             kind="fixed", ra_deg=ra % 360.0, dec_deg=dec, roll_deg=roll % 360.0
         )
+
+    def _dump_fires_within_capacity(
+        self,
+        begin: float,
+        due: float,
+        attitude_at: Callable[[float], tuple[float, float, float]],
+        start_eci_n_m_s: npt.ArrayLike | None,
+        motions: Sequence[Slew],
+    ) -> bool:
+        """Whether the stored momentum forecast from ``begin`` stays under
+        the capacity until a dump due at ``due`` has fired. The wheels are
+        unloaded when the firing ends, so the momentum goes on building up
+        through the firing. The dump begins a step after it is due, and the
+        forecast holds the observation's attitude through the firing."""
+        stored = self.config.spacecraft_bus.attitude_control.stored_momentum
+        assert stored.thruster_dump is not None
+        assert stored.total_capacity_n_m_s is not None
+        fired = due + 2 * self.step_size + stored.thruster_dump.duration_seconds
+        norms = self._forecast_momentum(
+            begin, fired, attitude_at, start_eci_n_m_s=start_eci_n_m_s, slew=motions
+        ).norms
+        return bool(len(norms) == 0 or norms.max() < stored.total_capacity_n_m_s)
 
     def _momentum_forecast_begin(self, utime: float) -> float:
         """Where a forecast from the wheels as they are starts: the tracker's
@@ -4273,6 +4328,7 @@ class QueueDITL(DITLMixin, DITLStats):
             self._unload_stored_momentum(utime, run.parent.obsid)
             # The wheels are empty: nothing called for before the dump stands.
             self._dump_pending = False
+            self._slew_dump_taken = True
         last = run.index + 1 == len(run.sequence.steps)
         if not complete or (run.ending and not last):
             self._cut_sequence(utime)
@@ -7371,16 +7427,14 @@ class QueueDITL(DITLMixin, DITLStats):
         )
         if attitude_control.slew_algorithm == SlewAlgorithm.SUN_LINE_TWO_LEG:
             # The legs the slew will fly, so that the estimate is its time.
-            legs = sun_line_legs(
-                attitude_to_quat(startra, startdec, startroll),
-                attitude_to_quat(endra, enddec, body_roll),
-                sun_direction(self.ephem, execution_time),
-                boresight_body(self.config),
+            slewdist, seconds = self._sun_line_slew(
+                (startra, startdec, startroll),
+                (endra, enddec, body_roll),
+                execution_time,
+                attitude_control,
+                sun_change,
             )
-            slewdist = sum(leg.distance_deg for leg in legs)
-            slewtime = scheduled_slew_time(
-                legs_seconds(attitude_control, legs, sun_change)
-            )
+            slewtime = scheduled_slew_time(seconds)
         mounted_telescope = (
             issubclass(type(target), PlanEntry) and target.uses_mounted_attitude()
         )
@@ -7402,6 +7456,28 @@ class QueueDITL(DITLMixin, DITLStats):
             spacecraft_attitude=(endra, enddec, body_roll)
             if mounted_telescope
             else None,
+        )
+
+    def _sun_line_slew(
+        self,
+        start: tuple[float, float, float],
+        end: tuple[float, float, float],
+        execution_time: float,
+        limits: AttitudeControlSystem,
+        sun_change: float | None = None,
+    ) -> tuple[float, float]:
+        """The distance in degrees and the time in seconds of the two legs
+        of a Sun-line slew from ``start`` to ``end`` that begins at
+        ``execution_time``, as :class:`Slew` flies it."""
+        legs = sun_line_legs(
+            attitude_to_quat(*start),
+            attitude_to_quat(*end),
+            sun_direction(self.ephem, execution_time),
+            boresight_body(self.config),
+        )
+        return (
+            sum(leg.distance_deg for leg in legs),
+            legs_seconds(limits, legs, sun_change),
         )
 
     def _selection_sun_vector_change(
@@ -7443,10 +7519,15 @@ class QueueDITL(DITLMixin, DITLStats):
         for _ in range(2):
             target.point_at(arrival)
             endra, enddec, endroll = self._target_body_attitude(target, instrument_roll)
-            distance, axis = quaternion_attitude_delta(*start, endra, enddec, endroll)
-            arrival = execution_time + scheduled_slew_time(
-                attitude_control.slew_time(distance, axis)
-            )
+            end = (endra, enddec, endroll)
+            if attitude_control.slew_algorithm == SlewAlgorithm.SUN_LINE_TWO_LEG:
+                _, seconds = self._sun_line_slew(
+                    start, end, execution_time, attitude_control
+                )
+            else:
+                distance, axis = quaternion_attitude_delta(*start, *end)
+                seconds = attitude_control.slew_time(distance, axis)
+            arrival = execution_time + scheduled_slew_time(seconds)
         target.point_at(arrival)
 
     def _earliest_science_start(self, slew_end: float, ready_time: float) -> float:
@@ -7822,8 +7903,16 @@ class QueueDITL(DITLMixin, DITLStats):
             requested = min(requested, float(limit))
         if requested < snapshot_min_seconds(target):
             return None
-        # Check if target is visible
-        visstart = target.next_vis(utime)
+        # Check if target is visible. A target that collects at its opening
+        # has to be visible from the time its setup begins, so its slew may
+        # begin before then.
+        opening = self._collection_opening(target, utime)
+        visible_from = (
+            utime
+            if opening is None
+            else max(utime, opening - self._ppt_timing(target).setup_seconds)
+        )
+        visstart = target.next_vis(visible_from)
         if not visstart:
             self.log.log_event(
                 utime=utime,

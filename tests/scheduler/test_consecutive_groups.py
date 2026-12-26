@@ -533,6 +533,43 @@ class TestStartDeadline:
         late = [e for e in science if float(e.collection_begin) > self.DEADLINE]
         assert {int(e.obsid) for e in late} >= set(ORDER)
 
+    def test_a_later_visit_with_its_own_roll_is_not_bound_by_the_deadline(
+        self,
+    ) -> None:
+        """A visit window with a roll of its own is observed through a
+        pointing built for that visit, which has collected nothing itself.
+        The group has begun once the request has collected, so the start
+        deadline does not bound that visit."""
+        config = _config([1, 2])
+        config.observation_groups.groups[0].start_deadline = self.DEADLINE
+        later = (T0 + HOUR, T0 + HOUR + 10 * MIN)
+        first = Pointing(
+            config=config,
+            obsid=1,
+            name="T1",
+            ra=PATCH[1][0],
+            dec=PATCH[1][1],
+            merit=60,
+            ss_min=10 * MIN,
+            ss_max=10 * MIN,
+            visit_windows=[
+                VisitWindow(start=T0, deadline=self.DEADLINE),
+                VisitWindow(start=later[0], deadline=later[1], roll_deg=30.0),
+            ],
+        )
+        first.exptime = 20 * MIN
+        second = make_target(config, 2, *PATCH[2], merit=50, minutes=20)
+        queue = create_ditl(config, [first, second], BEGIN, END).queue
+        first = next(t for t in queue.targets if int(t.obsid) == 1)
+        first.record_collection(self.DEADLINE, 10 * MIN, visit=0)
+        visit = first.visit_pointing(1)
+        assert visit is not first and visit.collected_seconds == 0
+        assert queue._bounds(visit, later[0]) == later
+        assert queue._bounds(first, later[0]) == later
+        chosen = queue.get(*PATCH[1], later[0])
+        assert chosen is not None
+        assert (int(chosen.obsid), chosen.visit) == (1, 1)
+
     def test_the_group_does_not_begin_after_the_deadline(self) -> None:
         # The first member opens after the group's start deadline.
         config = _config()

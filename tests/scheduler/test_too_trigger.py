@@ -10,7 +10,13 @@ from pydantic import ValidationError
 from conops import QueueDITL, create_ditl
 from conops.config import MissionConfig
 from conops.ditl import RollingHorizonDITL
-from conops.targets import Pointing, Program, SunAngleTrigger, TOORequest
+from conops.targets import (
+    Pointing,
+    Program,
+    SunAngleTrigger,
+    TOORequest,
+    VisitWindow,
+)
 
 from .planning_scenario import BEGIN, HOUR, MIN, PATCH, T0, make_config, make_target
 
@@ -194,6 +200,31 @@ class TestModel:
                 submit_time=T0,
                 earliest_start_after_trigger_seconds=HOUR,
             )
+
+    def test_an_earliest_start_after_the_trigger_is_refused_with_visit_windows(
+        self,
+    ) -> None:
+        """Visit windows bound each visit's start, and a request cannot
+        have an earliest start with them."""
+        windowed = Pointing(
+            obsid=3,
+            ra=0.0,
+            dec=0.0,
+            merit=1.0,
+            ss_max=600,
+            visit_windows=[VisitWindow(start=T0 + HOUR, deadline=T0 + 2 * HOUR)],
+        )
+        trigger = SunAngleTrigger(min_sun_angle_deg=0.0, max_sun_angle_deg=180.0)
+        with pytest.raises(ValueError, match="visit_windows"):
+            TOORequest(
+                request=windowed,
+                trigger=trigger,
+                earliest_start_after_trigger_seconds=100,
+            )
+        # Without the relative start the same request is released and built.
+        too = TOORequest(request=windowed, trigger=trigger)
+        too.release(T0)
+        assert too.request.earliest_start is None
 
 
 class TestDispatch:

@@ -647,6 +647,56 @@ class TestCollectAtOpening:
         assert dumped["collect_at_opening"] is True
         assert "collect_at_opening" not in ditl.queue.targets[0].model_dump(mode="json")
 
+    @classmethod
+    def _rising(cls, rise: float, setup: float = 0.0) -> Callable[[QueueDITL], None]:
+        """Make request 13 visible from ``rise`` for an hour past the
+        opening, with ``setup`` seconds of setup before each observation."""
+        from conops.config import ObservationTiming
+
+        def prepare(ditl: QueueDITL) -> None:
+            timing = ObservationTiming(setup_seconds=setup)
+            ditl.config.payload.observation_timing = timing
+            ditl.queue.observation_timing = timing
+            request = next(t for t in ditl.queue.targets if t.obsid == 13)
+            request.windows = [[rise, cls.OPENING + HOUR]]
+
+        return prepare
+
+    def test_the_slew_begins_before_the_request_is_visible(self) -> None:
+        """A request that becomes visible at its opening, which is also its
+        deadline, is selected while it is not yet visible."""
+        fixed = self._timed(collect_at_opening=True, deadline=self.OPENING)
+        ditl = _run(
+            [LONG, fixed],
+            hours=5,
+            step_size=self.STEP,
+            prepare=self._rising(self.OPENING),
+        )
+        timed = self._entry(ditl)
+        assert timed.begin < self.OPENING
+        assert timed.collection_begin == self.OPENING
+        assert timed.exposure == HOUR // 2
+
+    def test_the_request_has_to_be_visible_from_its_setup(self) -> None:
+        fixed = self._timed(collect_at_opening=True, deadline=self.OPENING)
+        ditl = _run(
+            [LONG, fixed],
+            hours=5,
+            step_size=self.STEP,
+            prepare=self._rising(self.OPENING - 120, setup=120),
+        )
+        timed = self._entry(ditl)
+        assert timed.begin + timed.slewtime <= self.OPENING - 120
+        assert timed.collection_begin == self.OPENING
+        # Visible only from the opening, it is not visible for its setup.
+        late = _run(
+            [LONG, fixed],
+            hours=5,
+            step_size=self.STEP,
+            prepare=self._rising(self.OPENING, setup=120),
+        )
+        assert 13 not in _science_order(late)
+
     def test_a_late_request_is_selected_at_once(self) -> None:
         """Its lead has passed when the run begins: it is selected then."""
         soon = self._timed(collect_at_opening=True, earliest_start=BEGIN + 30)

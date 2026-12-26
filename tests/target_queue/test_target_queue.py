@@ -1245,6 +1245,7 @@ class TestSunVectorChangeWeight:
         far.target_body_attitude.return_value = (90.0, 0.0, 0.0)
         near.target_body_attitude.return_value = (4.0, 0.0, 0.0)
         for target in (far, near):
+            target.roll = 0.0
             target.uses_mounted_attitude.return_value = False
 
         def change(ephem, utime, start, end):
@@ -1262,3 +1263,21 @@ class TestSunVectorChangeWeight:
             assert selected.merit_breakdown.sun_vector_change == pytest.approx(-2.0)
             with pytest.raises(ValueError, match="sun_vector_change_weight needs"):
                 queue_instance.get(ra=0, dec=0, utime=self.UTIME)
+
+    @pytest.mark.parametrize("missing", ["starting roll", "target roll"])
+    def test_an_unset_roll_is_an_error_without_an_estimator(
+        self, queue_instance, missing
+    ):
+        # -1.0 marks a roll that has not been chosen.
+        queue_instance.sun_vector_change_weight = 0.5
+        far, near = self._two_candidates(queue_instance)
+        for target in (far, near):
+            target.roll = -1.0 if missing == "target roll" else 0.0
+            target.target_body_attitude.return_value = (4.0, 0.0, 0.0)
+            target.uses_mounted_attitude.return_value = False
+        roll = -1.0 if missing == "starting roll" else 15.0
+        with (
+            patch.object(queue_instance, "meritsort"),
+            pytest.raises(ValueError, match="sun_vector_change_weight needs"),
+        ):
+            queue_instance.get(ra=0, dec=0, utime=self.UTIME, roll=roll)

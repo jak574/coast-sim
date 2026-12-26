@@ -178,7 +178,8 @@ class TOORequest(BaseModel):
         description=(
             "With a trigger, the request's earliest start as seconds after "
             "the time the trigger submits the ToO, for a visit that follows "
-            "the trigger by a set time"
+            "the trigger by a set time. Refused for a request with "
+            "visit_windows"
         ),
     )
     executed: bool = Field(default=False, exclude=True)
@@ -254,6 +255,13 @@ class TOORequest(BaseModel):
             if self.earliest_start_after_trigger_seconds is not None:
                 raise ValueError("earliest_start_after_trigger_seconds needs a trigger")
             return self
+        if self.earliest_start_after_trigger_seconds is not None and getattr(
+            self.request, "visit_windows", None
+        ):
+            raise ValueError(
+                "earliest_start_after_trigger_seconds cannot be set for a "
+                "request with visit_windows, which bound each visit's start"
+            )
         if self.released:
             # Its trigger set the submit time and the deadline in a run.
             return self

@@ -15,11 +15,11 @@ from ..config import (
     MissionConfig,
     ObservationTiming,
     ScienceData,
+    ThrusterDumpConfig,
 )
 from ..config.acs import scheduled_slew_time
 from ..config.config import housekeeping_while_waiting
 from ..config.data_storage import RecorderView
-from ..config.momentum import ThrusterDumpConfig
 from ..config.observation_categories import ObservationCategories
 from ..config.observation_groups import (
     ObservationGroup,
@@ -394,7 +394,8 @@ class TargetQueue:
         )
 
     def _visible_now(self, target: Pointing) -> bool:
-        """Whether ``target`` is visible at the queue's current time."""
+        """Whether ``target`` is visible at the queue's current time, or at
+        the later time its visibility has to begin (:meth:`_visible_from`)."""
         # Cached per utime: the same utime is checked many times per fetch.
         utime = self.utime
         if getattr(target, "_vis_cache_utime", None) != utime:
@@ -486,7 +487,8 @@ class TargetQueue:
         This is only an impossibility filter. If zero slew cannot fit the
         immediate visibility/deadline window, any nonnegative slew also cannot.
         """
-        visible_from = self._visible_from(target, utime)
+        dispatch_time = utime
+        visible_from = utime = self._visible_from(target, utime)
         zero_slew_endtime = (
             visible_from
             + float(snapshot_min_seconds(target))
@@ -508,7 +510,7 @@ class TargetQueue:
             return False
         if collection_deadline is None:
             return True
-        deadline = collection_deadline(target, utime)
+        deadline = collection_deadline(target, dispatch_time)
         collection_seconds = self._candidate_collection_seconds(
             target=target,
             visibility_window=visibility_window,
@@ -541,7 +543,7 @@ class TargetQueue:
         optimistic score cannot beat the current best score, the real score
         cannot either.
         """
-        visible_from = self._visible_from(target, utime)
+        visible_from = utime = self._visible_from(target, utime)
         zero_slew_endtime = (
             visible_from
             + float(snapshot_min_seconds(target))
@@ -601,14 +603,22 @@ class TargetQueue:
                 target.spacecraft_attitude = target.target_body_attitude()
             if self.sun_vector_change_weight == 0.0:
                 return 0.0
-            end = target.target_body_attitude()
-            if roll is None or end[2] == -1.0 or utime is None or self.ephem is None:
+            # -1.0 marks a roll that is not set; the body attitude reads an
+            # unset target roll as zero, so the rolls are checked as given.
+            if (
+                roll is None
+                or -1.0 in (roll, target.roll)
+                or utime is None
+                or self.ephem is None
+            ):
                 raise ValueError(
                     "sun_vector_change_weight needs the time, the starting roll "
                     "and the target's roll, or a slew estimator that gives the "
                     "change of the Sun's direction"
                 )
-            return sun_vector_change_deg(self.ephem, utime, (ra, dec, roll), end)
+            return sun_vector_change_deg(
+                self.ephem, utime, (ra, dec, roll), target.target_body_attitude()
+            )
 
         estimate = slew_estimator(target)
         target.slewtime = scheduled_slew_time(estimate.slewtime)
@@ -646,8 +656,13 @@ class TargetQueue:
 
     @staticmethod
     def _has_collected(target: Pointing) -> bool:
-        """Whether ``target`` has collected science. (A test double's target
-        has no number for it.)"""
+        """Whether ``target`` has collected science: the request's own
+        collection, where ``target`` is one visit of a request with a
+        pointing or roll of its own. (A test double's target has no number
+        for it.)"""
+        parent = getattr(target, "visit_parent", None)
+        if isinstance(parent, Pointing):
+            target = parent
         collected = getattr(target, "collected_seconds", 0.0)
         return isinstance(collected, (int, float)) and collected > 0
 
@@ -717,14 +732,49 @@ class TargetQueue:
         its slew, where the configuration has dispatch take such dumps
         (``thruster_dump.before_observation`` or ``before_every_slew``): the
         dump and the two steps on which it begins and the target is selected
-        again. Zero otherwise."""
-        dump = self._thruster_dump()
+        again, and, for a dump with a fixed firing attitude, the slew to that
+        attitude at the ACS slew upper bound. Zero otherwise."""
+        dump = self._dump_before_slew()
+        if dump is None:
+            return 0.0
+        lead = float(dump.duration_seconds) + 2.0 * self._dispatch_step()
+        if self._fires_at_fixed_attitude(dump):
+            lead += self._slew_bound() or 0.0
+        return lead
+
+    def _dump_before_slew(self) -> ThrusterDumpConfig | None:
+        """The thruster dump of a configuration that has dispatch take dumps
+        before an observation; None otherwise."""
+        bus = getattr(self.config, "spacecraft_bus", None)
+        momentum = getattr(
+            getattr(bus, "attitude_control", None), "stored_momentum", None
+        )
+        dump = getattr(momentum, "thruster_dump", None)
         if dump is None or not (
             getattr(dump, "before_observation", False) is True
             or getattr(dump, "before_every_slew", False) is True
         ):
-            return 0.0
-        return float(dump.duration_seconds) + 2.0 * self._dispatch_step()
+            return None
+        return cast(ThrusterDumpConfig, dump)
+
+    @staticmethod
+    def _fires_at_fixed_attitude(dump: ThrusterDumpConfig) -> bool:
+        """Whether ``dump`` fires at a fixed attitude, which the spacecraft
+        slews to before the dump and away from after it."""
+        return getattr(getattr(dump, "attitude", None), "kind", None) == "fixed"
+
+    def _slew_after_dump(self, target: Pointing) -> float:
+        """The slew to ``target`` to allow for after a thruster dump that
+        dispatch may take first: the ACS slew upper bound where the dump
+        fires at a fixed attitude, since the slew then starts from that
+        attitude, and the estimated slew from the present attitude
+        otherwise."""
+        dump = self._dump_before_slew()
+        if dump is not None and self._fires_at_fixed_attitude(dump):
+            bound = self._slew_bound()
+            if bound is not None:
+                return bound
+        return float(target.slewtime)
 
     def _thruster_dump(self) -> ThrusterDumpConfig | None:
         """The configuration's thruster dump, if it has one. (A test double's
@@ -807,9 +857,12 @@ class TargetQueue:
             return [float(deadline)]
         return []
 
-    def consecutive_holds(self, utime: float) -> dict[int, str]:
+    def consecutive_holds(
+        self, utime: float, following: Mapping[int, str] | None = None
+    ) -> dict[int, str]:
         """The targets that a consecutive observation group keeps from being
-        selected at ``utime``, each with the reason.
+        selected at ``utime``, each with the reason. ``following`` is the
+        result of :meth:`order_holds`, where the caller has it.
 
         A consecutive group's targets are observed in the order of its
         members. A member waits for the members before it to finish, and
@@ -857,12 +910,16 @@ class TargetQueue:
                 # A group with no window of its own can begin later; a
                 # request whose window would close while the group runs
                 # cannot. The group waits for it (see group_start_wait).
+                # A request that follows one not yet observed cannot go
+                # before the group, so the group does not wait for it.
                 members = set(group.members)
+                if following is None:
+                    following = self.order_holds()
                 needed = sum(self._member_seconds(t) for t in unfinished)
                 closing = [
                     (obsid, closes)
                     for obsid, target in queued.items()
-                    if obsid not in members
+                    if obsid not in members and obsid not in following
                     for closes in self._windows_to_take(target, utime)
                 ]
                 wait = group_start_wait(
@@ -1084,6 +1141,18 @@ class TargetQueue:
         start comes: the dispatch step on which it is selected, since an
         observation ends on a step, and the ACS slew upper bound. None where
         the configuration gives no bound."""
+        bound = self._slew_bound()
+        if bound is None:
+            return None
+        step = getattr(self.ephem, "step_size", None)
+        # A test double's ephemeris has no step.
+        if isinstance(step, (int, float)) and not isinstance(step, bool):
+            return bound + float(step)
+        return bound
+
+    def _slew_bound(self) -> float | None:
+        """The ACS slew upper bound in seconds; None where the configuration
+        gives none."""
         assert self.config is not None
         try:
             bound = Slew.duration_upper_bound(
@@ -1093,10 +1162,6 @@ class TargetQueue:
             return None
         if not isinstance(bound, (int, float)):
             return None
-        step = getattr(self.ephem, "step_size", None)
-        # A test double's ephemeris has no step.
-        if isinstance(step, (int, float)) and not isinstance(step, bool):
-            return float(bound) + float(step)
         return float(bound)
 
     def _request_seconds(self, target: Pointing) -> float:
@@ -1461,10 +1526,11 @@ class TargetQueue:
             and not t.done
             and self._open_at(t, utime)
         ]
+        following = self.order_holds()
         held = {
-            **self.order_holds(),
+            **following,
             **self.wait_holds(utime),
-            **self.consecutive_holds(utime),
+            **self.consecutive_holds(utime, following),
         }
         if held:
             kept = [t for t in targets if int(t.obsid) not in held]
@@ -1595,7 +1661,7 @@ class TargetQueue:
                 and self._collects_at_opening(target)
                 and utime
                 + self._dispatch_step()
-                + float(target.slewtime)
+                + self._slew_after_dump(target)
                 + self._timing(target).setup_seconds
                 + self._dump_lead()
                 <= start
