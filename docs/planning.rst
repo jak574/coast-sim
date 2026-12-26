@@ -1674,9 +1674,11 @@ observation of a named request or category where it would end less than the wait
 before an observation, later in the plan, of the request that waits. The wait
 applies to the start of collection for every request, so a planned request can slew
 and set up during the wait, which dispatch allows only with ``collect_at_opening``.
-A rolling run takes no step of a parallel activity beside an observation of a
-request that waits after it, or where the step would end less than the wait before a
-planned observation of such a request begins collecting. The solver models of the
+The stretches of a parallel activity are derived once the plan is finished, in a
+planned run and at each replan of a rolling run. No stretch is taken beside an
+observation of a request that waits after the activity, or in the slew into one, and
+no step of a stretch ends less than the wait before an observation of such a request
+begins collecting later in the plan. The solver models of the
 MIP and CP-SAT planners do not contain the wait: the observations a model selects
 are placed in its order under the wait, which can leave idle time before a request
 that waits. Where that order leaves a waiting request out, the ``mip_only`` and

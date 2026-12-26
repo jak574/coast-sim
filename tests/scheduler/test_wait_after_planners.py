@@ -172,15 +172,8 @@ def test_a_request_collecting_at_its_opening_begins_when_the_wait_ends(
     assert end - begin == pytest.approx(20 * MIN)
 
 
-@pytest.mark.parametrize("kind", KIND_PARAMS)
-def test_a_stretch_of_an_activity_taken_beside_an_observation_counts(
-    kind: SchedulerKind,
-) -> None:
-    """A rolling run takes a lamp calibration beside the filler's observation
-    from 10 minutes into the run. Each plan reaches 30 minutes ahead, so the
-    request whose window opens an hour into the run is planned once the lamp
-    has been taken, and it waits an hour after the lamp's last stretch."""
-    config = _config()
+def _two_instruments(config: MissionConfig) -> None:
+    """Give ``config`` an imager and a spectrograph with a lamp mode."""
     config.payload = Payload(
         instruments=[
             Instrument(
@@ -200,6 +193,18 @@ def test_a_stretch_of_an_activity_taken_beside_an_observation_counts(
             ),
         ]
     )
+
+
+@pytest.mark.parametrize("kind", KIND_PARAMS)
+def test_a_stretch_of_an_activity_taken_beside_an_observation_counts(
+    kind: SchedulerKind,
+) -> None:
+    """A rolling run takes a lamp calibration beside the filler's observation
+    from 10 minutes into the run. Each plan reaches 30 minutes ahead, so the
+    request whose window opens an hour into the run is planned once the lamp
+    has been taken, and it waits an hour after the lamp's last stretch."""
+    config = _config()
+    _two_instruments(config)
     opening = 60 * MIN
     wait = 60 * MIN
     waiting = make_target(
@@ -274,3 +279,54 @@ def test_a_source_is_not_placed_less_than_the_wait_before_the_request(
     assert opening <= begin <= opening + 5 * MIN
     source_begin, source_end = _only_span(run, SOURCE)
     assert source_begin >= end
+
+
+@pytest.mark.parametrize("mode", MODE_PARAMS)
+@pytest.mark.parametrize("kind", KIND_PARAMS)
+def test_no_stretch_is_taken_inside_the_wait_or_beside_the_request_that_waits(
+    kind: SchedulerKind, mode: SchedulerMode
+) -> None:
+    """A request begins to collect at its opening, an hour into the run, and
+    waits 20 minutes after a lamp calibration that may be taken beside
+    observations from 30 minutes on. The lamp is begun before the opening
+    and stops 20 minutes before it, is not taken beside the request, and
+    the rest of its 20 minutes is taken after the request's observation."""
+    config = _config()
+    _two_instruments(config)
+    opening = 60 * MIN
+    wait = 20 * MIN
+    waiting = make_target(
+        config, WAITING, 40.0, 0.0, merit=95, minutes=20, earliest_start=T0 + opening
+    )
+    waiting.collect_at_opening = True
+    waiting.wait_after = [WaitAfter(activity=LAMP, seconds=wait)]
+    fillers = [
+        make_target(config, FILLER + k, 60.0, 10.0 + 5 * k, merit=60 - k, minutes=20)
+        for k in range(6)
+    ]
+    for target in (waiting, *fillers):
+        target.instrument_modes = {IMAGER: "SCIENCE"}
+    lamp = ScheduledActivity(
+        name=LAMP,
+        begin=T0 + 90 * MIN,
+        duration_seconds=20 * MIN,
+        slide_seconds=2 * 3600,
+        instrument_modes={SPECTROGRAPH: "lamp"},
+        for_instrument=SPECTROGRAPH,
+        parallel_lead_seconds=60 * MIN,
+        parallel_only=True,
+    )
+    run = run_kind(
+        config, kind, mode, [waiting, *fillers], [lamp], replan_seconds=10 * MIN
+    )
+    begin, end = _only_span(run, WAITING)
+    assert begin == opening
+    stretches = [
+        (float(r["begin"]) - run.ustart, float(r["end"]) - run.ustart, r["host_obsid"])
+        for r in run.parallel_activities  # type: ignore[arg-type]
+    ]
+    assert sum(stop - start for start, stop, _ in stretches) == 20 * MIN
+    assert WAITING not in {host for _, _, host in stretches}
+    assert min(start for start, _, _ in stretches) < begin - wait
+    for start, stop, _ in stretches:
+        assert stop <= begin - wait or start >= end

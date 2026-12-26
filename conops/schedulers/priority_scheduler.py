@@ -1468,8 +1468,23 @@ class PriorityScheduler:
         taken inside, and no simulation step of it falls in the time it
         keeps clear before the start of a request: the request's
         ``earliest_start``, as in dispatch, and the time each observation
-        of the request in the plan begins to collect."""
+        of the request in the plan begins to collect.
+
+        A request that waits after an activity (``Pointing.wait_after``)
+        was placed from the ends the plan had then, before its stretches
+        were derived. So no stretch of the activity is taken beside an
+        observation of such a request, as in dispatch, and none ends
+        within the wait before such an observation begins to collect."""
         step = float(self.ctx.step_size)
+        waiting: dict[str, dict[int, float]] = {}
+        for target in self.targets:
+            waits = getattr(target, "wait_after", None)
+            # A test double's target waits for nothing.
+            for wait in waits if isinstance(waits, list) else ():
+                if wait.activity is not None:
+                    seconds = waiting.setdefault(wait.activity, {})
+                    obsid = int(target.obsid)
+                    seconds[obsid] = max(seconds.get(obsid, 0.0), float(wait.seconds))
         observed = [
             (collection_begin(entry), self._owner_of(entry))
             for entry in entries
@@ -1490,6 +1505,12 @@ class PriorityScheduler:
                             if exclusion.before_seconds
                             and exclusion.applies_to(owner[1], owner[2])
                         ),
+                        *(
+                            (begins, waits[owner[0]])
+                            for waits in (waiting.get(activity.name, {}),)
+                            for begins, owner in observed
+                            if owner[0] in waits
+                        ),
                     ]
                 )
             return zones[activity.obsid]
@@ -1498,8 +1519,8 @@ class PriorityScheduler:
             activity: ScheduledActivity, entry: PlanEntry, at: float, until: float
         ) -> float:
             if entry_obstype(entry) in PLAN_SCIENCE_OBSTYPES:
-                _, name, category = self._owner_of(entry)
-                if any(
+                obsid, name, category = self._owner_of(entry)
+                if obsid in waiting.get(activity.name, {}) or any(
                     exclusion.inside and exclusion.applies_to(name, category)
                     for exclusion in activity.exclusions
                 ):

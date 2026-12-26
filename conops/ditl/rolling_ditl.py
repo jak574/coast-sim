@@ -1539,6 +1539,7 @@ class RollingHorizonDITL(DITL):
             attitude=(float(self.acs.ra), float(self.acs.dec), float(self.acs.roll)),
             instrument_last_used=self._instrument_last_used(committed, cutoff),
             last_ended=self._last_ended(committed),
+            **self._parallel_start(committed, utime, cutoff),  # type: ignore[arg-type]
         )
 
     def _category_name(self, target: object) -> str:

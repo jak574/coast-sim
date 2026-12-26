@@ -152,9 +152,10 @@ def parallel_stretches(
         repeat_from: The earliest a repeat may be taken, by obsid.
         begin_by: The latest the first stretch of a repeat may begin, by
             obsid. A repeat of which a part is taken goes on after it.
-        kept_from: For an activity with exclusions, a host entry and the
-            time a stretch would run from and to: how far the stretch may
-            run, at most its start where no part of it may be taken.
+        kept_from: For an activity, a host entry and the time a stretch
+            would run from and to: how far the activity's exclusions and
+            the requests that wait after it let the stretch run, at most
+            its start where no part of it may be taken.
     """
     result = ParallelPlan(last_owner=last_owner)
     pool = sorted(
@@ -272,7 +273,7 @@ def parallel_stretches(
                         if not settled(activity, at):
                             continue
                     until = min(until, at + left_seconds)
-                    if kept_from is not None and activity.exclusions:
+                    if kept_from is not None:
                         until = min(until, kept_from(activity, entry, at, until))
                     if until <= at:
                         continue
