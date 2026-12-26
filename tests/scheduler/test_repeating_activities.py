@@ -206,6 +206,16 @@ class TestRepeatsInDispatch:
         assert len({int(e.obsid) for e in blocks}) == len(blocks)
         assert len([a for a in ditl.activities if a.name == NAME]) >= len(blocks)
 
+    def test_an_activity_given_its_own_obsid_repeats(self) -> None:
+        """The activity's obsid is below the ones a run gives, so the run
+        holds no obsid of that kind when the first repeat is made."""
+        ditl = _run(_block(obsid=42, repeat_interval_seconds=(SHORTEST, LONGEST)))
+        holds = _holds(ditl)
+        assert len(holds) >= 4
+        blocks = [int(e.obsid) for e in ditl.plan if e.name == NAME]
+        assert blocks[0] == 42
+        assert len(set(blocks)) == len(blocks)
+
     def test_one_interval_gives_repeats_a_fixed_interval_apart(
         self,
     ) -> None:

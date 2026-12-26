@@ -1594,12 +1594,12 @@ class QueueDITL(DITLMixin, DITLStats):
             if begin >= self.uend:
                 continue
             new = 1 + max(
-                ACTIVITY_OBSID - 1,
-                *(
+                (
                     a.obsid
                     for a in self.activities
                     if a.obsid is not None and ACTIVITY_OBSID <= a.obsid < CHARGE_OBSID
                 ),
+                default=ACTIVITY_OBSID - 1,
             )
             repeat = given.model_copy(
                 update={
