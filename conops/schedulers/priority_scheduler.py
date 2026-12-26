@@ -39,6 +39,7 @@ from ..targets import (
     PlanEntry,
     Pointing,
     ScheduledActivity,
+    WaitAfter,
     assign_obsids,
 )
 from ..targets.activity import refuse_dispatch_only
@@ -206,6 +207,11 @@ class StartState(BaseModel):
     instrument_last_used: dict[str, float] = Field(default_factory=dict)
     """When each instrument last observed before ``time``, in Unix seconds,
     by name; an instrument that has not observed in the run is absent."""
+    last_ended: dict[tuple[str, str | int], float] = Field(default_factory=dict)
+    """When each activity, request and observation category last ended before
+    ``time``, in Unix seconds, keyed as :attr:`WaitAfter.key` is, for the
+    requests that wait after it (``Pointing.wait_after``); one that has not
+    ended in the run is absent."""
 
 
 class _Request(BaseModel):
@@ -646,6 +652,9 @@ class PriorityScheduler:
         self._placing_groups = False
         """Whether the requests being placed are those of consecutive
         observation groups, which are placed before the others."""
+        self._placing_openings = False
+        """Whether the pass being built places the requests that collect at
+        their opening (see :meth:`_place_at_openings`)."""
         """Targets whose visit stores more than the wheels' capacity from
         empty, or whose slew asks more of them at the slowest configured
         rate: not planned."""
@@ -702,19 +711,29 @@ class PriorityScheduler:
         """The stored momentum in inertial coordinates when the horizon
         starts; the configured initial momentum if None."""
         self.held = frozenset(int(obsid) for obsid in held)
+        self._follows: dict[int, tuple[int, ...]] = {}
+        """The requests each request follows (``Pointing.observe_after``), by
+        obsid (see :meth:`_rule_release`)."""
+        self._waits: dict[int, tuple[WaitAfter, ...]] = {}
+        """The waits of each request (``Pointing.wait_after``), by obsid."""
+        self._waiters: dict[tuple[str, str | int], list[tuple[int, float]]] = {}
+        """The requests that wait after each activity, request and category,
+        with the seconds each waits."""
         for target in self.targets:
-            if getattr(target, "observe_after", None):
-                raise ValueError(
-                    f"target {target.obsid} follows other requests "
-                    "(observe_after), which the planning schedulers do not "
-                    "support; use dispatch"
-                )
-            if getattr(target, "wait_after", None):
-                raise ValueError(
-                    f"target {target.obsid} waits after something else "
-                    "(wait_after), which the planning schedulers do not "
-                    "support; use dispatch"
-                )
+            after = getattr(target, "observe_after", None)
+            waits = getattr(target, "wait_after", None)
+            # A test double's target follows nothing and waits for nothing.
+            if isinstance(after, list) and after:
+                self._follows[int(target.obsid)] = tuple(int(o) for o in after)
+            if isinstance(waits, list) and waits:
+                self._waits[int(target.obsid)] = tuple(waits)
+                for wait in waits:
+                    self._waiters.setdefault(wait.key, []).append(
+                        (int(target.obsid), float(wait.seconds))
+                    )
+        self._rule_timeline: Sequence[_Block] | None = None
+        """The timeline a placement is being tried on where that is not
+        :attr:`timeline`: a decoder's (see :meth:`_rule_release`)."""
         self.start_drive_state = start_drive_state
         """Where the solar-array drive is when the horizon starts; its
         configured initial state if None."""
@@ -1890,6 +1909,7 @@ class PriorityScheduler:
                 )
         self._energy = self._charged_energy(self.timeline)
         self._place_consecutive_groups()
+        self._place_at_openings()
         if self._skip_unused_activities():
             # The group was laid out around an activity that is now skipped:
             # lay the timeline out again without it.
@@ -1911,6 +1931,62 @@ class PriorityScheduler:
             self._place_requests(self._with_allocated_time(self._requests()))
         finally:
             self._placing_groups = False
+
+    def _reserves_opening(self, target: Pointing) -> bool:
+        """Whether the plan places ``target`` at its opening before it
+        places other science: it collects at its opening
+        (``Pointing.collect_at_opening``), the opening is an earliest start
+        of its own after the plan begins, and none of it has been collected,
+        committed or placed. A target with visit windows or in a consecutive
+        group is not placed this way."""
+        obsid = int(target.obsid)
+        return (
+            getattr(target, "collect_at_opening", False) is True
+            and target.earliest_start is not None
+            and float(target.earliest_start) > self.ctx.ustart
+            and not target.visit_windows
+            and not any(
+                obsid in group.members
+                for group in self.config.observation_groups.consecutive
+            )
+            and not target.collected_seconds > 0.0
+            and not self.reserved_seconds.get(obsid, 0.0) > 0.0
+            and not any(
+                int(block.entry.obsid) == obsid
+                for block in self.timeline
+                if not block.is_fixed
+            )
+        )
+
+    def _place_at_openings(self) -> None:
+        """Place one snapshot of each request that collects at its opening
+        (see :meth:`_reserves_opening`) before any other science is planned.
+
+        The snapshot begins collecting at the opening, or as soon after it
+        as the fixed blocks allow, and then stays where it is: every planner
+        plans the remaining science around it, and a snapshot placed before
+        it ends in time for the slew from its own attitude and the setup.
+        The rest of the request's exposure is placed with the other science.
+        """
+        if not any(self._reserves_opening(target) for target in self.targets):
+            return
+        placed = set(self._movable)
+        unplaced = list(self.unplaced)
+        self._placing_openings = True
+        try:
+            requests = self._requests()
+            for request in requests:
+                request.remaining = min(request.remaining, float(request.target.ss_max))
+            self._rest_of = {}
+            self._place_requests(requests)
+        finally:
+            self._placing_openings = False
+        # A request that has no place at its opening is placed with the rest.
+        self.unplaced = unplaced
+        for block in self.timeline:
+            if id(block) not in placed:
+                # It does not move later to make room before it.
+                self._movable.pop(id(block), None)
 
     def _recorder_ledger(self) -> RecorderLedgers:
         return RecorderLedgers(
@@ -2319,8 +2395,11 @@ class PriorityScheduler:
         while active:
             shares = program_shares(self._program_seconds)
             pool = active
+            if self._follows:
+                # A request waits for the requests it follows to be placed.
+                pool = [r for r in active if self._may_follow_now(r)]
             if following is not None:
-                members = [r for r in active if r.group is following and r.wants_more]
+                members = [r for r in pool if r.group is following and r.wants_more]
                 if members:
                     pool = members
                 else:
@@ -2330,7 +2409,10 @@ class PriorityScheduler:
             if not pool:
                 # Every remaining request follows a group member that this
                 # plan is not placing, so none of them can be placed.
+                waiting = len(active)
                 self._drop_members_waiting(active)
+                if self._follows and len(active) == waiting:
+                    self._drop_followers_waiting(active)
                 following = None
                 continue
             # The original order breaks ties only; a merge can change value
@@ -2517,6 +2599,30 @@ class PriorityScheduler:
             if left >= snapshot_min_seconds(target, self.ctx.step_size):
                 return obsid
         return None
+
+    def _may_follow_now(self, request: _Request) -> bool:
+        """Whether every request that ``request`` follows
+        (``Pointing.observe_after``) has its exposure used by what is on the
+        timeline, so that ``request`` can be placed after it."""
+        return all(
+            self._observed_before(obsid, self.timeline)
+            for obsid in self._follows.get(int(request.target.obsid), ())
+        )
+
+    def _drop_followers_waiting(self, active: list[_Request]) -> None:
+        """Remove each request that follows a request
+        (``Pointing.observe_after``) whose exposure this plan does not use:
+        it is left for a later plan."""
+        dropped = [r for r in active if not self._may_follow_now(r)]
+        active[:] = [r for r in active if self._may_follow_now(r)]
+        for request in dropped:
+            self._log(
+                self.ctx.ustart,
+                f"Target {request.target.obsid} follows "
+                f"{list(self._follows[int(request.target.obsid)])}, which this "
+                "plan does not observe in full: it is not placed",
+                request.target.obsid,
+            )
 
     def _drop_members_waiting(self, active: list[_Request]) -> None:
         """Remove each request whose consecutive group has an earlier member
@@ -3110,6 +3216,8 @@ class PriorityScheduler:
                     remaining = target.per_visit_seconds * min(len(candidates), 1)
             grouped = merit_model.groups.position(int(target.obsid)) is not None
             if not self._in_this_pass(grouped):
+                continue
+            if self._placing_openings and not self._reserves_opening(target):
                 continue
             if (
                 target.done
@@ -4649,6 +4757,10 @@ class PriorityScheduler:
         request = self._movable.get(id(block))
         if request is None:
             return False
+        if (self._follows or self._waits) and self._in_a_rule(request):
+            # Its place among the requests it follows, waits after or is
+            # waited after by is fixed.
+            return False
         if request.group is not None and request.group.consecutive:
             # Its place among its group's blocks is fixed.
             return False
@@ -4658,6 +4770,19 @@ class PriorityScheduler:
         return end is not None and self._last_visit.get(
             int(request.target.obsid)
         ) == float(end)
+
+    def _in_a_rule(self, request: _Request) -> bool:
+        """Whether the request follows or waits after something, or another
+        request follows it or waits after it or its category
+        (``Pointing.observe_after``, ``Pointing.wait_after``)."""
+        obsid = int(request.target.obsid)
+        return (
+            obsid in self._follows
+            or obsid in self._waits
+            or ("request", obsid) in self._waiters
+            or ("category", request.category.name) in self._waiters
+            or any(obsid in first for first in self._follows.values())
+        )
 
     def _next_visit_after(self, block: _Block, start: int) -> _Block | None:
         """The next placed visit of ``block``'s target from timeline position
@@ -4921,6 +5046,134 @@ class PriorityScheduler:
         begin late does, else when it does."""
         return block.latest_ready if block.latest_ready is not None else block.ready
 
+    def _ends_in(self, block: _Block) -> list[tuple[tuple[str, str | int], float]]:
+        """What ``block`` ends, for the requests that wait after it
+        (``Pointing.wait_after``), each with when: an activity's block ends
+        the activity, an observation's last collection ends its request and
+        its category, and a stretch of an activity taken beside an
+        observation ends the activity. A block that may begin late counts
+        from the latest end it was reserved with."""
+        ends: list[tuple[tuple[str, str | int], float]] = []
+        entries = block.steps or [block.entry]
+        if block.is_activity:
+            ends.append((("activity", str(block.entry.name)), float(block.end)))
+        elif not block.is_fixed:
+            stops = [
+                float(entry.collection_end)
+                for entry in entries
+                if entry.collection_end is not None
+            ]
+            if stops:
+                obsid = int(block.entry.obsid)
+                category = self.config.observation_categories.get_category(obsid)
+                ends.append((("request", obsid), max(stops)))
+                ends.append((("category", category.name), max(stops)))
+        for entry in entries:
+            for stretch in entry.parallel_activities:
+                ends.append((("activity", stretch.name), float(stretch.end)))
+        return ends
+
+    def _observed_before(self, obsid: int, before: Sequence[_Block]) -> bool:
+        """Whether the request ``obsid`` has used its exposure once the
+        blocks ``before`` have run: less is left than a visit of its
+        sequence or its minimum snapshot, as dispatch counts a request
+        observed. The exposure it has delivered and the science committed
+        outside the timeline count with the blocks. A request that is not
+        among the targets has not been observed."""
+        target = self._targets_by_obsid.get(obsid)
+        if target is None:
+            return False
+        exptime = target.exptime if target.exptime is not None else target.ss_max
+        left = (
+            float(exptime)
+            - self.reserved_seconds.get(obsid, 0.0)
+            - sum(
+                _collection_seconds(block)
+                for block in before
+                if not block.is_fixed and int(block.entry.obsid) == obsid
+            )
+        )
+        need = (
+            float(target.sequence.science_seconds)
+            if target.sequence is not None
+            else float(snapshot_min_seconds(target))
+        )
+        return left <= TIME_TOLERANCE_S or left < need
+
+    def _rule_release(
+        self, request: _Request, gap_start: float
+    ) -> tuple[float | None, float | None] | None:
+        """What the requests a request follows and waits after, and those
+        that wait after it, allow a snapshot of it in the gap that opens at
+        ``gap_start``: the earliest its collection may begin and the latest
+        it may end, each None where nothing bounds it, or None where the
+        snapshot may not be placed in the gap at all.
+
+        The timeline is read in time order, whatever order its blocks were
+        placed in. A request that follows others (``Pointing.observe_after``)
+        is placed only after the blocks that use each one's exposure. A
+        request that waits (``Pointing.wait_after``) begins collecting no
+        sooner than each wait after the last end, before the gap, of what
+        the wait names; an end before the horizon comes from the start
+        state. A snapshot of something a placed request waits after ends
+        that wait before the request's next collection after the gap.
+        """
+        obsid = int(request.target.obsid)
+        timeline = (
+            self._rule_timeline if self._rule_timeline is not None else self.timeline
+        )
+        follows = self._follows.get(obsid, ())
+        waits = self._waits.get(obsid, ())
+        before = (
+            [b for b in timeline if b.end <= gap_start + TIME_TOLERANCE_S]
+            if follows or waits
+            else []
+        )
+        if any(not self._observed_before(first, before) for first in follows):
+            return None
+        floor: float | None = None
+        if waits:
+            last = self._last_ended(before)
+            floor = max(
+                (last[wait.key] + wait.seconds for wait in waits if wait.key in last),
+                default=None,
+            )
+        cap: float | None = None
+        waiting = [
+            *self._waiters.get(("request", obsid), ()),
+            *self._waiters.get(("category", request.category.name), ()),
+        ]
+        for block in timeline if waiting else ():
+            if block.is_fixed or block.end <= gap_start + TIME_TOLERANCE_S:
+                continue
+            begins = float(block.entry.collection_begin or block.ready)
+            for waiter, seconds in waiting:
+                if int(block.entry.obsid) == waiter:
+                    cap = (
+                        begins - seconds if cap is None else min(cap, begins - seconds)
+                    )
+        return floor, cap
+
+    def _last_ended(
+        self, blocks: Sequence[_Block]
+    ) -> dict[tuple[str, str | int], float]:
+        """When each activity, request and category that a request waits
+        after last ended, before the horizon or in ``blocks``."""
+        last = (
+            {
+                key: end
+                for key, end in self.start_state.last_ended.items()
+                if key in self._waiters
+            }
+            if self.start_state is not None
+            else {}
+        )
+        for block in blocks:
+            for key, end in self._ends_in(block):
+                if key in self._waiters and end > last.get(key, -inf):
+                    last[key] = end
+        return last
+
     def _fit_in_gap(
         self,
         request: _Request,
@@ -4990,6 +5243,14 @@ class PriorityScheduler:
             return None
         earliest = self._earliest_start(pred)
         horizon_end = self.ctx.uend if until is None else min(until, self.ctx.uend)
+        floor: float | None = None
+        if self._follows or self._waits:
+            release = self._rule_release(request, earliest)
+            if release is None:
+                return None
+            floor, cap = release
+            if cap is not None:
+                horizon_end = min(horizon_end, cap)
         gap_end = self._reserved_ready(succ) if succ is not None else horizon_end
         start = earliest
         if not_before is not None:
@@ -5071,6 +5332,8 @@ class PriorityScheduler:
 
             collection_begin = float(slew.slewend) + timing.setup_seconds
             earliest_start = request.earliest_start
+            if floor is not None:
+                earliest_start = max(earliest_start or floor, floor)
             if (
                 earliest_start is not None
                 and 0.0 < earliest_start - collection_begin <= self.ctx.step_size

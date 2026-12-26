@@ -146,7 +146,8 @@ class Pointing(PlanEntry):
             "the time its setup begins. False: dispatch selects the target "
             "when its window "
             "opens, and collection begins a slew and the setup later. The "
-            "planners begin collection at the opening with either value"
+            "planners place a request that sets it and has an earliest "
+            "start at its opening before they place other science"
         ),
     )
     observe_after: list[int] = Field(
@@ -158,8 +159,8 @@ class Pointing(PlanEntry):
             "has less exposure left than its minimum snapshot. Other "
             "observations may fall between them. A request named here that "
             "is never observed, or is not in the run, keeps this one from "
-            "being observed. The planning schedulers refuse a target that "
-            "sets it"
+            "being observed. The planning schedulers place it after the "
+            "observations that use each one's exposure"
         ),
     )
     wait_after: list[WaitAfter] = Field(
@@ -172,7 +173,8 @@ class Pointing(PlanEntry):
             "collects at its opening may be selected earlier, where its "
             "collection would still begin after every wait. Something named "
             "that has not ended in the run holds nothing back. The planning "
-            "schedulers refuse a target that sets it"
+            "schedulers begin its collection no sooner than each wait after "
+            "the last end before it in the plan"
         ),
     )
     sequence: ObservationSequence | None = Field(

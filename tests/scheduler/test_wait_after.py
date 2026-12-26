@@ -10,8 +10,6 @@ from pydantic import ValidationError
 from conops import QueueDITL, create_ditl
 from conops.config import Instrument, InstrumentMode, MissionConfig, Payload
 from conops.config.observation_categories import ObservationCategory
-from conops.ditl import RollingHorizonDITL
-from conops.schedulers import PriorityScheduler
 from conops.targets import Pointing, ScheduledActivity, TargetQueue, WaitAfter
 
 from .planning_scenario import BEGIN, HOUR, MIN, PATCH, T0, make_config, make_target
@@ -355,25 +353,3 @@ class TestParallelActivity:
             if f"request {FAINT} waits after it" in e.description
         ]
         assert len(events) == 1
-
-
-class TestPlanners:
-    def test_a_planner_refuses_the_setting(self) -> None:
-        config = _config()
-        targets = _targets(config, WaitAfter(request=BRIGHT, seconds=WAIT))
-        with pytest.raises(ValueError, match="wait_after"):
-            PriorityScheduler(config, targets, BEGIN, END)
-
-    def test_rolling_replanning_refuses_the_setting(self) -> None:
-        config = _config()
-        ditl = RollingHorizonDITL(
-            config,
-            _targets(config, WaitAfter(request=BRIGHT, seconds=WAIT)),
-            begin=BEGIN,
-            end=END,
-            horizon=timedelta(hours=5),
-            replan_interval=timedelta(hours=2),
-        )
-        ditl.step_size = 60
-        with pytest.raises(ValueError, match="wait_after"):
-            ditl.calc()
