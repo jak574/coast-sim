@@ -170,6 +170,10 @@ This differs from a category's ``cadence_seconds``, which spaces visits by a
 minimum interval without fixing when they happen. Use visit windows when the times
 themselves matter, and a category cadence when only the spacing does.
 
+A request that needs one visit and can take it in any one of its windows also sets
+``any_visit_window=True``. Dispatch then visits the target once and drops its other
+windows, and the planning schedulers refuse the request (see :doc:`planning`).
+
 Where the spacing matters but the first visit may be taken whenever it fits, give
 the target a :class:`~conops.targets.VisitSeries` in place of visit windows. The
 scheduler places the first visit; each later visit is then due a whole number of

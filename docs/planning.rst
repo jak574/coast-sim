@@ -173,6 +173,52 @@ science collected before the cut still counts in the totals. If the window close
 before the visit can be taken again, the window is missed, dispatch logs the miss,
 and the target goes on to its later windows.
 
+One visit in any one of several windows
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+A request that needs one visit and has several alternative times for it, such as an
+observation that can be made in either of two windows days apart, sets
+``any_visit_window=True`` together with its ``visit_windows``. The target then asks
+for one visit in total, and unless its exposure is given, its exposure is the
+science of that one visit.
+
+Dispatch selects the target only while one of its windows is open, and it treats the
+earliest window that has not yet closed as the target's window. The urgency term
+rises toward that window's deadline, and the look-ahead for timed requests keeps
+time for that window's latest start, or for its opening when the target sets
+``protect_opening``. Once a whole visit has been collected in one window, the target
+is done and its other windows are dropped. If a window closes without a visit, the
+next window is used in the same way. A visit that is cut short does not count as the
+visit, as for any target with windows, so it is taken again whole in the same window
+while that window is open, or in a later window otherwise.
+
+A consecutive observation group with no window of its own waits for each window of
+such a target that would close while the group runs, as it does for the windows of
+any target with visit windows. ``visit_table`` reports the windows of such a target
+as ``missed`` only when no window has a whole visit.
+
+The setting cannot be combined with ``visit_series``. It is honored by dispatch
+only. A planning scheduler raises an error when it is given a target that sets it,
+in a planned run and in rolling replanning alike. The setting is a field of
+:class:`~conops.targets.Pointing`, so the request is built as a ``Pointing`` and
+given to ``create_ditl`` or to ``queue.add_request``; ``queue.add`` has no argument
+for it.
+
+.. code-block:: python
+
+   from conops.targets import Pointing, VisitWindow
+
+   # One two-hour visit, begun in either of two windows four days apart.
+   Pointing(
+       config=config, obsid=30000, name="either window", ra=40, dec=-10,
+       merit=80, ss_max=2 * 3600,
+       visit_windows=[
+           VisitWindow(start="2026-03-02T00:00:00Z", deadline="2026-03-02T06:00:00Z"),
+           VisitWindow(start="2026-03-06T00:00:00Z", deadline="2026-03-06T06:00:00Z"),
+       ],
+       any_visit_window=True,
+   )
+
 Moving targets
 ^^^^^^^^^^^^^^
 
