@@ -1045,6 +1045,30 @@ because it was skipped (``skip_if_unused_seconds``) or left undone
 A ``fixed`` activity can repeat only with the shortest and longest interval
 equal, and a thruster dump or a safe hold cannot repeat.
 
+A planner builds its plan before any repeat has begun, so it cannot count a
+repeat's window from the time the one before it began. It gives each repeat a
+window chosen so that any start in it is between the shortest and the longest
+interval after any start in the window of the repeat before it. The window of a
+repeat opens the shortest interval after the window before it closes, and it is
+half as long as the difference between the two intervals, or shorter where the
+window before it is longer than that. With a range of 10 to 14 hours and a first
+activity that does not slide, the second repeat may begin from 10 to 12 hours
+after the first activity's start, and the third from 10 to 12 hours after the
+second window closes. The first activity keeps its ``begin``. The time it may
+slide, together with the time before ``begin`` in which it may be taken beside
+observations, is limited to the difference between the two intervals. A part of
+a later repeat is taken beside observations from the time its window opens, and
+the first part of a repeat that is never a block (``parallel_only``) is taken no
+later than the time its window closes. Each repeat has its own obsid, counted on
+from the highest obsid of the activities given.
+
+A rolling run gives the planner these windows at every replan. Once a repeat has
+begun in the part of the plan that is flown or committed, as a block or as a
+stretch beside an observation, the window of the next repeat is the shortest to
+the longest interval after that time, as in dispatch. The obsid of a repeat is
+the same in every plan of the run, so a repeat that was held is not planned
+again.
+
 Keeping an activity clear of requests
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
@@ -1092,9 +1116,21 @@ last ended (see `A wait after an activity or another observation`_).
 
 A ``fixed`` activity cannot have exclusions.
 
-``repeat_interval_seconds`` and ``exclusions`` are applied by dispatch. The
-planners and a rolling planned run raise ``ValueError`` when given an activity
-that sets either.
+Planned and rolling runs move a block clear of each ``earliest_start`` in the
+same way, before they place science. A plan also has the time at which each
+observation begins to collect, so the planners apply ``before_seconds`` to those
+times as well, for requests with and without an ``earliest_start``. The block is
+reserved before science is placed, and an observation of a named request that
+comes after the block begins to collect no sooner than ``before_seconds`` after
+the block's latest end, which is the rule ``wait_after`` gives a request. The
+stretches of a parallel activity are derived from the finished plan. No
+simulation step of a stretch falls within ``before_seconds`` before the time an
+observation of a named request begins to collect, or before its
+``earliest_start``, and with ``inside=True`` no stretch is taken beside such an
+observation or in the slew into it. Every observation of the request is counted,
+so a request that is observed in several parts keeps the activity clear of the
+start of each part. The wait after a block is recorded under the activity's
+name, so it also applies after another activity that has the same name.
 
 Scheduled activities in dispatch
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -1638,9 +1674,11 @@ observation of a named request or category where it would end less than the wait
 before an observation, later in the plan, of the request that waits. The wait
 applies to the start of collection for every request, so a planned request can slew
 and set up during the wait, which dispatch allows only with ``collect_at_opening``.
-A rolling run takes no step of a parallel activity beside an observation of a
-request that waits after it, or where the step would end less than the wait before a
-planned observation of such a request begins collecting. The solver models of the
+The stretches of a parallel activity are derived once the plan is finished, in a
+planned run and at each replan of a rolling run. No stretch is taken beside an
+observation of a request that waits after the activity, or in the slew into one, and
+no step of a stretch ends less than the wait before an observation of such a request
+begins collecting later in the plan. The solver models of the
 MIP and CP-SAT planners do not contain the wait: the observations a model selects
 are placed in its order under the wait, which can leave idle time before a request
 that waits. Where that order leaves a waiting request out, the ``mip_only`` and

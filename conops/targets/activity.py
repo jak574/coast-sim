@@ -13,7 +13,7 @@ activity entries.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from datetime import datetime, timezone
 from typing import Literal
 
@@ -69,9 +69,10 @@ class ActivityExclusion(BaseModel):
         allow_inf_nan=False,
         description=(
             "No part of the activity falls within this many seconds before "
-            "the start of such a request. The start counted is the "
+            "the start of such a request. The start dispatch counts is the "
             "request's earliest_start; a request without one has no start "
-            "that is known ahead, and the activity is not kept from it"
+            "that is known ahead, and dispatch does not keep the activity "
+            "from it"
         ),
     )
     inside: bool = Field(
@@ -211,9 +212,11 @@ class ScheduledActivity(BaseModel):
             "each repeat a start that many seconds (the shortest) after the "
             "one before it began, and lets it slide to the longest; the "
             "first is held at begin, with slide_seconds. Repeats are made "
-            "while they would start before the run ends. Dispatch applies "
-            "it; the planners do not accept it. None: the activity is held "
-            "once"
+            "while they would start before the run ends. A planner gives "
+            "each repeat a window from which every start is in range of "
+            "every start in the window before it; a rolling run counts the "
+            "next window from a repeat that has begun. None: the activity "
+            "is held once"
         ),
     )
     exclusions: tuple[ActivityExclusion, ...] = Field(
@@ -223,8 +226,9 @@ class ScheduledActivity(BaseModel):
             "named requests or of the requests of a category. Dispatch moves "
             "the activity's start, within the time it may slide, to where no "
             "part of the activity falls in them, and takes no part of a "
-            "parallel activity in them. Dispatch applies it; the planners do "
-            "not accept it"
+            "parallel activity in them. The planners do the same, and also "
+            "keep the activity clear of the time each observation of such a "
+            "request begins to collect in the plan"
         ),
     )
 
@@ -612,16 +616,148 @@ def assign_obsids(
     return assigned
 
 
-def refuse_dispatch_only(activities: Sequence[ScheduledActivity]) -> None:
-    """Raise where an activity uses a setting that only a dispatch run
-    applies, for the planners, which would otherwise ignore it."""
+def exclusion_starts(
+    activity: ScheduledActivity,
+    targets: Iterable[object],
+    category_of: Callable[[object], str],
+) -> list[tuple[float, float]]:
+    """The request starts ``activity`` keeps clear of, each with the seconds
+    before it that are kept clear (``ScheduledActivity.exclusions``): the
+    ``earliest_start`` of each of ``targets`` that an exclusion with
+    ``before_seconds`` names, by its name or by the category
+    ``category_of`` gives it."""
+    starts: list[tuple[float, float]] = []
+    for target in targets:
+        start = getattr(target, "earliest_start", None)
+        if not isinstance(start, (int, float)) or isinstance(start, bool):
+            continue
+        name, category = str(getattr(target, "name", "")), category_of(target)
+        starts.extend(
+            (float(start), exclusion.before_seconds)
+            for exclusion in activity.exclusions
+            if exclusion.before_seconds and exclusion.applies_to(name, category)
+        )
+    return starts
+
+
+def exclusion_waits(
+    activities: Iterable[ScheduledActivity],
+    targets: Iterable[object],
+    category_of: Callable[[object], str],
+) -> dict[int, tuple[tuple[str, float], ...]]:
+    """The time each of ``targets`` leaves after the activities that keep
+    clear of it (``ActivityExclusion.before_seconds``), by the target's
+    obsid: the name of each such activity with the seconds kept clear."""
+    waits: dict[int, tuple[tuple[str, float], ...]] = {}
     for activity in activities:
-        for setting in ("repeat_interval_seconds", "exclusions"):
-            if getattr(activity, setting):
-                raise ValueError(
-                    f"activity {activity.name!r} sets {setting}, which a "
-                    "dispatch run applies and a planned or rolling run does not"
+        for exclusion in activity.exclusions:
+            if not exclusion.before_seconds:
+                continue
+            for target in targets:
+                obsid = int(getattr(target, "obsid"))
+                wait = (activity.name, exclusion.before_seconds)
+                if wait not in waits.get(obsid, ()) and exclusion.applies_to(
+                    str(getattr(target, "name", "")), category_of(target)
+                ):
+                    waits[obsid] = (*waits.get(obsid, ()), wait)
+    return waits
+
+
+def with_repeats(
+    activities: Sequence[ScheduledActivity],
+    *,
+    run_begin: float,
+    run_end: float,
+    clear: Callable[[ScheduledActivity], ScheduledActivity] | None = None,
+    started: Mapping[int, float] | None = None,
+) -> tuple[list[ScheduledActivity], dict[int, float], dict[int, float]]:
+    """``activities``, which have obsids, as a planner reserves them: each
+    repeating activity (``repeat_interval_seconds``) replaced by its repeats
+    up to ``run_end``, and each activity moved by ``clear``, which keeps it
+    clear of its exclusions.
+
+    A plan is built before any repeat has begun, so each repeat is given a
+    window from which every start is within the shortest and the longest
+    interval of every start in the window of the repeat before it. The
+    window of a repeat opens the shortest interval after the window before
+    it closes, and is half as long as the difference of the two intervals,
+    or shorter where the window before it is longer than that. The first
+    repeat keeps its start, and may slide and be taken beside observations
+    ahead of its start over no more than the difference of the two
+    intervals. Where ``started`` has when a repeat began, by obsid, the
+    next repeat's window is the shortest to the longest interval after it,
+    as in dispatch.
+
+    Returns the activities, none of which repeats, with the earliest a
+    part of each repeat may be taken beside an observation and the latest
+    its first part may begin, both by obsid. The repeats after the first
+    have the obsids that follow the highest activity obsid given, in the
+    order of the repeats, so they are the same in every plan of a run.
+    """
+    began = started or {}
+    placed: list[ScheduledActivity] = []
+    earliest: dict[int, float] = {}
+    begin_by: dict[int, float] = {}
+    series = [a for a in activities if a.repeat_interval_seconds is not None]
+    top = max(
+        (
+            a.obsid
+            for a in activities
+            if a.obsid is not None and ACTIVITY_OBSID <= a.obsid < CHARGE_OBSID
+        ),
+        default=ACTIVITY_OBSID - 1,
+    )
+
+    def moved(activity: ScheduledActivity) -> ScheduledActivity:
+        return activity if clear is None else clear(activity)
+
+    for activity in activities:
+        if activity.repeat_interval_seconds is None:
+            placed.append(moved(activity))
+            continue
+        assert activity.obsid is not None, "assign_obsids first"
+        shortest, longest = activity.repeat_interval_seconds
+        slack = longest - shortest
+        number = next(n for n, other in enumerate(series) if other is activity)
+        obsid = activity.obsid
+        begin = activity.begin
+        latest = begin + min(activity.slide_seconds, slack)
+        floor = max(activity.parallel_from, latest - slack)
+        index = 0
+        while True:
+            one = moved(
+                activity.model_copy(
+                    update={
+                        "begin": begin,
+                        "slide_seconds": latest - begin,
+                        "obsid": obsid,
+                        "repeat_interval_seconds": None,
+                    }
                 )
+            )
+            if one.begin > latest:
+                # No time in the window is clear of the exclusions.
+                floor = latest = one.begin
+            if (
+                index == 0
+                or obsid in began
+                or latest + activity.duration_seconds > run_begin
+            ):
+                placed.append(one)
+                earliest[obsid] = floor
+                begin_by[obsid] = latest
+            if obsid in began:
+                begin = floor = began[obsid] + shortest
+                latest = began[obsid] + longest
+            else:
+                begin = latest + shortest
+                latest = min(begin + slack / 2.0, floor + longest)
+                floor = begin
+            if begin >= run_end:
+                break
+            index += 1
+            obsid = top + 1 + (index - 1) * len(series) + number
+    return sorted(placed, key=lambda a: a.begin), earliest, begin_by
 
 
 def periodic_activities(

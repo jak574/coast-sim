@@ -30,7 +30,7 @@ from ..config.observation_groups import ObservationGroup, group_start_wait
 from ..config.observation_timing import ObservationTiming
 from ..config.solar_panel import SolarArrayDriveState
 from ..ditl.ditl_log import DITLLog
-from ..ditl.plan_validator import entry_obstype
+from ..ditl.plan_validator import PLAN_SCIENCE_OBSTYPES, entry_obstype
 from ..simulation.coverage import StationCoverage
 from ..simulation.passes import Pass
 from ..simulation.slew import Slew
@@ -43,13 +43,15 @@ from ..targets import (
     WaitAfter,
     assign_obsids,
 )
-from ..targets.activity import refuse_dispatch_only
 from ..targets.activity import (
     CHARGE_OBSID,
     DUMP_WAIT_OBSID,
     SAFE_HOLD_OBSID,
     SLEW_DUMP_OBSID,
+    exclusion_starts,
+    exclusion_waits,
     uses_instrument,
+    with_repeats,
 )
 from ..targets.merit import MeritBreakdown, MeritModel
 from ..targets.plan_entry import is_rounding_remainder, snapshot_min_seconds
@@ -57,7 +59,7 @@ from .allocator import AllocatedTime
 from .battery import MIN_CHARGE_SECONDS, Addition, Additions, Angles, BatteryLedger
 from .context import Attitude, SchedulingContext
 from .momentum import MomentumForecast, SpanCache
-from .parallel import Owner, parallel_stretches
+from .parallel import Owner, collection_begin, parallel_stretches
 from .recorder import RecorderAmount, RecorderLedgers, combine_amounts
 
 """Obsid of the first planned charge; the rest follow."""
@@ -237,6 +239,23 @@ class StartState(BaseModel):
     dumped_since_slew: bool = False
     """Whether a thruster dump has ended, or is committed to end, since that
     slew: the next slew then takes none."""
+    activities_placed: bool = False
+    """Whether the activities given with this state are already expanded
+    into their repeats and moved clear of their exclusions, as a rolling
+    run gives them (see :func:`~conops.targets.activity.with_repeats`)."""
+    exclusion_waits: dict[int, tuple[tuple[str, float], ...]] = Field(
+        default_factory=dict
+    )
+    """The time each request leaves after the activities that keep clear of
+    it, where the activities are placed (see
+    :func:`~conops.targets.activity.exclusion_waits`). A rolling run gives
+    it because its later plans no longer hold the activities that are done."""
+    repeat_from: dict[int, float] = Field(default_factory=dict)
+    """The earliest a part of each repeat may be taken beside an
+    observation, by the repeat's obsid, where the activities are placed."""
+    repeat_begin_by: dict[int, float] = Field(default_factory=dict)
+    """The latest the first part of each repeat may begin, by the repeat's
+    obsid, where the activities are placed."""
 
 
 class _Request(BaseModel):
@@ -706,7 +725,6 @@ class PriorityScheduler:
         activities: Sequence[ScheduledActivity] = (),
         start_momentum_eci_n_m_s: Sequence[float] | None = None,
     ) -> None:
-        refuse_dispatch_only(activities)
         # Revalidate reused configurations before building an ephemeris.
         config.recorder_views(refresh=True)
         self.config = config
@@ -716,7 +734,23 @@ class PriorityScheduler:
         }
         """The targets by obsid (see :meth:`_target_of`)."""
         self.activities = assign_obsids(activities)
-        """Fixed-time activities to reserve, in time order."""
+        """Fixed-time activities to reserve, in time order: each repeat of
+        a repeating activity is one of them."""
+        self._repeat_from: dict[int, float] = {}
+        """The earliest a part of each repeat may be taken beside an
+        observation, by obsid."""
+        self._repeat_begin_by: dict[int, float] = {}
+        """The latest the first part of each repeat may begin, by obsid."""
+        if start_state is not None and start_state.activities_placed:
+            self._repeat_from = dict(start_state.repeat_from)
+            self._repeat_begin_by = dict(start_state.repeat_begin_by)
+        else:
+            self.activities, self._repeat_from, self._repeat_begin_by = with_repeats(
+                self.activities,
+                run_begin=(simulation_start or begin).timestamp(),
+                run_end=(simulation_end or end).timestamp(),
+                clear=self._clear_of_requests,
+            )
         self._check_parallel_modes()
         self.dumps: list[ScheduledActivity] = []
         self.skipped_activities: list[ScheduledActivity] = []
@@ -851,6 +885,7 @@ class PriorityScheduler:
         """Link coverage for passes without spacecraft tracking, where the
         caller has it; built from the configuration otherwise."""
         self.start_state = start_state
+        self._wait_clear_of_activities()
         self.reserved_seconds = dict(reserved_seconds or {})
         self.reserved_visits = dict(reserved_visits or {})
         self.reserved_visit_windows = (
@@ -1393,6 +1428,124 @@ class PriorityScheduler:
         ]
         return [*held, *self.dumps, *waits]
 
+    def _category_name(self, target: object) -> str:
+        """The name of the observation category of ``target``."""
+        categories = self.config.observation_categories
+        return str(categories.get_category(int(getattr(target, "obsid"))).name)
+
+    def _clear_of_requests(self, activity: ScheduledActivity) -> ScheduledActivity:
+        """``activity`` with its start moved clear of the request starts its
+        exclusions name (``ScheduledActivity.exclusions``), as dispatch
+        moves it: the starts are the ``earliest_start`` of the requests. An
+        activity that is never a block has no start to move."""
+        if not activity.exclusions or activity.parallel_only:
+            return activity
+        return activity.clear_of(
+            exclusion_starts(activity, self.targets, self._category_name)
+        )
+
+    def _wait_clear_of_activities(self) -> None:
+        """Make each request that an activity keeps clear of
+        (``ActivityExclusion.before_seconds``) wait that long after the
+        activity, as a request with ``Pointing.wait_after`` does. A plan
+        knows when each observation begins, so no observation of such a
+        request begins to collect within that time after a block of the
+        activity, whether or not the request has an ``earliest_start``."""
+        state = self.start_state
+        waits = (
+            state.exclusion_waits
+            if state is not None and state.activities_placed
+            else exclusion_waits(self.activities, self.targets, self._category_name)
+        )
+        for obsid, after in waits.items():
+            for name, seconds in after:
+                self._waits[obsid] = (
+                    *self._waits.get(obsid, ()),
+                    WaitAfter(activity=name, seconds=seconds),
+                )
+                self._waiters.setdefault(("activity", name), []).append(
+                    (obsid, seconds)
+                )
+
+    def _stretch_limit(
+        self, entries: Sequence[PlanEntry]
+    ) -> Callable[[ScheduledActivity, PlanEntry, float, float], float]:
+        """How far a stretch of a parallel activity may run beside one of
+        the plan's ``entries``, for
+        :func:`~conops.schedulers.parallel.parallel_stretches`: a function
+        of the activity, the host entry and the time the stretch would run
+        from and to, that gives its start where no part may be taken.
+
+        An activity with exclusions (``ScheduledActivity.exclusions``) is
+        not taken beside an observation of a request it is kept from being
+        taken inside, and no simulation step of it falls in the time it
+        keeps clear before the start of a request: the request's
+        ``earliest_start``, as in dispatch, and the time each observation
+        of the request in the plan begins to collect.
+
+        A request that waits after an activity (``Pointing.wait_after``)
+        was placed from the ends the plan had then, before its stretches
+        were derived. So no stretch of the activity is taken beside an
+        observation of such a request, as in dispatch, and none ends
+        within the wait before such an observation begins to collect."""
+        step = float(self.ctx.step_size)
+        waiting: dict[str, dict[int, float]] = {}
+        for target in self.targets:
+            waits = getattr(target, "wait_after", None)
+            # A test double's target waits for nothing.
+            for wait in waits if isinstance(waits, list) else ():
+                if wait.activity is not None:
+                    seconds = waiting.setdefault(wait.activity, {})
+                    obsid = int(target.obsid)
+                    seconds[obsid] = max(seconds.get(obsid, 0.0), float(wait.seconds))
+        observed = [
+            (collection_begin(entry), self._owner_of(entry))
+            for entry in entries
+            if entry_obstype(entry) in PLAN_SCIENCE_OBSTYPES
+        ]
+        zones: dict[int, list[tuple[float, float]]] = {}
+
+        def zones_of(activity: ScheduledActivity) -> list[tuple[float, float]]:
+            assert activity.obsid is not None
+            if activity.obsid not in zones:
+                zones[activity.obsid] = sorted(
+                    [
+                        *exclusion_starts(activity, self.targets, self._category_name),
+                        *(
+                            (begins, exclusion.before_seconds)
+                            for begins, owner in observed
+                            for exclusion in activity.exclusions
+                            if exclusion.before_seconds
+                            and exclusion.applies_to(owner[1], owner[2])
+                        ),
+                        *(
+                            (begins, waits[owner[0]])
+                            for waits in (waiting.get(activity.name, {}),)
+                            for begins, owner in observed
+                            if owner[0] in waits
+                        ),
+                    ]
+                )
+            return zones[activity.obsid]
+
+        def limit(
+            activity: ScheduledActivity, entry: PlanEntry, at: float, until: float
+        ) -> float:
+            if entry_obstype(entry) in PLAN_SCIENCE_OBSTYPES:
+                obsid, name, category = self._owner_of(entry)
+                if obsid in waiting.get(activity.name, {}) or any(
+                    exclusion.inside and exclusion.applies_to(name, category)
+                    for exclusion in activity.exclusions
+                ):
+                    return at
+            for start, before in zones_of(activity):
+                if start - before < until and at < start:
+                    # Whole steps that end before the time kept clear.
+                    until = at + max(0.0, (start - before - at) // step) * step
+            return until
+
+        return limit
+
     def _check_parallel_modes(self) -> None:
         """Raise unless each parallel activity puts its instrument in one of
         that instrument's internal modes, as dispatch requires."""
@@ -1470,6 +1623,9 @@ class PriorityScheduler:
             taken=state.parallel_taken if state is not None else None,
             slews=state.parallel_slews if state is not None else (),
             last_owner=state.last_observed if state is not None else None,
+            repeat_from=self._repeat_from,
+            begin_by=self._repeat_begin_by,
+            kept_from=self._stretch_limit(entries),
             block_begins={
                 int(a.obsid): a.latest_start
                 for a, _ in prior.values()
