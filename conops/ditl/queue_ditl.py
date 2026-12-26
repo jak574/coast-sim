@@ -6059,9 +6059,20 @@ class QueueDITL(DITLMixin, DITLStats):
         mounted_telescope = (
             issubclass(type(target), PlanEntry) and target.uses_mounted_attitude()
         )
+        merit_change = sun_change or 0.0
+        if sun_change is None and self.config.targets.sun_vector_change_weight != 0.0:
+            # The merit term is on the change itself, with or without a
+            # thermal settling table and whatever the target's category.
+            merit_change = sun_vector_change_deg(
+                self.ephem,
+                execution_time,
+                (startra, startdec, startroll),
+                (endra, enddec, body_roll),
+            )
         return TargetSlewEstimate(
             slewtime=float(slewtime),
             slewdist=slewdist,
+            sun_vector_change_deg=merit_change,
             instrument_roll=endroll,
             spacecraft_attitude=(endra, enddec, body_roll)
             if mounted_telescope

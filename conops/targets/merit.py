@@ -8,7 +8,8 @@ the sum of two groups of terms:
   selection is frozen onto the plan entry and is what a Target of Opportunity
   must beat to interrupt the observation.
 - **Cost** terms say what the observation consumes from the current state: slew
-  distance and time, useful collection time and radiator exposure.
+  distance and time, the change of the Sun's direction in the body frame that
+  the slew makes, useful collection time and radiator exposure.
 
 Every dynamic value term is a weight times a factor bounded to [0, 1] (or
 [-1, 1] for the completion deficit), so no term can exceed its weight.
@@ -45,6 +46,9 @@ class MeritBreakdown(BaseModel):
     """Value added for being in the time a long-range allocation gives it."""
     slew_distance: float = 0.0
     slew_time: float = 0.0
+    sun_vector_change: float = 0.0
+    """The price of the change of the Sun's direction in the body frame that
+    the slew to the target makes; zero or negative for a positive weight."""
     collection: float = 0.0
     radiator: float = 0.0
     data: float = 0.0
@@ -86,6 +90,7 @@ class MeritBreakdown(BaseModel):
             self.value
             + self.slew_distance
             + self.slew_time
+            + self.sun_vector_change
             + self.collection
             + self.radiator
             + self.data
@@ -102,6 +107,7 @@ class MeritBreakdown(BaseModel):
             "allocation",
             "slew_distance",
             "slew_time",
+            "sun_vector_change",
             "collection",
             "radiator",
             "data",
