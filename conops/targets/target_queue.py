@@ -585,8 +585,13 @@ class TargetQueue:
 
     @staticmethod
     def _has_collected(target: Pointing) -> bool:
-        """Whether ``target`` has collected science. (A test double's target
-        has no number for it.)"""
+        """Whether ``target`` has collected science: the request's own
+        collection, where ``target`` is one visit of a request with a
+        pointing or roll of its own. (A test double's target has no number
+        for it.)"""
+        parent = getattr(target, "visit_parent", None)
+        if isinstance(parent, Pointing):
+            target = parent
         collected = getattr(target, "collected_seconds", 0.0)
         return isinstance(collected, (int, float)) and collected > 0
 
