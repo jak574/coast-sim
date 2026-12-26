@@ -5,7 +5,9 @@ from datetime import timedelta
 
 from conops import QueueScheduler
 from conops.config import MissionConfig
+from conops.config.observation_categories import ObservationCategory
 from conops.targets import Plan, Pointing, TargetQueue
+from conops.targets.pointing import WaitAfter
 
 from .planning_scenario import BEGIN, make_config, make_target
 
@@ -50,3 +52,46 @@ class TestObserveAfter:
 
         assert [e.obsid for e in plan] == [3]
         assert follower.exptime == 1200 and not follower.done
+
+
+class TestWaitAfter:
+    def _targets(self, config: MissionConfig, source: int) -> list[Pointing]:
+        """A request, one that waits 30 minutes after request ``source``,
+        and a 40 minute observation of lower merit."""
+        waiting = make_target(config, 2, 110.0, 10.0, merit=80)
+        waiting.wait_after = [WaitAfter(request=source, seconds=1800)]
+        return [
+            make_target(config, 1, 105.0, 10.0, merit=90),
+            waiting,
+            make_target(config, 3, 115.0, 10.0, merit=40, minutes=40),
+        ]
+
+    def test_request_is_planned_after_its_wait(self) -> None:
+        config = make_config(HOURS, open_sky=True)
+
+        plan = _schedule(config, self._targets(config, source=1))
+
+        assert [e.obsid for e in plan] == [1, 3, 2]
+        assert plan[2].begin >= plan[0].collection_end + 1800
+
+    def test_wait_after_a_category(self) -> None:
+        config = make_config(
+            HOURS,
+            open_sky=True,
+            categories=[ObservationCategory(name="bright", obsid_min=1, obsid_max=2)],
+        )
+        targets = self._targets(config, source=1)
+        targets[1].wait_after = [WaitAfter(category="bright", seconds=1800)]
+
+        plan = _schedule(config, targets)
+
+        assert [e.obsid for e in plan] == [1, 3, 2]
+        assert plan[2].begin >= plan[0].collection_end + 1800
+
+    def test_source_that_is_never_observed_imposes_no_wait(self) -> None:
+        config = make_config(HOURS, open_sky=True)
+
+        plan = _schedule(config, self._targets(config, source=99))
+
+        assert [e.obsid for e in plan] == [1, 2, 3]
+        assert plan[1].begin == plan[0].end

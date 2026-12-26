@@ -90,7 +90,10 @@ class QueueScheduler:
                 break
             utime += duration
             attitude = self._attitude(item)
-            self.plan.extend([self._observed(item)])
+            entry = self._observed(item)
+            self.plan.extend([entry])
+            if isinstance(self.queue, TargetQueue) and isinstance(entry, Pointing):
+                self._note_ended(self.queue, entry)
 
         return self.plan
 
@@ -168,6 +171,15 @@ class QueueScheduler:
             or request.exptime < snapshot_min_seconds(request)
         )
         return entry
+
+    @staticmethod
+    def _note_ended(queue: TargetQueue, entry: Pointing) -> None:
+        """Tell the queue when ``entry`` stopped collecting, for the requests
+        that wait after its request or its category
+        (``Pointing.wait_after``)."""
+        _, end = entry.collection_interval_between(entry.begin, entry.end)
+        queue.note_ended("request", int(entry.obsid), end)
+        queue.note_ended("category", queue.merit_model.category(entry).name, end)
 
     @staticmethod
     def _attitude(item: Pointing) -> Attitude:
