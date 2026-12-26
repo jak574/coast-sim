@@ -807,9 +807,12 @@ class TargetQueue:
             return [float(deadline)]
         return []
 
-    def consecutive_holds(self, utime: float) -> dict[int, str]:
+    def consecutive_holds(
+        self, utime: float, following: Mapping[int, str] | None = None
+    ) -> dict[int, str]:
         """The targets that a consecutive observation group keeps from being
-        selected at ``utime``, each with the reason.
+        selected at ``utime``, each with the reason. ``following`` is the
+        result of :meth:`order_holds`, where the caller has it.
 
         A consecutive group's targets are observed in the order of its
         members. A member waits for the members before it to finish, and
@@ -857,12 +860,16 @@ class TargetQueue:
                 # A group with no window of its own can begin later; a
                 # request whose window would close while the group runs
                 # cannot. The group waits for it (see group_start_wait).
+                # A request that follows one not yet observed cannot go
+                # before the group, so the group does not wait for it.
                 members = set(group.members)
+                if following is None:
+                    following = self.order_holds()
                 needed = sum(self._member_seconds(t) for t in unfinished)
                 closing = [
                     (obsid, closes)
                     for obsid, target in queued.items()
-                    if obsid not in members
+                    if obsid not in members and obsid not in following
                     for closes in self._windows_to_take(target, utime)
                 ]
                 wait = group_start_wait(
@@ -1346,7 +1353,8 @@ class TargetQueue:
             and not t.done
             and self._open_at(t, utime)
         ]
-        held = {**self.order_holds(), **self.consecutive_holds(utime)}
+        following = self.order_holds()
+        held = {**following, **self.consecutive_holds(utime, following)}
         if held:
             kept = [t for t in targets if int(t.obsid) not in held]
             if len(kept) < len(targets) and self.log is not None:

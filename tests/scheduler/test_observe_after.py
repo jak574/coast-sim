@@ -8,7 +8,7 @@ import pytest
 from pydantic import ValidationError
 
 from conops import QueueDITL, create_ditl
-from conops.config import MissionConfig
+from conops.config import MissionConfig, ObservationGroup, ObservationGroups
 from conops.ditl import RollingHorizonDITL
 from conops.schedulers import PriorityScheduler
 from conops.targets import Plan, Pointing, TargetQueue
@@ -114,6 +114,36 @@ class TestQueue:
         assert queue.request_openings(T0) == []
         first.record_collection(T0 + 40 * MIN, 40 * MIN)
         assert [obsid for _, _, obsid in queue.request_openings(T0 + HOUR)] == [SECOND]
+
+    def test_a_group_does_not_wait_for_a_held_request_with_a_deadline(self) -> None:
+        """A consecutive group with no window waits for a request outside
+        it whose deadline falls while the group would run. A request that
+        follows the group's first member cannot be observed before the
+        group, so the group begins."""
+        config = make_config(HOURS)
+        config.observation_groups = ObservationGroups(
+            groups=[ObservationGroup(name="c", members=[3, 1], consecutive=True)]
+        )
+        queue = TargetQueue(config=config, ephem=config.constraint.ephem)
+        for obsid in (3, 1):
+            queue.add_request(
+                make_target(
+                    config, obsid, *PATCH[obsid], merit=60, minutes=40, snapshot=20
+                )
+            )
+        outside = make_target(
+            config, FILLER, *PATCH[4], merit=50, minutes=10, deadline=T0 + 20 * MIN
+        )
+        queue.add_request(outside)
+        # Not held, the outside request can go first, and the group waits.
+        assert "waits for 100" in queue.consecutive_holds(T0)[3]
+        assert queue.get(ra=0, dec=0, utime=T0).obsid == FILLER
+        outside.observe_after = [3]
+        assert queue.order_holds() == {
+            FILLER: f"{FILLER} follows 3, which has not been observed"
+        }
+        assert queue.consecutive_holds(T0) == {1: "group 'c' observes 3 first"}
+        assert queue.get(ra=0, dec=0, utime=T0).obsid == 3
 
 
 class TestDispatch:
