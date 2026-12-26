@@ -212,6 +212,10 @@ class StartState(BaseModel):
     """Seconds of each activity that is never held as a block
     (``ScheduledActivity.parallel_only``) taken before ``time`` or in the
     entries committed before it, by the activity's obsid."""
+    last_observed: Owner | None = None
+    """The request of the last observation flown or committed before
+    ``time``: its obsid, name and category, for the activities tied to the
+    slew that leaves an observation (``ScheduledActivity.during_slew``)."""
     parallel_slews: tuple[tuple[float, float], ...] = ()
     """When each slew flown or committed before ``time`` ends, and the change
     of the Sun vector in the body frame over it, for the activities that
@@ -1331,6 +1335,7 @@ class PriorityScheduler:
             owner_of=self._owner_of,
             taken=state.parallel_taken if state is not None else None,
             slews=state.parallel_slews if state is not None else (),
+            last_owner=state.last_observed if state is not None else None,
         )
         by_obsid = {a.obsid: a for a in wanted}
         kept: list[PlanEntry] = []

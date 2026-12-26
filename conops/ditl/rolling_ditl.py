@@ -926,6 +926,10 @@ class RollingHorizonDITL(DITL):
         taken = self._parallel_taken_at(leading, utime)
         for activity in self.activities:
             assert activity.obsid is not None
+            if activity.during_slew is not None:
+                # Tied to slews, with no time of its own to bring forward.
+                activities.append(activity)
+                continue
             actual_start = activity_starts.get(activity.obsid)
             if activity.begin < self.ustart:
                 assumed = activity.hold_start_for_run(self.ustart)
@@ -1553,7 +1557,21 @@ class RollingHorizonDITL(DITL):
             and float(entry.slewtime or 0.0) > 0.0
             and float(entry.begin) < cutoff
         }
+        observed = [
+            entry
+            for entry in committed
+            if entry_obstype(entry) in PLAN_SCIENCE_OBSTYPES
+        ]
+        last = max(observed, key=lambda e: float(e.begin), default=None)
+        target = self._target_for(int(last.obsid)) if last is not None else None
         return {
+            "last_observed": None
+            if last is None
+            else (
+                int(last.obsid),
+                str(last.name if target is None else target.name),
+                self.merit_model.categories.get_category(int(last.obsid)).name,
+            ),
             "parallel_taken": {k: v for k, v in taken.items() if k in only},
             "parallel_slews": tuple(sorted(slews.values())),
         }

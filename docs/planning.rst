@@ -944,8 +944,15 @@ Where ``begin`` is given, slews that begin before it are not used. An activity w
 ``skip_if_unused_seconds`` or ``settled_seconds``, and ``"settle"`` is the only
 time ``parallel_during`` can add to the slew.
 
-``during_slew`` is applied by dispatch. The planners and a rolling planned run
-raise ``ValueError`` when given an activity that sets it.
+Planned and rolling runs apply ``during_slew`` to the order of observations the
+finished plan has, so a planner that moves an observation changes which slews
+host the activity. The planner writes each stretch on the entry whose slew it is
+taken in, and skips the slew between two entries of one request, such as the
+steps of a sequence visit. A rolling replan keeps the stretch on an entry it has
+committed and tells the next plan which request was observed last, for the
+activities tied to the slew that leaves an observation. A planner does not take
+an activity in a thruster dump that flies the slew away from an observation,
+which dispatch does where the dump fires at the next observation's attitude.
 
 Sliding and fixed activities
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^

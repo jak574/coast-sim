@@ -15,7 +15,8 @@ from conops.config import (
     SchedulerMode,
 )
 from conops.ditl import DITL
-from conops.targets import Pointing, ScheduledActivity
+from conops.targets import ActivitySlew, Pointing, ScheduledActivity
+from conops.targets.sequence import ObservationSequence, SequenceStep
 
 from .planning_scenario import (
     HOUR,
@@ -38,6 +39,9 @@ from .test_parallel_activities import (
     _config,
     _targets,
 )
+from .test_slew_activities import INTO_FAINT, LEAVING_FAINT, _darks
+from .test_slew_activities import _config as slew_config
+from .test_slew_activities import _targets as slew_targets
 
 REPLAN = 10 * MIN
 
@@ -77,13 +81,14 @@ def blocks(ditl: DITL, name: str = CALIBRATION) -> list[float]:
     return [float(e.end) - float(e.begin) for e in ditl.plan if e.name == name]
 
 
-def planned(ditl: DITL, name: str = CALIBRATION) -> list[tuple[float, float]]:
-    """The stretches of the activity on the plan's entries."""
+def planned(ditl: DITL, name: str | None = CALIBRATION) -> list[tuple[float, float]]:
+    """The stretches of the activity on the plan's entries; of every
+    activity with no name."""
     return sorted(
         (float(s.begin), float(s.end))
         for e in ditl.plan
         for s in e.parallel_activities
-        if s.name == name
+        if name is None or s.name == name
     )
 
 
@@ -269,13 +274,13 @@ def assert_taken_once(ditl: DITL, plain: DITL, phase: str) -> None:
 def replan_inside(ditl: DITL) -> float:
     """Seconds after the start of a simulation step strictly inside the
     last stretch of the plan that holds one."""
-    inside = [step_at(b) + 60 for b, e in planned(ditl) if step_at(b) + 60 < e]
+    inside = [step_at(b) + 60 for b, e in planned(ditl, None) if step_at(b) + 60 < e]
     assert inside
     return inside[-1] - T0
 
 
 def assert_replanned_inside(ditl: DITL) -> None:
-    assert any(b < r.utime < e for r in ditl.replans for b, e in planned(ditl))  # type: ignore[attr-defined]
+    assert any(b < r.utime < e for r in ditl.replans for b, e in planned(ditl, None))  # type: ignore[attr-defined]
 
 
 DUMP = ScheduledActivity(
@@ -320,3 +325,129 @@ class TestParallelDuring:
     ) -> None:
         ditl = during(kind, mode, "settle", setup_steps=(ACQUIRE,), others=(DUMP,))
         assert planned(ditl) == phase_spans(ditl, "settle")
+
+
+DARKS = "Dark frames"
+T2_INTO = ActivitySlew(request="T2", side="into")
+T2_LEAVING = ActivitySlew(request="T2", side="leaving")
+REQUESTS = {int(t.obsid): t.name for t in slew_targets(slew_config())}
+
+
+def slew_spans(ditl: DITL, activity: ScheduledActivity) -> list[tuple[float, float]]:
+    """The stretch of ``activity`` each slew of the run's plan has room for:
+    the slews between observations of two requests, into or leaving the
+    request or category the activity names."""
+    anchor = activity.during_slew
+    assert anchor is not None
+    categories = ditl.config.observation_categories
+    spans = []
+    left = None
+    entries = [e for e in ditl.plan if e.collection_begin is not None]
+    for e in sorted(entries, key=lambda e: float(e.begin)):
+        request = REQUESTS[int(e.obsid)]
+        into = (int(e.obsid), request, categories.get_category(int(e.obsid)).name)
+        side = into if anchor.side == "into" else left
+        distinct = left is None or left[0] != into[0]
+        left = into
+        if side is None or not distinct or not anchor.applies_to(side[1], side[2]):
+            continue
+        begin = step_at(float(e.begin))
+        stopped = float(e.begin) + float(e.slewtime) - e.settle_seconds
+        end = min(stopped, begin + activity.duration_seconds)
+        if begin < end:
+            spans.append((begin, end))
+    return spans
+
+
+def slews(
+    kind: SchedulerKind,
+    mode: SchedulerMode,
+    *activities: ScheduledActivity,
+    targets: int = 6,
+    sequence: bool = False,
+    replan_seconds: float | None = None,
+) -> DITL:
+    """Half-hour observations with the imager, two of them in the category
+    Faint, reached by slews of several minutes."""
+    config = slew_config()
+    pointings = slew_targets(config)[:targets]
+    if sequence:
+        pointings[1].sequence = ObservationSequence(
+            steps=[
+                SequenceStep(name="first", duration_seconds=15 * MIN),
+                SequenceStep(
+                    name="second", duration_seconds=15 * MIN, roll_offset_deg=20.0
+                ),
+            ]
+        )
+    return run(
+        kind,
+        mode,
+        list(activities),
+        config=config,
+        targets=pointings,
+        replan_seconds=replan_seconds,
+    )
+
+
+def assert_slews_taken_once(
+    ditl: DITL, plain: DITL, *activities: ScheduledActivity
+) -> None:
+    assert science(ditl) == science(plain)
+    taken = 0.0
+    for activity in activities:
+        stretches = planned(ditl, activity.name)
+        assert stretches == slew_spans(ditl, activity)
+        assert blocks(ditl, activity.name) == []
+        seconds = sum(end - begin for begin, end in stretches)
+        assert flown(ditl, activity.name) == pytest.approx(seconds)
+        taken += seconds
+    # A planner may put the request first or last, where one of two
+    # activities tied to its two sides has no slew, so one is enough.
+    assert taken > 0.0
+    assert len(lamp_steps(ditl)) == sum(
+        len(range(int(b), int(e), 60))
+        for a in activities
+        for b, e in planned(ditl, a.name)
+    )
+    assert_lamp_power(ditl, plain)
+    assert stored_gb(ditl) == pytest.approx(stored_gb(plain) + 2.0 * taken / 600)
+
+
+@pytest.mark.parametrize("mode", MODE_PARAMS)
+@pytest.mark.parametrize("kind", KIND_PARAMS)
+class TestDuringSlew:
+    @pytest.mark.parametrize(
+        "anchor",
+        [
+            pytest.param(T2_INTO, id="into-request"),
+            pytest.param(T2_LEAVING, id="leaving-request"),
+            pytest.param(INTO_FAINT, id="into-category"),
+            pytest.param(LEAVING_FAINT, id="leaving-category"),
+        ],
+    )
+    def test_taken_in_the_slews_the_final_order_gives(
+        self, kind: SchedulerKind, mode: SchedulerMode, anchor: ActivitySlew
+    ) -> None:
+        """A rolling run replans inside a stretch, whose slew is then
+        committed and keeps the activity."""
+        activity = _darks(anchor)
+        replan = None
+        if mode is SchedulerMode.ROLLING:
+            replan = replan_inside(slews(kind, mode, activity))
+        plain = slews(kind, mode, replan_seconds=replan)
+        ditl = slews(kind, mode, activity, replan_seconds=replan)
+        assert_slews_taken_once(ditl, plain, activity)
+        if mode is SchedulerMode.ROLLING:
+            assert_replanned_inside(ditl)
+
+    def test_a_slew_between_the_steps_of_one_visit_is_not_used(
+        self, kind: SchedulerKind, mode: SchedulerMode
+    ) -> None:
+        into, leaving = _darks(T2_INTO, name="Into"), _darks(T2_LEAVING, name="Leaving")
+        plain = slews(kind, mode, targets=3, sequence=True)
+        ditl = slews(kind, mode, into, leaving, targets=3, sequence=True)
+        second = next(e for e in ditl.plan if e.step == "second")
+        assert float(second.slewtime) > 0.0
+        assert second.parallel_activities == []
+        assert_slews_taken_once(ditl, plain, into, leaving)

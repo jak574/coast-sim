@@ -301,9 +301,8 @@ class ScheduledActivity(BaseModel):
             "which must be one of its internal modes. It is never held as a "
             "block. parallel_during may name 'settle' to let it run on "
             "through the settling wait that ends the slew. What is not "
-            "taken by then is left undone for that slew. Dispatch applies "
-            "it; the planners do not accept it. None: the activity has a "
-            "start of its own"
+            "taken by then is left undone for that slew. None: the "
+            "activity has a start of its own"
         ),
     )
     settled_seconds: float = Field(
@@ -613,7 +612,7 @@ def refuse_dispatch_only(activities: Sequence[ScheduledActivity]) -> None:
     """Raise where an activity uses a setting that only a dispatch run
     applies, for the planners, which would otherwise ignore it."""
     for activity in activities:
-        for setting in ("repeat_interval_seconds", "exclusions", "during_slew"):
+        for setting in ("repeat_interval_seconds", "exclusions"):
             if getattr(activity, setting):
                 raise ValueError(
                     f"activity {activity.name!r} sets {setting}, which a "
