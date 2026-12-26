@@ -486,9 +486,48 @@ def _attaching_parallel(
         self._schedule_depth = depth + 1
         try:
             plan = schedule(self)
+            if depth:
+                return plan
+            plan = self._attach_parallel_activities(plan)
+            beside = self._parallel_beside
+            if not beside:
+                return plan
+            # Stretches took part of a block. Build the plan again with the
+            # block shortened by that part, so that science is planned in
+            # the time the block no longer holds.
+            whole = self.activities
+            self._parallel_prior = {
+                a.obsid: (a, beside[a.obsid]) for a in whole if a.obsid in beside
+            }
+            self.activities = [
+                a
+                if a.obsid not in beside
+                else a.model_copy(
+                    update={
+                        "duration_seconds": a.duration_seconds - beside[a.obsid],
+                        "data_gb": a.data_gb
+                        * (1.0 - beside[a.obsid] / a.duration_seconds),
+                    }
+                )
+                for a in whole
+                if a.obsid not in beside
+                or beside[a.obsid] < a.duration_seconds - TIME_TOLERANCE_S
+            ]
+            try:
+                again = self._attach_parallel_activities(schedule(self))
+                met = self._parallel_prior_met
+            except ActivitySchedulingError:
+                met = False
+            finally:
+                self.activities = whole
+                self._parallel_prior = {}
+            if met:
+                return again
+            # The plan built around the shortened block has less room for
+            # the stretches, so keep the whole block and shorten its entry.
+            return self._attach_parallel_activities(schedule(self))
         finally:
             self._schedule_depth = depth
-        return plan if depth else self._attach_parallel_activities(plan)
 
     return attaching
 
@@ -595,6 +634,15 @@ class PriorityScheduler:
     """Recorded in the plan's metadata."""
     _schedule_depth = 0
     """How many ``schedule`` calls of this scheduler are under way."""
+    _parallel_beside: dict[int | None, float] = {}
+    """Seconds the stretches of the last plan take of each activity that
+    has a block, by the activity's obsid."""
+    _parallel_prior: dict[int | None, tuple[ScheduledActivity, float]] = {}
+    """While the plan is built again around shortened blocks: each activity
+    whose block was shortened, as given, and the seconds its stretches took
+    in the plan before, which this plan has to take again."""
+    _parallel_prior_met = True
+    """Whether the plan built around shortened blocks took those seconds."""
 
     def __init__(
         self,
@@ -1320,7 +1368,24 @@ class PriorityScheduler:
         The stretches follow from the final timings of the entries, so this
         runs once the plan is finished and nothing moves any more. Science
         is not shortened and no block is added for a stretch."""
-        wanted = [a for a in self.activities if a.parallel]
+        prior = self._parallel_prior
+        self._parallel_beside = {}
+        self._parallel_prior_met = True
+        # What the stretches of the plan before took of a shortened block is
+        # taken again as an activity of that length, up to where the block
+        # begins, or would have begun where it is taken whole.
+        wanted = [
+            *(a for a in self.activities if a.parallel and a.obsid not in prior),
+            *(
+                a.model_copy(
+                    update={
+                        "duration_seconds": beside,
+                        "data_gb": a.data_gb * beside / a.duration_seconds,
+                    }
+                )
+                for a, beside in prior.values()
+            ),
+        ]
         if not wanted:
             return plan
         entries = sorted(plan.entries, key=lambda e: float(e.begin))
@@ -1336,22 +1401,43 @@ class PriorityScheduler:
             taken=state.parallel_taken if state is not None else None,
             slews=state.parallel_slews if state is not None else (),
             last_owner=state.last_observed if state is not None else None,
+            block_begins={
+                int(a.obsid): a.latest_start
+                for a, _ in prior.values()
+                if a.obsid is not None
+            },
+        )
+        self._parallel_prior_met = all(
+            found.taken.get(int(a.obsid or 0), 0.0) >= beside - TIME_TOLERANCE_S
+            for a, beside in prior.values()
         )
         by_obsid = {a.obsid: a for a in wanted}
         kept: list[PlanEntry] = []
+        held_again = {
+            int(e.obsid) for e in entries if entry_obstype(e) == ObsType.ACTIVITY
+        } & {int(obsid or 0) for obsid in prior}
         for index, entry in enumerate(entries):
             if entry_obstype(entry) != ObsType.ACTIVITY or entry.desaturation:
-                entry.parallel_activities = found.stretches.get(index, [])
+                # A stretch that ends what a shortened block leaves to be
+                # taken in parallel does not complete the activity.
+                entry.parallel_activities = [
+                    stretch.model_copy(update={"completes": False})
+                    if stretch.obsid in held_again
+                    else stretch
+                    for stretch in found.stretches.get(index, [])
+                ]
             activity = by_obsid.get(int(entry.obsid))
             beside = found.taken.get(int(entry.obsid), 0.0)
             if (
                 entry_obstype(entry) != ObsType.ACTIVITY
                 or activity is None
                 or beside <= 0.0
+                or entry.obsid in prior
             ):
                 kept.append(entry)
                 continue
             whole = float(activity.duration_seconds)
+            self._parallel_beside[activity.obsid] = min(beside, whole)
             if beside >= whole - TIME_TOLERANCE_S:
                 continue
             held = (

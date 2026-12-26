@@ -775,7 +775,14 @@ plan before the run, so it derives the stretches from those timings once the pla
 is finished: each stretch begins on a simulation step inside the time of the host
 entry that the activity may use, as it would in dispatch, and is written on that
 entry. The block is shortened by what the stretches before it take, and a block
-taken whole in stretches is left out of the plan. The run that flies the plan puts
+taken whole in stretches is left out of the plan: a 20-minute activity with 12
+minutes of stretches beside science before its start holds a block of 8 minutes.
+Where stretches take part of a block, the planner builds the plan a second time
+with the block at its shortened length, so that the time the block no longer
+holds is planned like any other, and takes the same seconds in stretches before
+the block of that plan. If the second plan has less room for the stretches than
+the first, the planner builds the plan a third time with the whole block and
+shortens the block's entry, which leaves the rest of the block's time unused. The run that flies the plan puts
 the instrument in the activity's mode over each stretch, stores the stretch's
 share of the data and counts its seconds, a simulation step at a time. A rolling
 planned run passes what has been flown and what its committed entries still hold

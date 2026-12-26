@@ -23,7 +23,9 @@ from .planning_scenario import (
     KIND_PARAMS,
     MIN,
     MODE_PARAMS,
+    PATCH,
     T0,
+    make_target,
     run_kind,
 )
 from .test_parallel_activities import (
@@ -451,3 +453,84 @@ class TestDuringSlew:
         assert float(second.slewtime) > 0.0
         assert second.parallel_activities == []
         assert_slews_taken_once(ditl, plain, into, leaving)
+
+
+LEAD_BEGIN = T0 + 30 * MIN
+
+
+def lead(data_gb: float = 2.0) -> ScheduledActivity:
+    """Twenty minutes, due half an hour into the run, that may be taken in
+    parallel from twelve minutes before."""
+    return _calibration(
+        begin=LEAD_BEGIN, parallel_lead_seconds=12 * MIN, data_gb=data_gb
+    )
+
+
+def lead_run(
+    kind: SchedulerKind,
+    mode: SchedulerMode,
+    activity: ScheduledActivity,
+    instrument: str = IMAGER,
+) -> DITL:
+    """A 25-minute observation that has to begin collecting five minutes
+    into the run, so that it collects up to the block, and three one-hour
+    observations. A rolling run replans 24 minutes into the run."""
+    config = _config()
+    first = make_target(
+        config,
+        4,
+        *PATCH[3],
+        merit=90,
+        minutes=25,
+        earliest_start=T0 + 5 * MIN,
+        deadline=T0 + 5 * MIN,
+    )
+    targets = [first, *_targets(config)]
+    for target in targets:
+        target.instrument_modes = {instrument: "SCIENCE"}
+    return run(
+        kind, mode, [activity], config=config, targets=targets, replan_seconds=24 * MIN
+    )
+
+
+@pytest.mark.parametrize("mode", MODE_PARAMS)
+@pytest.mark.parametrize("kind", KIND_PARAMS)
+class TestParallelLead:
+    def test_the_block_is_shortened_by_what_is_taken_beside_science(
+        self, kind: SchedulerKind, mode: SchedulerMode
+    ) -> None:
+        """The first observation collects through the twelve minutes before
+        the block, so the block holds the other eight. A rolling run replans
+        six minutes into the stretch."""
+        ditl = lead_run(kind, mode, lead())
+        stretches = planned(ditl)
+        assert stretches == [(LEAD_BEGIN - 12 * MIN, LEAD_BEGIN)]
+        (block,) = [e for e in ditl.plan if e.name == CALIBRATION]
+        assert float(block.activity_hold_begin) == LEAD_BEGIN  # type: ignore[arg-type]
+        assert float(block.end) - LEAD_BEGIN == 8 * MIN
+        assert flown(ditl) == pytest.approx(12 * MIN)
+        # Twenty minutes in the activity's mode, and its data stored once.
+        assert len(lamp_steps(ditl)) * 60 == 20 * MIN
+        beside = sum(s.data_gb for e in ditl.plan for s in e.parallel_activities)
+        assert beside == pytest.approx(2.0 * 12 / 20)
+        assert block.fixed_data_gb == pytest.approx(2.0 * 8 / 20)
+        without = lead_run(kind, mode, lead(data_gb=0.0))
+        assert science(without) == science(ditl)
+        assert stored_gb(ditl) == pytest.approx(stored_gb(without) + 2.0)
+        # The plan is the one built for a block of eight minutes, so the
+        # twelve minutes the block no longer holds are planned as any others.
+        short = ScheduledActivity(
+            name="Short block",
+            begin=LEAD_BEGIN,
+            duration_seconds=8 * MIN,
+            instrument_modes={SPECTROGRAPH: "lamp"},
+        )
+        assert science(lead_run(kind, mode, short)) == science(ditl)
+
+    def test_a_block_with_no_science_beside_it_keeps_its_length(
+        self, kind: SchedulerKind, mode: SchedulerMode
+    ) -> None:
+        ditl = lead_run(kind, mode, lead(), SPECTROGRAPH)
+        assert planned(ditl) == []
+        assert sum(blocks(ditl)) == 20 * MIN
+        assert len(lamp_steps(ditl)) * 60 == 20 * MIN

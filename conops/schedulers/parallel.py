@@ -112,6 +112,7 @@ def parallel_stretches(
     taken: Mapping[int, float] | None = None,
     slews: Sequence[tuple[float, float]] = (),
     last_owner: Owner | None = None,
+    block_begins: Mapping[int, float] | None = None,
     repeat_from: Mapping[int, float] | None = None,
     kept_from: Callable[[ScheduledActivity, PlanEntry, float, float], float]
     | None = None,
@@ -140,6 +141,8 @@ def parallel_stretches(
         slews: When each slew flown before these entries ended, and the
             change of the Sun vector in the body frame over it.
         last_owner: The request of the last observation before these entries.
+        block_begins: Where the block of an activity would begin, by obsid,
+            for an activity whose block is not among ``entries``.
         repeat_from: The earliest a repeat may be taken, by obsid.
         kept_from: For an activity with exclusions, a host entry and the
             time a stretch would run from and to: how far the stretch may
@@ -158,6 +161,8 @@ def parallel_stretches(
     for entry in entries:
         if entry.obstype == ObsType.ACTIVITY:
             blocks.setdefault(int(entry.obsid), _hold_begin(entry))
+    for key, begins in (block_begins or {}).items():
+        blocks.setdefault(key, begins)
     flown = list(slews)
     floors = dict(repeat_from or {})
 
