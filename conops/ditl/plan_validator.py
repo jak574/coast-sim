@@ -475,8 +475,17 @@ class PlanExecutionValidator:
                 )
 
         recorded_collection = self._has_recorded_science_collection(entry, start, end)
-        if recorded_collection is False or (
-            recorded_collection is None and len(indices) > 0 and science_samples == 0
+        # A step of a sequence keeps its length, so a pause for an antenna
+        # repoint can cover all of a short one: nothing is collected in it.
+        paused = getattr(entry, "paused_seconds_between", None)
+        wholly_paused = callable(paused) and float(paused(start, end)) >= end - start
+        if not wholly_paused and (
+            recorded_collection is False
+            or (
+                recorded_collection is None
+                and len(indices) > 0
+                and science_samples == 0
+            )
         ):
             mismatches.append(
                 self._mismatch(
