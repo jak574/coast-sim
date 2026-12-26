@@ -551,7 +551,10 @@ begins during an observation of the target, counted from the start of the slew t
 it, or while the boresight is within 0.001° of the target's right ascension and
 declination. An instrument mounted off the boresight puts the boresight away
 from its target's coordinates, so while the spacecraft holds the attitude of the
-request it last slewed to, that request's coordinates are tested as well.
+request it last slewed to, that request's coordinates are tested as well. A visit
+window can point a visit elsewhere than its request (``VisitWindow.ra``), so
+while the spacecraft holds the attitude of the visit it last slewed to, it is at
+the pointing of that visit's request.
 Dispatch tests against every queued target of the
 category, so the rule covers the time before an observation that follows another
 at the same pointing, and the time after an observation until the spacecraft
