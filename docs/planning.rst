@@ -1904,10 +1904,10 @@ where that is later. Dispatch then does the following:
   the spacecraft has thrusters it also adds the length of one dump and two steps,
   because a dump called for at the momentum planning level begins when the
   observation ends (see :doc:`momentum`). The observation never ends earlier than
-  the slew allowance requires. It ends at that earlier time where dispatch has no
-  estimate, which is the case for a moving target, and where a dump is fired at a
-  fixed attitude, because the slew to the request would then start from the firing
-  attitude.
+  the slew allowance and that dump require. It ends at that earliest time where
+  dispatch has no estimate, which is the case for a moving target. Where a dump is
+  fired at a fixed attitude it ends when the slew allowance requires, because the
+  slew to the request would then start from the firing attitude.
 * It selects the request on the last step from which the slew, estimated from the
   attitude the spacecraft then holds, and the setup finish by the opening. Between
   the end of the observation before and that step the spacecraft is idle for less
