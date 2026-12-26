@@ -54,12 +54,16 @@ from ..targets.activity import (
     with_repeats,
 )
 from ..targets.merit import MeritBreakdown, MeritModel
-from ..targets.plan_entry import is_rounding_remainder, snapshot_min_seconds
+from ..targets.plan_entry import (
+    ParallelActivity,
+    is_rounding_remainder,
+    snapshot_min_seconds,
+)
 from .allocator import AllocatedTime
 from .battery import MIN_CHARGE_SECONDS, Addition, Additions, Angles, BatteryLedger
 from .context import Attitude, SchedulingContext
 from .momentum import MomentumForecast, SpanCache
-from .parallel import Owner, collection_begin, parallel_stretches
+from .parallel import Owner, collection_begin, parallel_stretches, stretch_data
 from .recorder import RecorderAmount, RecorderLedgers, combine_amounts
 
 """Obsid of the first planned charge; the rest follow."""
@@ -1548,6 +1552,141 @@ class PriorityScheduler:
 
         return limit
 
+    def _within_resources(
+        self,
+        entries: Sequence[PlanEntry],
+        limit: Callable[[ScheduledActivity, PlanEntry, float, float], float],
+    ) -> Callable[[ScheduledActivity, PlanEntry, float, float], float]:
+        """``limit`` (see :meth:`_stretch_limit`), followed by a check of
+        how far the recorder and the battery let a stretch run beside one
+        of the finished plan's ``entries``.
+
+        The plan was checked against the recorder's planning limit and the
+        battery's planning level before its stretches were derived. A
+        stretch stores its data step by step while it is taken, and its
+        instrument draws the power of the activity's mode instead of the
+        mode it would otherwise be in. Each stretch is therefore added to
+        the plan's recorder ledger at the steps it stores data on, and to
+        the plan's battery forecast, and is cut to the whole steps for
+        which the recorder stays below its limit and the battery above its
+        level. A stretch whose first step does not fit is not taken. Data
+        that a stretch takes from a block in the plan is subtracted from
+        the block, and each stretch accepted is counted when the later ones
+        are checked.
+
+        The battery forecast is the timeline's, so the battery is checked
+        only where the plan's entries are the timeline's, apart from dumps
+        taken during slews. Where that forecast already goes below the
+        level, no stretch that draws more power is taken from that time on,
+        and none is taken earlier that would make the forecast reach the
+        level sooner.
+        """
+        step = float(self.ctx.step_size)
+        recorder = self._recorder_ledger(
+            [e for e in entries if entry_obstype(e) == ObsType.GSP]
+        )
+        volumes = recorder.initial_volumes(entries)
+        blocks: dict[int, PlanEntry] = {}
+        for entry in entries:
+            if (
+                entry_obstype(entry) == ObsType.ACTIVITY
+                and not entry.desaturation
+                and entry.obsid not in self._parallel_prior
+            ):
+                blocks.setdefault(int(entry.obsid), entry)
+        battery = self._battery
+        own = {id(e) for block in self.timeline for e in (block.steps or [block.entry])}
+        energy = (
+            self._timeline_energy(self.timeline)
+            if battery.active
+            and own <= {id(e) for e in entries}
+            and all(e.desaturation for e in entries if id(e) not in own)
+            else None
+        )
+        over = battery.first_over_limit(energy) if energy is not None else None
+        drawn: dict[float, float] = {}
+
+        def data(
+            activity: ScheduledActivity, at: float, until: float
+        ) -> list[tuple[int, RecorderAmount]]:
+            seconds = until - at
+            stretch = ParallelActivity(
+                name=activity.name,
+                obsid=activity.obsid,
+                begin=at,
+                end=until,
+                instrument_modes=activity.parallel_mode,
+                data_gb=float(activity.data_gb)
+                * seconds
+                / float(activity.duration_seconds),
+            )
+            additions = [
+                addition
+                for piece in stretch_data(stretch, at, until, step, self.config)
+                for addition in recorder.activity_additions(piece)
+            ]
+            block = blocks.get(int(activity.obsid or 0))
+            if block is not None and activity.during_slew is None:
+                moved = block.model_copy(update={"fixed_data_gb": stretch.data_gb})
+                additions.extend(
+                    (segment, combine_amounts(0.0, amount, -1.0))
+                    for segment, amount in recorder.activity_additions(moved)
+                )
+            return additions
+
+        def fits(
+            additions: list[tuple[int, RecorderAmount]], more: dict[float, float]
+        ) -> bool:
+            if additions and not recorder.fits_all(volumes, additions):
+                return False
+            raised = [utime for utime, wh in more.items() if wh > 0.0]
+            if energy is None or not raised:
+                return True
+            # Nothing more is drawn from the time the plan's own forecast
+            # goes below the level, and that time does not come earlier.
+            if over is not None and max(raised) >= over:
+                return False
+            return battery.first_over_limit(energy, {**drawn, **more}) == over
+
+        def within(
+            activity: ScheduledActivity, entry: PlanEntry, at: float, until: float
+        ) -> float:
+            nonlocal volumes
+            until = limit(activity, entry, at, until)
+            if until <= at:
+                return until
+            stores = recorder.active and activity.data_gb > 0.0
+
+            def trial(
+                end: float,
+            ) -> tuple[list[tuple[int, RecorderAmount]], dict[float, float]]:
+                return (
+                    data(activity, at, end) if stores else [],
+                    battery.beside_draw(entry, activity.parallel_mode, at, end)
+                    if energy is not None
+                    else {},
+                )
+
+            additions, more = trial(until)
+            if not fits(additions, more):
+                if not fits(*trial(min(until, at + step))):
+                    return at
+                # The most whole steps that fit, fewer than the stretch has.
+                low, high = 1, ceil((until - at) / step - 1e-9) - 1
+                while low < high:
+                    middle = (low + high + 1) // 2
+                    if fits(*trial(at + middle * step)):
+                        low = middle
+                    else:
+                        high = middle - 1
+                until = at + low * step
+                additions, more = trial(until)
+            volumes = recorder.add_all(volumes, additions)
+            drawn.update(more)
+            return until
+
+        return within
+
     def _check_parallel_modes(self) -> None:
         """Raise unless each parallel activity puts its instrument in one of
         that instrument's internal modes, as dispatch requires."""
@@ -1627,7 +1766,7 @@ class PriorityScheduler:
             last_owner=state.last_observed if state is not None else None,
             repeat_from=self._repeat_from,
             begin_by=self._repeat_begin_by,
-            kept_from=self._stretch_limit(entries),
+            kept_from=self._within_resources(entries, self._stretch_limit(entries)),
             block_begins={
                 int(a.obsid): a.latest_start
                 for a, _ in prior.values()
@@ -2946,12 +3085,18 @@ class PriorityScheduler:
                     block.entry.visit
                 )
 
-    def _recorder_ledger(self) -> RecorderLedgers:
+    def _recorder_ledger(
+        self, contacts: Sequence[PlanEntry] | None = None
+    ) -> RecorderLedgers:
+        """The recorder over the horizon with the ground contacts on the
+        timeline, or with ``contacts``."""
         return RecorderLedgers(
             self.config,
             self.ctx.ustart,
             self.ctx.uend,
-            [block.entry for block in self.timeline if block.is_pass],
+            [block.entry for block in self.timeline if block.is_pass]
+            if contacts is None
+            else contacts,
             start_volume_gb=self.start_volume_gb,
             step_size=self.ctx.step_size,
             origin=self.ctx.origin,
