@@ -294,3 +294,17 @@ class TestSlewAngleTable:
         acs = config.spacecraft_bus.attitude_control
         for entry in entries:
             assert entry.settle_seconds == acs.settle_seconds(0.0, entry.slewdist)
+
+    def test_roll_only_slew_takes_its_motion_and_settle(self) -> None:
+        config = _config(HOURS)
+        acs = _acs(
+            [ThermalSettlingStep(max_slew_angle_deg=180.0, settle_seconds=500.0)]
+        )
+        config.spacecraft_bus.attitude_control = acs
+        target = Pointing(ra=0.0, dec=0.0, roll=90.0, obsid=4, exptime=1200)
+        target.config, target.acs_config = config, acs
+        # The boresight does not move, and the spacecraft rotates 90 degrees.
+        assert target.calc_slewtime(0.0, 0.0, 0.0) == 592
+        assert np.isclose(target.slewdist, 90.0)
+        # The same attitude at both ends is no slew.
+        assert target.calc_slewtime(0.0, 0.0, 90.0) == 0
