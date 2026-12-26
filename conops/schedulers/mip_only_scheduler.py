@@ -359,6 +359,52 @@ class MipOnlyScheduler(GroupChoices, LocalSearchScheduler):
             }
             best = self._decoded_from_program()
         self._by_obsid = requests
+        return self._decoded_before_sources(best)
+
+    def _decoded_before_sources(self, best: _Decoded | None) -> _Decoded | None:
+        """``best``, or the plan decoded from its sequence with each request
+        that waits (``Pointing.wait_after``) and was left out moved before
+        the first snapshot of what it waits after, where that scores higher.
+        The program does not know the wait: it can order a request less than
+        its wait after another, where the decoder then leaves it out."""
+        if best is None:
+            return None
+        left_out = {
+            obsid
+            for obsid in self._waits
+            if obsid in self._by_obsid
+            and 0.0 < self._initial_remaining[obsid] <= best.final.remaining[obsid]
+        }
+        if not left_out:
+            return best
+        categories = self.config.observation_categories
+        sequence = list(best.sequence)
+        for obsid in sorted(left_out):
+            keys = {wait.key for wait in self._waits[obsid]}
+            first = next(
+                (
+                    k
+                    for k, snapshot in enumerate(sequence)
+                    if ("request", snapshot.obsid) in keys
+                    or ("category", categories.get_category(snapshot.obsid).name)
+                    in keys
+                ),
+                None,
+            )
+            if first is None:
+                continue
+            # Released from the times the program gave them after the source.
+            own = [
+                s.model_copy(update={"release": None})
+                for s in sequence[first:]
+                if s.obsid == obsid
+            ]
+            rest = [s for s in sequence[first:] if s.obsid != obsid]
+            sequence = [*sequence[:first], *own, *rest]
+        trial = self._decode(sequence)
+        if self._objective(trial.final) > self._objective(best.final):
+            self.decoded_scores.append(self._objective(trial.final))
+            return trial
         return best
 
     def _decoded_from_program(self) -> _Decoded | None:

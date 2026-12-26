@@ -39,6 +39,7 @@ from ..targets import (
     PlanEntry,
     Pointing,
     ScheduledActivity,
+    WaitAfter,
     assign_obsids,
 )
 from ..targets.activity import refuse_dispatch_only
@@ -206,6 +207,11 @@ class StartState(BaseModel):
     instrument_last_used: dict[str, float] = Field(default_factory=dict)
     """When each instrument last observed before ``time``, in Unix seconds,
     by name; an instrument that has not observed in the run is absent."""
+    last_ended: dict[tuple[str, str | int], float] = Field(default_factory=dict)
+    """When each activity, request and observation category last ended before
+    ``time``, in Unix seconds, keyed as :attr:`WaitAfter.key` is, for the
+    requests that wait after it (``Pointing.wait_after``); one that has not
+    ended in the run is absent."""
 
 
 class _Request(BaseModel):
@@ -705,21 +711,27 @@ class PriorityScheduler:
         self.held = frozenset(int(obsid) for obsid in held)
         self._follows: dict[int, tuple[int, ...]] = {}
         """The requests each request follows (``Pointing.observe_after``), by
-        obsid (see :meth:`_may_follow_in`)."""
+        obsid (see :meth:`_rule_release`)."""
+        self._waits: dict[int, tuple[WaitAfter, ...]] = {}
+        """The waits of each request (``Pointing.wait_after``), by obsid."""
+        self._waiters: dict[tuple[str, str | int], list[tuple[int, float]]] = {}
+        """The requests that wait after each activity, request and category,
+        with the seconds each waits."""
         for target in self.targets:
             after = getattr(target, "observe_after", None)
-            # A test double's target follows nothing.
+            waits = getattr(target, "wait_after", None)
+            # A test double's target follows nothing and waits for nothing.
             if isinstance(after, list) and after:
                 self._follows[int(target.obsid)] = tuple(int(o) for o in after)
-            if getattr(target, "wait_after", None):
-                raise ValueError(
-                    f"target {target.obsid} waits after something else "
-                    "(wait_after), which the planning schedulers do not "
-                    "support; use dispatch"
-                )
+            if isinstance(waits, list) and waits:
+                self._waits[int(target.obsid)] = tuple(waits)
+                for wait in waits:
+                    self._waiters.setdefault(wait.key, []).append(
+                        (int(target.obsid), float(wait.seconds))
+                    )
         self._rule_timeline: Sequence[_Block] | None = None
         """The timeline a placement is being tried on where that is not
-        :attr:`timeline`: a decoder's (see :meth:`_may_follow_in`)."""
+        :attr:`timeline`: a decoder's (see :meth:`_rule_release`)."""
         self.start_drive_state = start_drive_state
         """Where the solar-array drive is when the horizon starts; its
         configured initial state if None."""
@@ -4671,9 +4683,9 @@ class PriorityScheduler:
         request = self._movable.get(id(block))
         if request is None:
             return False
-        if self._follows and self._in_a_rule(request):
-            # Its place among the requests it follows, or that follow it, is
-            # fixed.
+        if (self._follows or self._waits) and self._in_a_rule(request):
+            # Its place among the requests it follows, waits after or is
+            # waited after by is fixed.
             return False
         if request.group is not None and request.group.consecutive:
             # Its place among its group's blocks is fixed.
@@ -4686,11 +4698,16 @@ class PriorityScheduler:
         ) == float(end)
 
     def _in_a_rule(self, request: _Request) -> bool:
-        """Whether the request follows another, or another follows it
-        (``Pointing.observe_after``)."""
+        """Whether the request follows or waits after something, or another
+        request follows it or waits after it or its category
+        (``Pointing.observe_after``, ``Pointing.wait_after``)."""
         obsid = int(request.target.obsid)
-        return obsid in self._follows or any(
-            obsid in first for first in self._follows.values()
+        return (
+            obsid in self._follows
+            or obsid in self._waits
+            or ("request", obsid) in self._waiters
+            or ("category", request.category.name) in self._waiters
+            or any(obsid in first for first in self._follows.values())
         )
 
     def _next_visit_after(self, block: _Block, start: int) -> _Block | None:
@@ -4955,6 +4972,33 @@ class PriorityScheduler:
         begin late does, else when it does."""
         return block.latest_ready if block.latest_ready is not None else block.ready
 
+    def _ends_in(self, block: _Block) -> list[tuple[tuple[str, str | int], float]]:
+        """What ``block`` ends, for the requests that wait after it
+        (``Pointing.wait_after``), each with when: an activity's block ends
+        the activity, an observation's last collection ends its request and
+        its category, and a stretch of an activity taken beside an
+        observation ends the activity. A block that may begin late counts
+        from the latest end it was reserved with."""
+        ends: list[tuple[tuple[str, str | int], float]] = []
+        entries = block.steps or [block.entry]
+        if block.is_activity:
+            ends.append((("activity", str(block.entry.name)), float(block.end)))
+        elif not block.is_fixed:
+            stops = [
+                float(entry.collection_end)
+                for entry in entries
+                if entry.collection_end is not None
+            ]
+            if stops:
+                obsid = int(block.entry.obsid)
+                category = self.config.observation_categories.get_category(obsid)
+                ends.append((("request", obsid), max(stops)))
+                ends.append((("category", category.name), max(stops)))
+        for entry in entries:
+            for stretch in entry.parallel_activities:
+                ends.append((("activity", stretch.name), float(stretch.end)))
+        return ends
+
     def _observed_before(self, obsid: int, before: Sequence[_Block]) -> bool:
         """Whether the request ``obsid`` has used its exposure once the
         blocks ``before`` have run: less is left than a visit of its
@@ -4982,22 +5026,79 @@ class PriorityScheduler:
         )
         return left <= TIME_TOLERANCE_S or left < need
 
-    def _may_follow_in(self, request: _Request, gap_start: float) -> bool:
-        """Whether the requests a request follows
-        (``Pointing.observe_after``) allow a snapshot of it in the gap that
-        opens at ``gap_start``: the blocks that end before the gap use the
-        exposure of each one. The timeline is read in time order, whatever
-        order its blocks were placed in."""
+    def _rule_release(
+        self, request: _Request, gap_start: float
+    ) -> tuple[float | None, float | None] | None:
+        """What the requests a request follows and waits after, and those
+        that wait after it, allow a snapshot of it in the gap that opens at
+        ``gap_start``: the earliest its collection may begin and the latest
+        it may end, each None where nothing bounds it, or None where the
+        snapshot may not be placed in the gap at all.
+
+        The timeline is read in time order, whatever order its blocks were
+        placed in. A request that follows others (``Pointing.observe_after``)
+        is placed only after the blocks that use each one's exposure. A
+        request that waits (``Pointing.wait_after``) begins collecting no
+        sooner than each wait after the last end, before the gap, of what
+        the wait names; an end before the horizon comes from the start
+        state. A snapshot of something a placed request waits after ends
+        that wait before the request's next collection after the gap.
+        """
+        obsid = int(request.target.obsid)
         timeline = (
             self._rule_timeline if self._rule_timeline is not None else self.timeline
         )
-        follows = self._follows.get(int(request.target.obsid), ())
+        follows = self._follows.get(obsid, ())
+        waits = self._waits.get(obsid, ())
         before = (
             [b for b in timeline if b.end <= gap_start + TIME_TOLERANCE_S]
-            if follows
+            if follows or waits
             else []
         )
-        return all(self._observed_before(first, before) for first in follows)
+        if any(not self._observed_before(first, before) for first in follows):
+            return None
+        floor: float | None = None
+        if waits:
+            last = self._last_ended(before)
+            floor = max(
+                (last[wait.key] + wait.seconds for wait in waits if wait.key in last),
+                default=None,
+            )
+        cap: float | None = None
+        waiting = [
+            *self._waiters.get(("request", obsid), ()),
+            *self._waiters.get(("category", request.category.name), ()),
+        ]
+        for block in timeline if waiting else ():
+            if block.is_fixed or block.end <= gap_start + TIME_TOLERANCE_S:
+                continue
+            begins = float(block.entry.collection_begin or block.ready)
+            for waiter, seconds in waiting:
+                if int(block.entry.obsid) == waiter:
+                    cap = (
+                        begins - seconds if cap is None else min(cap, begins - seconds)
+                    )
+        return floor, cap
+
+    def _last_ended(
+        self, blocks: Sequence[_Block]
+    ) -> dict[tuple[str, str | int], float]:
+        """When each activity, request and category that a request waits
+        after last ended, before the horizon or in ``blocks``."""
+        last = (
+            {
+                key: end
+                for key, end in self.start_state.last_ended.items()
+                if key in self._waiters
+            }
+            if self.start_state is not None
+            else {}
+        )
+        for block in blocks:
+            for key, end in self._ends_in(block):
+                if key in self._waiters and end > last.get(key, -inf):
+                    last[key] = end
+        return last
 
     def _fit_in_gap(
         self,
@@ -5068,8 +5169,14 @@ class PriorityScheduler:
             return None
         earliest = self._earliest_start(pred)
         horizon_end = self.ctx.uend if until is None else min(until, self.ctx.uend)
-        if self._follows and not self._may_follow_in(request, earliest):
-            return None
+        floor: float | None = None
+        if self._follows or self._waits:
+            release = self._rule_release(request, earliest)
+            if release is None:
+                return None
+            floor, cap = release
+            if cap is not None:
+                horizon_end = min(horizon_end, cap)
         gap_end = self._reserved_ready(succ) if succ is not None else horizon_end
         start = earliest
         if not_before is not None:
@@ -5151,6 +5258,8 @@ class PriorityScheduler:
 
             collection_begin = float(slew.slewend) + timing.setup_seconds
             earliest_start = request.earliest_start
+            if floor is not None:
+                earliest_start = max(earliest_start or floor, floor)
             if (
                 earliest_start is not None
                 and 0.0 < earliest_start - collection_begin <= self.ctx.step_size

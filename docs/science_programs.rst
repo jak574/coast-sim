@@ -314,8 +314,8 @@ Dispatch then selects the later request only once the earlier one has used its
 exposure, and the planning schedulers place it after the observations that use that
 exposure (see :doc:`planning`).
 A request that must not come soon after a scheduled activity, another request or a
-category of requests gives the time to wait in ``wait_after``, which dispatch applies
-in the same way and the planning schedulers refuse.
+category of requests gives the time to wait in ``wait_after``, which dispatch and
+the planning schedulers apply before the request is observed.
 
 Use a group for requests that only make sense together, such as the tiles of a
 mosaic or the targets of one redshift bin. Groups are stored in the program, not in

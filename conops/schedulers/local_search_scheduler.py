@@ -1404,7 +1404,7 @@ class LocalSearchScheduler(PriorityScheduler):
 
         Returns ``state`` unchanged if the snapshot does not fit.
         """
-        if not self._follows:
+        if not (self._follows or self._waits):
             return self._step_on(state, snapshot)
         # The rules on the order of requests read the timeline being decoded.
         self._rule_timeline = state.timeline
@@ -1608,6 +1608,12 @@ class LocalSearchScheduler(PriorityScheduler):
         ):
             return False
         if self._battery.active and a.energy != b.energy:
+            return False
+        if self._waits and self._last_ended(a.timeline[: a.cursor]) != self._last_ended(
+            b.timeline[: b.cursor]
+        ):
+            # A request that waits after something (``Pointing.wait_after``)
+            # is released by when that last ended.
             return False
         if a.cursor == 0 or b.cursor == 0:
             return a.cursor == b.cursor

@@ -1592,8 +1592,26 @@ start is held as a block unless the activity is ``parallel_only``, and a block i
 held at its time whatever waits after it, so a block inside that time delays the
 request as described above.
 
-``wait_after`` is honored by dispatch only. A planning scheduler raises an error
-when it is given a target that sets it, in a planned run and in rolling replanning.
+The planning schedulers apply ``wait_after`` in a planned run and in rolling
+replanning. A planner begins the request's collection no sooner than each wait after
+the last end, earlier in the plan, of what the wait names: the end of an
+observation's collection for a request or a category, and the end of the block for
+an activity. In a rolling run the ends that were executed or committed before a
+replan are passed to the new plan, including the stretches of a parallel activity
+taken beside observations, so a wait that began before the replan or that runs past
+the horizon of one plan holds in the next. A planner also does not place an
+observation of a named request or category where it would end less than the wait
+before an observation, later in the plan, of the request that waits. The wait
+applies to the start of collection for every request, so a planned request can slew
+and set up during the wait, which dispatch allows only with ``collect_at_opening``.
+A rolling run takes no step of a parallel activity beside an observation of a
+request that waits after it, or where the step would end less than the wait before a
+planned observation of such a request begins collecting. The solver models of the
+MIP and CP-SAT planners do not contain the wait: the observations a model selects
+are placed in its order under the wait, which can leave idle time before a request
+that waits. Where that order leaves a waiting request out, the ``mip_only`` and
+``cp_sat_only`` planners also try it before the first observation of what it waits
+after, and keep the plan that scores higher.
 
 Time budgets
 ^^^^^^^^^^^^

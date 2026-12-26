@@ -172,7 +172,8 @@ class Pointing(PlanEntry):
             "collects at its opening may be selected earlier, where its "
             "collection would still begin after every wait. Something named "
             "that has not ended in the run holds nothing back. The planning "
-            "schedulers refuse a target that sets it"
+            "schedulers begin its collection no sooner than each wait after "
+            "the last end before it in the plan"
         ),
     )
     sequence: ObservationSequence | None = Field(
