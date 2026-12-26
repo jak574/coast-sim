@@ -320,9 +320,11 @@ class PlanEntry(BaseModel):
         exclude_if=lambda v: not v,
         description=(
             "The stretches of scheduled activities taken beside this "
-            "observation (ScheduledActivity.parallel_lead_seconds), in time "
-            "order: over each, the instrument named is in the activity's "
-            "mode in place of the observation's"
+            "observation (ScheduledActivity.parallel_lead_seconds), during "
+            "the slew into it or during this thruster dump "
+            "(ScheduledActivity.parallel_during), in time order: over each, "
+            "the instrument named is in the activity's mode in place of the "
+            "observation's, the slew's or the dump's"
         ),
     )
     activity_interruption: ActivityInterruption | None = Field(

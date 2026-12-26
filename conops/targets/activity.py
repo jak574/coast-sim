@@ -15,6 +15,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from datetime import datetime, timezone
+from typing import Literal
 
 from pydantic import (
     BaseModel,
@@ -158,6 +159,21 @@ class ScheduledActivity(BaseModel):
             "plan built once ahead of the run does not accept it"
         ),
     )
+    parallel_during: tuple[Literal["slew", "settle", "dump"], ...] = Field(
+        default=(),
+        description=(
+            "For a parallel activity: the times without a collecting "
+            "observation in which it may also be taken. 'slew': while the "
+            "spacecraft turns toward an observation. 'settle': the settling "
+            "wait that ends that slew, before the observation's setup and "
+            "collection. 'dump': while a thruster dump activity fires. "
+            "for_instrument is put in the activity's mode for the time taken, "
+            "in place of its mode for the slew or the dump. Dispatch applies "
+            "it; planned and rolling runs take the activity only beside "
+            "collecting observations. Empty: only beside a collecting "
+            "observation"
+        ),
+    )
     settled_seconds: float = Field(
         default=0.0,
         ge=0.0,
@@ -223,6 +239,11 @@ class ScheduledActivity(BaseModel):
                 raise ValueError(
                     "a parallel activity holds the attitude it finds (inherited)"
                 )
+            if self.settled_seconds and {"slew", "settle"} & set(self.parallel_during):
+                raise ValueError(
+                    "an activity that waits for settled_seconds cannot be taken "
+                    "during a slew or its settling wait"
+                )
         elif self.settled_seconds or self.settled_sun_vector_change_deg:
             raise ValueError(
                 "settled_seconds and settled_sun_vector_change_deg apply to a "
@@ -230,6 +251,8 @@ class ScheduledActivity(BaseModel):
             )
         elif self.parallel_only:
             raise ValueError("parallel_only needs parallel_lead_seconds")
+        elif self.parallel_during:
+            raise ValueError("parallel_during needs parallel_lead_seconds")
         if self.skip_if_unused_seconds is not None and (
             self.desaturation or self.safe_hold
         ):
@@ -398,6 +421,7 @@ def periodic_activities(
     skip_if_unused_seconds: float | None = None,
     parallel_lead_seconds: float | None = None,
     parallel_only: bool = False,
+    parallel_during: Sequence[Literal["slew", "settle", "dump"]] = (),
     settled_seconds: float = 0.0,
     settled_sun_vector_change_deg: float = 0.0,
 ) -> list[ScheduledActivity]:
@@ -405,8 +429,8 @@ def periodic_activities(
     each ``duration_seconds`` long, ``count`` of them or as many as begin by
     ``until``; the instrument modes, data, ``fixed``, ``slide_seconds`` and
     the skip rule (``for_instrument``, ``skip_if_unused_seconds``) and the
-    parallel rule (``parallel_lead_seconds``, ``parallel_only`` and the
-    settled condition) apply to each. A campaign's twice-daily calibration is one call."""
+    parallel rule (``parallel_lead_seconds``, ``parallel_only``,
+    ``parallel_during`` and the settled condition) apply to each. A campaign's twice-daily calibration is one call."""
     if interval_seconds <= 0.0:
         raise ValueError("interval_seconds must be positive")
     if (count is None) == (until is None):
@@ -433,6 +457,7 @@ def periodic_activities(
                 skip_if_unused_seconds=skip_if_unused_seconds,
                 parallel_lead_seconds=parallel_lead_seconds,
                 parallel_only=parallel_only,
+                parallel_during=tuple(parallel_during),
                 settled_seconds=settled_seconds,
                 settled_sun_vector_change_deg=settled_sun_vector_change_deg,
             )

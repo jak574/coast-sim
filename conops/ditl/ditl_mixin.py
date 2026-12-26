@@ -191,6 +191,18 @@ class DITLMixin:
             active = getattr(self, "_active_activity", None)
             modes = getattr(active, "instrument_modes", None)
             if isinstance(modes, dict):
+                # A parallel activity taken during a dump has its instrument
+                # in its own mode.
+                stretches = getattr(self, "_dump_stretches", None)
+                beside = (
+                    stretches[-1] if isinstance(stretches, list) and stretches else None
+                )
+                if (
+                    utime is not None
+                    and beside is not None
+                    and beside.begin <= utime < beside.end
+                ):
+                    return {**modes, **beside.instrument_modes}
                 return dict(modes)
             ppt = getattr(self, "ppt", None)
             if getattr(ppt, "obstype", None) == ObsType.ACTIVITY:
@@ -202,6 +214,12 @@ class DITLMixin:
             # The slew into an observation: its category's or group's modes.
             slewing = getattr(ppt, "slew_instrument_modes", None)
             resolved = slewing() if callable(slewing) else None
+            # A parallel activity taken during the slew has its instrument
+            # in its own mode.
+            beside = getattr(ppt, "parallel_modes_at", None)
+            extra = beside(utime) if utime is not None and callable(beside) else None
+            if isinstance(extra, dict) and extra:
+                return {**(resolved if isinstance(resolved, dict) else {}), **extra}
             return resolved if isinstance(resolved, dict) else None
         if acs_mode is not ACSMode.SCIENCE or ppt is None:
             return None
