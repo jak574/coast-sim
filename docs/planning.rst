@@ -752,7 +752,8 @@ falls inside it, although the activity could have been taken beside it. With
 Dispatch then ends no observation for the activity and passes none over. The
 activity is taken beside observations from ``parallel_lead_seconds`` before its
 start until the time its block would have ended at the latest, which is its
-start plus ``slide_seconds`` plus its duration. The part not taken by then is
+start plus ``slide_seconds`` plus its duration. A stretch under way at that
+time ends there, even inside a simulation step. The part not taken by then is
 left undone and puts no data on the recorder; ``untaken_activities`` on a
 dispatch run lists what was left of each such activity, and the log has an entry
 for it. A rolling planned run takes a parallel-only activity beside the

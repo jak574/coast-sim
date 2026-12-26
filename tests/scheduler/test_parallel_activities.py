@@ -312,6 +312,33 @@ class TestParallelOnly:
         assert left.duration_seconds == pytest.approx(20 * MIN - taken)
         assert left.data_gb == pytest.approx(2.0 * (1 - taken / (20 * MIN)))
 
+    @pytest.mark.parametrize("rolling", [False, True])
+    def test_the_last_stretch_ends_when_its_time_ends(self, rolling: bool) -> None:
+        """A 90 s activity finds its first observation 60 s after its start
+        time: the 30 s that remain are taken, with their share of the data,
+        and the other 60 s are left undone."""
+        run = _rolling if rolling else _dispatch
+        probe = run(_calibration(parallel_only=True))
+        first = float(probe.parallel_activities[0]["begin"])
+        ditl = run(
+            _calibration(
+                begin=first - 60.0,
+                duration_seconds=90.0,
+                parallel_lead_seconds=1.0,
+                parallel_only=True,
+                data_gb=3.0,
+            )
+        )
+        (record,) = ditl.parallel_activities
+        assert (record["begin"], record["end"]) == (first, first + 30.0)
+        assert record["completed"] is False
+        stretches = [s for e in ditl.plan for s in e.parallel_activities]
+        assert sum(s.data_gb for s in stretches) == pytest.approx(1.0)
+        if not rolling:
+            (left,) = ditl.untaken_activities
+            assert left.duration_seconds == pytest.approx(60.0)
+            assert left.data_gb == pytest.approx(2.0)
+
     def test_a_rolling_run_takes_it_and_plans_no_block(self) -> None:
         ditl = _rolling(_calibration(parallel_only=True))
         assert _blocks(ditl.plan) == []
