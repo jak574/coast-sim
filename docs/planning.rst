@@ -1166,7 +1166,9 @@ for this reason, with the request each one waits for.
 
 While the follower is held, dispatch keeps no time for it in the look-ahead for
 timed requests (see `Timed requests in dispatch`_), and a Target of Opportunity that
-follows an unobserved request does not interrupt the observation under way. The
+follows an unobserved request does not interrupt the observation under way. A
+consecutive group with no window of its own, which otherwise waits for a request
+whose window would close while the group runs, does not wait for a held follower. The
 follower's own ``earliest_start``, ``deadline`` and visit windows apply as usual, so
 a follower whose deadline passes while it waits is not observed.
 
