@@ -22,7 +22,7 @@ from ..common import (
     whole_steps,
 )
 from ..common.enums import ACSCommandType, SlewAlgorithm
-from ..common.ephemeris import position_vectors, sun_vector_change_deg
+from ..common.ephemeris import position_vectors, sun_direction, sun_vector_change_deg
 from ..common.numerics import TIME_TOLERANCE_S
 from ..common.vector import (
     attitude_to_quat,
@@ -58,7 +58,7 @@ from ..simulation.momentum_planning import (
 from ..simulation.passes import Pass, pass_slew_trigger_buffer
 from ..simulation.roll import optimum_body_roll, optimum_instrument_roll
 from ..simulation.safe_hold import holds_power_positive
-from ..simulation.slew import Slew
+from ..simulation.slew import Slew, boresight_body, legs_seconds, sun_line_legs
 from ..targets import (
     DESATURATION_OBSID,
     Plan,
@@ -6056,6 +6056,16 @@ class QueueDITL(DITLMixin, DITLStats):
             if sun_change is None
             else attitude_control.slew_time(slewdist, rotation_axis_body, sun_change)
         )
+        if attitude_control.slew_algorithm == SlewAlgorithm.SUN_LINE_TWO_LEG:
+            # The legs the slew will fly, so that the estimate is its time.
+            slewdist, seconds = self._sun_line_slew(
+                (startra, startdec, startroll),
+                (endra, enddec, body_roll),
+                execution_time,
+                attitude_control,
+                sun_change,
+            )
+            slewtime = scheduled_slew_time(seconds)
         mounted_telescope = (
             issubclass(type(target), PlanEntry) and target.uses_mounted_attitude()
         )
@@ -6066,6 +6076,28 @@ class QueueDITL(DITLMixin, DITLStats):
             spacecraft_attitude=(endra, enddec, body_roll)
             if mounted_telescope
             else None,
+        )
+
+    def _sun_line_slew(
+        self,
+        start: tuple[float, float, float],
+        end: tuple[float, float, float],
+        execution_time: float,
+        limits: AttitudeControlSystem,
+        sun_change: float | None = None,
+    ) -> tuple[float, float]:
+        """The distance in degrees and the time in seconds of the two legs
+        of a Sun-line slew from ``start`` to ``end`` that begins at
+        ``execution_time``, as :class:`Slew` flies it."""
+        legs = sun_line_legs(
+            attitude_to_quat(*start),
+            attitude_to_quat(*end),
+            sun_direction(self.ephem, execution_time),
+            boresight_body(self.config),
+        )
+        return (
+            sum(leg.distance_deg for leg in legs),
+            legs_seconds(limits, legs, sun_change),
         )
 
     def _selection_sun_vector_change(
@@ -6107,10 +6139,15 @@ class QueueDITL(DITLMixin, DITLStats):
         for _ in range(2):
             target.point_at(arrival)
             endra, enddec, endroll = self._target_body_attitude(target, instrument_roll)
-            distance, axis = quaternion_attitude_delta(*start, endra, enddec, endroll)
-            arrival = execution_time + scheduled_slew_time(
-                attitude_control.slew_time(distance, axis)
-            )
+            end = (endra, enddec, endroll)
+            if attitude_control.slew_algorithm == SlewAlgorithm.SUN_LINE_TWO_LEG:
+                _, seconds = self._sun_line_slew(
+                    start, end, execution_time, attitude_control
+                )
+            else:
+                distance, axis = quaternion_attitude_delta(*start, *end)
+                seconds = attitude_control.slew_time(distance, axis)
+            arrival = execution_time + scheduled_slew_time(seconds)
         target.point_at(arrival)
 
     def _earliest_science_start(self, slew_end: float, ready_time: float) -> float:

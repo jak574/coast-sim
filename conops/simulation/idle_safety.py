@@ -1,7 +1,8 @@
 """Predictive inertial-hold safety, shared by science admission and idle recovery.
 
 This is a conservative scheduling policy, not a flight attitude controller.
-It reserves a worst-case direct rest-to-rest turn before a hold becomes unsafe;
+It reserves a worst-case direct rest-to-rest turn before a hold becomes unsafe
+(two such turns under the Sun-line slew law);
 the actual recovery must still pass sampled path and destination-hold checks.
 """
 
@@ -12,6 +13,7 @@ import numpy as np
 import numpy.typing as npt
 
 from ..common import ACSMode
+from ..common.enums import SlewAlgorithm
 from ..config import AttitudeConstraintScope, AttitudeControlSystem, MissionConfig
 from ..config.constraint import in_attitude_constraint_scopes
 
@@ -49,7 +51,16 @@ class IdleSafetyPlanner:
             ),
             settle_time=settle,
         )
-        self.reserve = float(np.ceil(slowest.slew_time(180.0))) + 2 * self.step
+        # A Sun-line slew can fly two legs of up to a half turn each.
+        legs = 2 if acs.slew_algorithm == SlewAlgorithm.SUN_LINE_TWO_LEG else 1
+        self.reserve = (
+            float(
+                np.ceil(
+                    slowest.slew_time(180.0) + (legs - 1) * slowest.motion_time(180.0)
+                )
+            )
+            + 2 * self.step
+        )
 
     # Retain a moderate target queue plus roll alternatives across fetches.
     # A smaller cache can thrash when each retry scans hundreds of candidates.

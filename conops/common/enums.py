@@ -103,7 +103,15 @@ class SlewAlgorithm(str, Enum):
         combination of Sun, Earth, Moon, and other exclusion zones.  Falls
         back to QUATERNION when no constraint violation is detected on the
         direct arc.
+
+    SUN_LINE_TWO_LEG: Two rest-to-rest rotations with a stop between them.
+        The first moves the Sun's direction in the body frame to where it
+        is at the end attitude, with the angle between the boresight and
+        the Sun changing in one direction only.  The second is a rotation
+        about the line to the Sun.  A slew that needs only one of the two
+        is flown as the QUATERNION slew, which it then equals.
     """
 
     QUATERNION = "quaternion"
     CONSTRAINT_AVOIDING = "constraint_avoiding"
+    SUN_LINE_TWO_LEG = "sun_line_two_leg"
