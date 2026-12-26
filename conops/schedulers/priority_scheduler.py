@@ -318,6 +318,22 @@ class _Request(BaseModel):
         return bool(self.target.visit_windows)
 
     @property
+    def one_visit(self) -> bool:
+        """Whether the target is visited once, in any one of its windows
+        (``any_visit_window``): the windows are then alternative placements
+        for the one visit."""
+        return getattr(self.target, "any_visit_window", False) is True
+
+    def visits_seconds(self, visited: bool = False) -> float:
+        """The science of the visits still to place: one for each window a
+        visit may go in, or one in all for a target visited in any one of
+        its windows, and none once that one is ``visited``."""
+        count = len(self.visit_candidates)
+        if self.one_visit:
+            count = 0 if visited else min(count, 1)
+        return float(self.target.per_visit_seconds) * count
+
+    @property
     def earliest_start(self) -> float | None:
         """When the snapshot being placed may begin collecting: its own
         earliest start or its visit window's, narrowed by its group's."""
@@ -595,13 +611,6 @@ class PriorityScheduler:
         config.recorder_views(refresh=True)
         self.config = config
         self.targets = list(targets)
-        for target in self.targets:
-            if getattr(target, "any_visit_window", False) is True:
-                raise ValueError(
-                    f"target {target.obsid} is visited in any one of its visit "
-                    "windows (any_visit_window), which the planning schedulers "
-                    "do not support; use dispatch"
-                )
         self._targets_by_obsid: dict[int, Pointing] = {
             int(target.obsid): target for target in self.targets
         }
@@ -2373,7 +2382,10 @@ class PriorityScheduler:
             if block is None and request.timed and request.visit is not None:
                 # This window cannot be met; the later ones may be.
                 request.skipped.add(request.visit)
-                request.remaining -= request.target.per_visit_seconds
+                if not request.one_visit:
+                    request.remaining -= request.target.per_visit_seconds
+                # A target visited in any one of its windows keeps its one
+                # visit for the next window.
                 if request.wants_more:
                     continue
             if block is not None:
@@ -2387,6 +2399,10 @@ class PriorityScheduler:
                 block.entry.merit = value
                 collected = _collection_seconds(block)
                 request.remaining -= collected
+                if request.one_visit:
+                    # Its one visit is placed: the other windows are dropped.
+                    request.visit_candidates = []
+                    request.remaining = 0.0
                 request.placed_before = True
                 placed[id(request)] += 1
                 self._record_visit(request, block)
@@ -3086,6 +3102,12 @@ class PriorityScheduler:
                     if k not in visited and window.deadline >= self.ctx.ustart
                 ]
                 remaining = target.per_visit_seconds * len(candidates)
+                if getattr(target, "any_visit_window", False) is True:
+                    # One visit in all: none once a whole visit is collected
+                    # or committed, else one in any window still open.
+                    if visited:
+                        candidates = []
+                    remaining = target.per_visit_seconds * min(len(candidates), 1)
             grouped = merit_model.groups.position(int(target.obsid)) is not None
             if not self._in_this_pass(grouped):
                 continue

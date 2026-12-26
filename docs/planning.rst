@@ -197,9 +197,21 @@ such a target that would close while the group runs, as it does for the windows 
 any target with visit windows. ``visit_table`` reports the windows of such a target
 as ``missed`` only when no window has a whole visit.
 
-The setting cannot be combined with ``visit_series``. It is honored by dispatch
-only. A planning scheduler raises an error when it is given a target that sets it,
-in a planned run and in rolling replanning alike. The setting is a field of
+``PriorityScheduler`` and the schedulers derived from it plan the windows as
+alternative placements for the one visit, so planned and rolling runs of every
+scheduler kind apply the setting. The priority-first placement tries the earliest
+window that is still open and moves to the next window when no placement meets it.
+The kinds that search or solve for a selection may place the visit in any open
+window: the time network holds one task for each window, the tasks share the science
+of one visit, and the decoder places the visit only in a window that is still open
+and only while the plan holds no visit of the target. Once a plan holds the visit,
+the target's other windows are dropped from that plan. In rolling replanning a whole
+visit that has been collected, or that is committed and still to be collected,
+leaves no window for the next plan. A visit that a Target of Opportunity cuts short
+leaves its own window, while that window is open, and the later windows for a whole
+visit.
+
+The setting cannot be combined with ``visit_series``. The setting is a field of
 :class:`~conops.targets.Pointing`, so the request is built as a ``Pointing`` and
 given to ``create_ditl`` or to ``queue.add_request``; ``queue.add`` has no argument
 for it.

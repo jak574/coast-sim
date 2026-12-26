@@ -9,8 +9,6 @@ from pydantic import ValidationError
 
 from conops import QueueDITL, create_ditl
 from conops.config import MissionConfig
-from conops.ditl import RollingHorizonDITL
-from conops.schedulers import PriorityScheduler
 from conops.targets import Pointing, TargetQueue, VisitSeries, visit_windows
 
 from .planning_scenario import BEGIN, HOUR, MIN, PATCH, T0
@@ -266,24 +264,3 @@ class TestDispatch:
         assert _visits(ditl) == []
         rows = [r for r in ditl.visit_table() if r.obsid == 900]
         assert [r.status for r in rows] == ["missed", "missed"]
-
-
-class TestPlanners:
-    def test_a_planner_refuses_the_setting(self) -> None:
-        config = _config(HOURS)
-        with pytest.raises(ValueError, match="any_visit_window"):
-            PriorityScheduler(config, [_either(config)], BEGIN, END)
-
-    def test_rolling_replanning_refuses_the_setting(self) -> None:
-        config = _config(HOURS)
-        ditl = RollingHorizonDITL(
-            config,
-            [_either(config), *_fillers(config)],
-            begin=BEGIN,
-            end=END,
-            horizon=timedelta(hours=5),
-            replan_interval=timedelta(hours=2),
-        )
-        ditl.step_size = STEP
-        with pytest.raises(ValueError, match="any_visit_window"):
-            ditl.calc()
