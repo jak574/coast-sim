@@ -37,7 +37,7 @@ from ..simulation.attitude import AttitudeState, AttitudeTrajectory
 from ..simulation.passes import Pass
 from ..simulation.slew import Slew
 from ..targets import Plan, PlanEntry, Pointing, ScheduledActivity, assign_obsids
-from ..targets.activity import refuse_dispatch_only
+from ..targets.activity import exclusion_starts, exclusion_waits, with_repeats
 from ..targets.merit import MeritModel
 from ..targets.too import PLAIN_SNAPSHOT_MIN_S, UNBOUNDED_SNAPSHOT_S, TOORequest
 from .ditl import DITL
@@ -292,9 +292,12 @@ class RollingHorizonDITL(DITL):
             calculate_field_of_regard=calculate_field_of_regard,
         )
         self.targets = list(targets)
-        refuse_dispatch_only(activities)
         self.activities = assign_obsids(activities)
         """Fixed-time activities every plan reserves."""
+        self._placed_activities: list[ScheduledActivity] = list(self.activities)
+        """The activities as the plan being built reserves them: each
+        repeat of a repeating activity is one of them (see
+        :meth:`_place_activities`)."""
         self.horizon = horizon
         self.context = horizon if context is None else context
         """How far ahead each replan plans; the horizon unless longer."""
@@ -839,7 +842,19 @@ class RollingHorizonDITL(DITL):
         committed, dropped = self._committed_at(cutoff)
         leading = [*committed, *pinned]
         targets = self._planning_targets(leading, cut_entry=cut_entry)
+        repeat_from, repeat_begin_by = self._place_activities(leading)
         start_state = self._start_state(leading, utime, cutoff)
+        if start_state is not None:
+            start_state = start_state.model_copy(
+                update={
+                    "activities_placed": True,
+                    "exclusion_waits": exclusion_waits(
+                        self.activities, self.targets, self._category_name
+                    ),
+                    "repeat_from": repeat_from,
+                    "repeat_begin_by": repeat_begin_by,
+                }
+            )
         start = start_state.time if start_state is not None else cutoff
         horizon_end = min(utime + self.horizon.total_seconds(), self.uend)
         if horizon_end <= start:
@@ -924,7 +939,7 @@ class RollingHorizonDITL(DITL):
         activity_holds: dict[int, tuple[float, float]] = {}
         activities = []
         taken = self._parallel_taken_at(leading, utime)
-        for activity in self.activities:
+        for activity in self._placed_activities:
             assert activity.obsid is not None
             if activity.during_slew is not None:
                 # Tied to slews, with no time of its own to bring forward.
@@ -1526,6 +1541,61 @@ class RollingHorizonDITL(DITL):
             last_ended=self._last_ended(committed),
         )
 
+    def _category_name(self, target: object) -> str:
+        """The name of the observation category of ``target``."""
+        categories = self.config.observation_categories
+        return str(categories.get_category(int(getattr(target, "obsid"))).name)
+
+    def _place_activities(
+        self, committed: Sequence[PlanEntry]
+    ) -> tuple[dict[int, float], dict[int, float]]:
+        """Set the activities the next plan reserves, with the repeats of
+        each repeating activity and each activity moved clear of its
+        exclusions (see :func:`~conops.targets.activity.with_repeats`).
+
+        A repeat that has begun among the ``committed`` entries, as a block
+        or as a stretch beside an observation, fixes the window of the
+        repeat after it, and an activity whose block has begun is not
+        moved. Returns the earliest a part of each repeat may be taken
+        beside an observation and the latest its first part may begin, by
+        obsid."""
+        began: dict[int, float] = {}
+        held: set[int] = set()
+        for entry in committed:
+            if entry_obstype(entry) == ObsType.ACTIVITY:
+                obsid = int(entry.obsid)
+                hold = float(
+                    entry.activity_hold_begin
+                    if entry.activity_hold_begin is not None
+                    else entry.begin
+                )
+                began[obsid] = min(began.get(obsid, hold), hold)
+                held.add(obsid)
+            for stretch in entry.parallel_activities:
+                at = float(stretch.begin)
+                if stretch.obsid is not None and at < float(entry.end):
+                    began[stretch.obsid] = min(began.get(stretch.obsid, at), at)
+
+        def clear(activity: ScheduledActivity) -> ScheduledActivity:
+            if (
+                not activity.exclusions
+                or activity.parallel_only
+                or activity.obsid in held
+            ):
+                return activity
+            return activity.clear_of(
+                exclusion_starts(activity, self.targets, self._category_name)
+            )
+
+        self._placed_activities, earliest, begin_by = with_repeats(
+            self.activities,
+            run_begin=self.ustart,
+            run_end=self.uend,
+            clear=clear,
+            started=began,
+        )
+        return earliest, begin_by
+
     def _parallel_taken_at(
         self, committed: Sequence[PlanEntry], utime: float
     ) -> dict[int, float]:
@@ -1550,7 +1620,7 @@ class RollingHorizonDITL(DITL):
         """What a new plan needs to go on taking the parallel activities
         (see :class:`~conops.schedulers.priority_scheduler.StartState`)."""
         taken = self._parallel_taken_at(committed, utime)
-        only = {a.obsid for a in self.activities if a.parallel_only}
+        only = {a.obsid for a in self._placed_activities if a.parallel_only}
         slews = {
             id(entry): (
                 float(entry.begin)
@@ -1607,7 +1677,9 @@ class RollingHorizonDITL(DITL):
         observation's collection, of an activity's block and of a stretch
         of an activity taken beside an observation."""
         last: dict[tuple[str, str | int], float] = {}
-        if not any(target.wait_after for target in self.targets):
+        if not any(target.wait_after for target in self.targets) and not any(
+            activity.exclusions for activity in self.activities
+        ):
             return last
 
         def note(key: tuple[str, str | int], end: float) -> None:
@@ -1639,7 +1711,7 @@ class RollingHorizonDITL(DITL):
         }
         return [
             activity
-            for activity in self.activities
+            for activity in self._placed_activities
             if activity.skippable
             and activity.obsid not in held
             and activity.latest_start + activity.duration_seconds <= self.uend

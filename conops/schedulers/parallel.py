@@ -52,6 +52,11 @@ def _hold_begin(entry: PlanEntry) -> float:
     return float(entry.begin) + float(entry.slewtime or 0.0) if hold is None else hold
 
 
+def collection_begin(entry: PlanEntry) -> float:
+    """When the observation ``entry`` begins to collect."""
+    return _collection(entry)[0]
+
+
 def _collection(entry: PlanEntry) -> tuple[float, float]:
     if entry.collection_begin is not None and entry.collection_end is not None:
         return float(entry.collection_begin), float(entry.collection_end)
@@ -114,6 +119,7 @@ def parallel_stretches(
     last_owner: Owner | None = None,
     block_begins: Mapping[int, float] | None = None,
     repeat_from: Mapping[int, float] | None = None,
+    begin_by: Mapping[int, float] | None = None,
     kept_from: Callable[[ScheduledActivity, PlanEntry, float, float], float]
     | None = None,
 ) -> ParallelPlan:
@@ -144,6 +150,8 @@ def parallel_stretches(
         block_begins: Where the block of an activity would begin, by obsid,
             for an activity whose block is not among ``entries``.
         repeat_from: The earliest a repeat may be taken, by obsid.
+        begin_by: The latest the first stretch of a repeat may begin, by
+            obsid. A repeat of which a part is taken goes on after it.
         kept_from: For an activity with exclusions, a host entry and the
             time a stretch would run from and to: how far the stretch may
             run, at most its start where no part of it may be taken.
@@ -165,6 +173,7 @@ def parallel_stretches(
         blocks.setdefault(key, begins)
     flown = list(slews)
     floors = dict(repeat_from or {})
+    first_by = dict(begin_by or {})
 
     def left_of(activity: ScheduledActivity) -> float:
         assert activity.obsid is not None
@@ -251,6 +260,8 @@ def parallel_stretches(
                         until = _setup_until(entry, payload, name, at)
                     if not in_slew:
                         if activity.parallel_from > at or at < floors.get(obsid, at):
+                            continue
+                        if at > first_by.get(obsid, at) and not done.get(obsid):
                             continue
                         if activity.parallel_only:
                             until = min(until, activity.parallel_until)
