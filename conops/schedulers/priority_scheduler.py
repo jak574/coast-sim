@@ -48,6 +48,7 @@ from ..targets.activity import (
     CHARGE_OBSID,
     DUMP_WAIT_OBSID,
     SAFE_HOLD_OBSID,
+    SLEW_DUMP_OBSID,
     uses_instrument,
 )
 from ..targets.merit import MeritBreakdown, MeritModel
@@ -229,6 +230,13 @@ class StartState(BaseModel):
     """When each slew flown or committed before ``time`` ends, and the change
     of the Sun vector in the body frame over it, for the activities that
     wait for the spacecraft to settle (``settled_seconds``)."""
+    last_slewed_to: int | None = None
+    """The obsid of the request the last observation slew flown or committed
+    before ``time`` went to, for the dump taken before a slew to another
+    request (``thruster_dump.before_every_slew``); None before the first."""
+    dumped_since_slew: bool = False
+    """Whether a thruster dump has ended, or is committed to end, since that
+    slew: the next slew then takes none."""
 
 
 class _Request(BaseModel):
@@ -735,6 +743,10 @@ class PriorityScheduler:
         """The earliest each dump the planner called for may be reserved, by
         obsid, once an earlier reservation of it could not be placed (see
         :meth:`_postpone_dump`)."""
+        self._slew_dump_memo: dict[tuple[float, Attitude], _Block | None] = {}
+        """The dump taken before a slew to another request, by when the
+        entry before it ends and the attitude it leaves (see
+        :meth:`_slew_dump`)."""
         self._momentum_rejected: set[int] = set()
         self._placing_groups = False
         """Whether the requests being placed are those of consecutive
@@ -1007,6 +1019,7 @@ class PriorityScheduler:
         self._dump_floors = {}
         self._firing_away = {}
         self._fired_at_quiet = set()
+        self._slew_dump_memo = {}
         build = self._postponing_dumps(build)
         plan = build()
         forecast = self._momentum
@@ -2558,6 +2571,7 @@ class PriorityScheduler:
                 ),
                 cache=getattr(self, "_momentum_cache", None),
             )
+            self._momentum.expand = self._with_slew_dumps
         self._gap_charges_cache: dict[
             tuple[object, ...], tuple[list[_Block], Slew | None]
         ] = {}
@@ -3089,7 +3103,9 @@ class PriorityScheduler:
         self.timeline = timeline
         self.plan = Plan(
             entries=[
-                step for block in timeline for step in (block.steps or [block.entry])
+                step
+                for block in self._with_slew_dumps(timeline)
+                for step in (block.steps or [block.entry])
             ],
             ground_contacts=(
                 [
@@ -4340,6 +4356,12 @@ class PriorityScheduler:
         the same whatever science is placed, hours before it, on the far
         side of idle time, and the block after it stays reachable.
         """
+        if not block.is_fixed and self._slew_dump_due(pred, int(block.entry.obsid)):
+            # The dump comes first, and the slew leaves from where it fires.
+            pred = self._slew_dump(pred)
+            if pred is None:
+                return None
+            earliest = max(earliest, self._earliest_start(pred))
         floor = self._cadence_floor(block)
         if floor is not None:
             earliest = max(earliest, floor)
@@ -6011,6 +6033,11 @@ class PriorityScheduler:
         budget_left = request.budget_left
         if budget_left is not None and budget_left < request.budget_takes:
             return None
+        if self._slew_dump_due(pred, int(request.target.obsid)):
+            # The dump comes first, and the slew leaves from where it fires.
+            pred = self._slew_dump(pred)
+            if pred is None:
+                return None
         earliest = self._earliest_start(pred)
         horizon_end = self.ctx.uend if until is None else min(until, self.ctx.uend)
         floor: float | None = None
@@ -6181,6 +6208,9 @@ class PriorityScheduler:
                     succ_slewtime = self.ctx.slew(
                         departure, succ.attitude_in, collection_begin
                     ).slewtime
+                    succ_slewtime += self._slew_dump_seconds(
+                        request.target, departure, succ, collection_begin
+                    )
                 # The successor's slew must start on a step after this ends;
                 # a successor that may begin late settles after it.
                 latest_end = min(
@@ -6344,6 +6374,252 @@ class PriorityScheduler:
         if any(int(t.obsid) == int(target.obsid) for t in quiet):
             return True
         return self._quiet_pointing(None, target.target_body_attitude()) is not None
+
+    def _slew_dump_due(self, pred: _Block | None, obsid: int) -> bool:
+        """Whether a thruster dump comes before the slew from ``pred`` to an
+        observation of the request ``obsid``, as far as ``pred`` alone says
+        (``thruster_dump.before_every_slew``).
+
+        Dispatch takes the dump before a slew to another request than the
+        last slew's, unless a dump has ended since that slew, a consecutive
+        group that takes no dump inside is under way, or the spacecraft is
+        at a pointing that takes no dump. Here ``pred`` is taken for the
+        last observation where it is one, and a pass, a charge or another
+        activity that is no dump for the start of a new stretch, so a slew
+        found with this rule has room for every dump dispatch would take.
+        :meth:`_with_slew_dumps` leaves out those the entries before
+        ``pred`` make unnecessary."""
+        dump = self.config.spacecraft_bus.attitude_control.stored_momentum.thruster_dump
+        if dump is None or not dump.before_every_slew:
+            return False
+        group = self._consecutive_group(obsid)
+        if group is not None and group.momentum_dumps_inside:
+            group = None
+        if pred is None or pred is self._origin:
+            state = self.start_state
+            if state is not None and (
+                state.dumped_since_slew or state.last_slewed_to == obsid
+            ):
+                return False
+            if group is not None and self._begun_before_horizon(group):
+                return False
+        elif pred.is_fixed:
+            if pred.entry.desaturation and pred.entry.activity_finishes:
+                return False
+        else:
+            last = (pred.steps or [pred.entry])[-1]
+            before = int(pred.entry.obsid)
+            if (
+                before == obsid
+                or (last.desaturation and last.activity_finishes)
+                or (group is not None and before in group.members)
+            ):
+                return False
+        attitude = self._start_attitude(pred, self._earliest_start(pred))
+        return self._quiet_pointing(pred, attitude) is None
+
+    def _slew_dump(self, pred: _Block | None) -> _Block | None:
+        """The thruster dump taken after ``pred`` and before the slew to
+        another request: it begins when ``pred`` ends and holds the attitude
+        ``pred`` leaves, or is reached by a slew to the dump's fixed firing
+        attitude and fires there once that attitude can be held. The slew
+        to the observation then leaves from the dump's end and its
+        attitude. None where the dump cannot be held or does not end inside
+        the horizon. The block is shared: a plan takes a copy."""
+        dump = self.config.spacecraft_bus.attitude_control.stored_momentum.thruster_dump
+        assert dump is not None
+        ctx = self.ctx
+        begin = self._earliest_start(pred)
+        attitude = self._start_attitude(pred, begin)
+        key = (begin, attitude)
+        if key in self._slew_dump_memo:
+            return self._slew_dump_memo[key]
+        duration = dump.duration_seconds
+        fixed = dump.attitude.fixed_pointing
+        held = attitude if fixed is None else fixed
+        slew = ctx.slew(
+            attitude, held, begin, obstype=ObsType.IDLE, obsid=SLEW_DUMP_OBSID
+        )
+        firing: float | None = begin
+        if fixed is not None:
+            arrival = ctx.ceil_step(float(slew.slewend))
+            firing = ctx.first_legal_hold(
+                fixed, arrival, duration, ACSMode.DESAT, ctx.uend - duration
+            )
+            if firing is not None and firing > arrival:
+                # The spacecraft stays where it is until the firing attitude
+                # can be held, and slews there then.
+                depart = max(begin, ctx.floor_step(firing - float(slew.slewtime)))
+                if (
+                    ctx.first_hold_violation(attitude, begin, depart, ACSMode.IDLE)
+                    is not None
+                ):
+                    firing = None
+                else:
+                    slew = ctx.slew(
+                        attitude,
+                        fixed,
+                        depart,
+                        obstype=ObsType.IDLE,
+                        obsid=SLEW_DUMP_OBSID,
+                    )
+                    firing = max(firing, ctx.ceil_step(float(slew.slewend)))
+        block: _Block | None = None
+        if firing is not None and firing + duration <= ctx.uend:
+            activity = ScheduledActivity(
+                name="Desaturation",
+                begin=firing,
+                duration_seconds=duration,
+                desaturation=True,
+                obsid=SLEW_DUMP_OBSID,
+                attitude=dump.attitude,
+            )
+            entry = activity.plan_entry(self.config, held)
+            entry.activity_requires_stationary = True
+            block = _Block(
+                entry=entry,
+                attitude_in=held,
+                attitude_out=held,
+                ready=firing,
+                end=firing + duration,
+                follows=fixed is None,
+            )
+            if self._connection_verdict(block, slew, held) is _Verdict.OK:
+                self._apply_slew(block, slew)
+            else:
+                block = None
+        self._slew_dump_memo[key] = block
+        return block
+
+    def _slew_dump_seconds(
+        self, target: Pointing, departure: Attitude, succ: _Block, at: float
+    ) -> float:
+        """How much longer than the slew from ``departure`` it takes to
+        reach ``succ`` after an observation of ``target``, where a dump
+        comes before that slew (see :meth:`_slew_dump_due`): the dump's
+        length in whole steps, and with a fixed firing attitude the longer
+        way through it. 0 where no dump comes between the two."""
+        dump = self.config.spacecraft_bus.attitude_control.stored_momentum.thruster_dump
+        if dump is None or not dump.before_every_slew or succ.is_fixed:
+            return 0.0
+        obsid, other = int(target.obsid), int(succ.entry.obsid)
+        group = self._consecutive_group(other)
+        sequence = target.sequence
+        if (
+            other == obsid
+            or (sequence is not None and sequence.steps[-1].momentum_dump)
+            or (
+                group is not None
+                and not group.momentum_dumps_inside
+                and obsid in group.members
+            )
+        ):
+            return 0.0
+        step = self.ctx.step_size
+        hold = ceil(dump.duration_seconds / step) * step
+        fixed = dump.attitude.fixed_pointing
+        if fixed is None:
+            return float(hold)
+        there = float(self.ctx.slew(departure, fixed, at).slewtime)
+        away = float(self.ctx.slew(fixed, succ.attitude_in, at).slewtime)
+        direct = float(self.ctx.slew(departure, succ.attitude_in, at).slewtime)
+        return max(0.0, hold + ceil(there / step) * step + away - direct)
+
+    def _with_slew_dumps(self, timeline: Sequence[_Block]) -> list[_Block]:
+        """``timeline`` with the thruster dumps taken before its slews to
+        another request (``thruster_dump.before_every_slew``), each a copy
+        of the block its observation's slew was found from (see
+        :meth:`_slew_dump`), moved to end where that slew begins if it holds
+        the attitude it finds (see :meth:`_fire_before_slew`). The plan's
+        entries and the momentum forecast
+        are made from it; the timeline itself holds no such dump, so what
+        is placed, moved or removed later needs no dump taken out again.
+
+        A dump is left out where the entries before the observation make it
+        unnecessary as dispatch counts: the last observation before a pass,
+        a charge or an activity was of the same request, a dump has ended
+        since the last observation slew, or a consecutive group that takes
+        no dump inside is under way. The time found for it then stays idle.
+        With a fixed firing attitude the dump is kept, since the slew to
+        the observation leaves from that attitude."""
+        dump = self.config.spacecraft_bus.attitude_control.stored_momentum.thruster_dump
+        if dump is None or not dump.before_every_slew:
+            return list(timeline)
+        state = self.start_state
+        last = state.last_slewed_to if state is not None else None
+        dumped = state.dumped_since_slew if state is not None else False
+        kept = dump.attitude.fixed_pointing is not None
+        observed: set[int] = set()
+        result: list[_Block] = []
+        count = 0
+        pred = self._origin
+        for block in timeline:
+            if block.is_fixed:
+                if block.entry.desaturation and block.entry.activity_finishes:
+                    dumped = True
+            else:
+                obsid = int(block.entry.obsid)
+                if self._slew_dump_due(pred, obsid):
+                    group = self._consecutive_group(obsid)
+                    under_way = (
+                        group is not None
+                        and not group.momentum_dumps_inside
+                        and (
+                            bool(observed & set(group.members))
+                            or self._begun_before_horizon(group)
+                        )
+                    )
+                    lead = self._slew_dump(pred)
+                    if (
+                        lead is not None
+                        and (kept or not (dumped or last == obsid or under_way))
+                        and lead.end <= float(block.entry.begin) + TIME_TOLERANCE_S
+                    ):
+                        taken = self._copy_for_reconnection(lead)
+                        taken.entry.obsid = SLEW_DUMP_OBSID + count
+                        count += 1
+                        if not kept:
+                            self._fire_before_slew(taken, float(block.entry.begin))
+                        result.append(taken)
+                last = obsid
+                observed.add(obsid)
+                final = (block.steps or [block.entry])[-1]
+                dumped = bool(final.desaturation and final.activity_finishes)
+            result.append(block)
+            pred = block
+        return result
+
+    def _fire_before_slew(self, taken: _Block, slew_start: float) -> None:
+        """Move a dump that holds the attitude it finds from the end of the
+        entry before it to the last step from which it ends by
+        ``slew_start``, as dispatch takes the dump when it selects the next
+        observation. The wheels are then unloaded closest to that
+        observation. The dump stays where it is where the attitude cannot
+        be held idle until then or in the dump's mode from then."""
+        duration = float(taken.end) - float(taken.ready)
+        late = self.ctx.floor_step(slew_start - duration)
+        attitude = taken.attitude_out
+        if (
+            late <= taken.ready
+            or self.ctx.first_hold_violation(attitude, taken.ready, late, ACSMode.IDLE)
+            is not None
+            or self.ctx.first_hold_violation(
+                attitude,
+                late,
+                self.ctx.ceil_step(late + duration),
+                taken.entry.activity_mode,
+            )
+            is not None
+        ):
+            return
+        taken.ready, taken.end = late, late + duration
+        entry = taken.entry
+        entry.begin, entry.end = late, late + duration
+        entry.activity_hold_begin, entry.activity_hold_end = late, late + duration
+        if taken.slew is not None:
+            taken.slew = taken.slew.model_copy(
+                update={"slewstart": late, "slewend": late}
+            )
 
     @staticmethod
     def _minimum_sequence_end(

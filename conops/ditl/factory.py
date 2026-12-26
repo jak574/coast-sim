@@ -137,12 +137,6 @@ def create_ditl(
             )
         return queue_ditl
 
-    dump = config.spacecraft_bus.attitude_control.stored_momentum.thruster_dump
-    if dump is not None and dump.before_every_slew:
-        raise ValueError(
-            "thruster_dump.before_every_slew is a dispatch setting: the "
-            "planners place their dumps from a forecast and do not read it"
-        )
     scheduler = scheduler_class(settings.kind)
     options = settings.scheduler_options()
     if start_plan is not None and settings.mode is SchedulerMode.PLANNED:

@@ -1514,6 +1514,7 @@ class RollingHorizonDITL(DITL):
                 attitude=attitude,
                 instrument_last_used=self._instrument_last_used(committed, cutoff),
                 last_ended=self._last_ended(committed),
+                **self._slew_dump_start(committed),  # type: ignore[arg-type]
                 **self._parallel_start(committed, utime, cutoff),  # type: ignore[arg-type]
             )
         # Before the first command, the real ACS may already have an explicit
@@ -1524,7 +1525,24 @@ class RollingHorizonDITL(DITL):
             attitude=(float(self.acs.ra), float(self.acs.dec), float(self.acs.roll)),
             instrument_last_used=self._instrument_last_used(committed, cutoff),
             last_ended=self._last_ended(committed),
+            **self._slew_dump_start(committed),  # type: ignore[arg-type]
         )
+
+    @staticmethod
+    def _slew_dump_start(committed: Sequence[PlanEntry]) -> dict[str, object]:
+        """What a new plan needs to go on taking a thruster dump before each
+        slew to another request (``thruster_dump.before_every_slew``): the
+        request the last observation slew among the ``committed`` entries
+        goes to, and whether a dump ends after that slew."""
+        last: int | None = None
+        dumped = False
+        for entry in sorted(committed, key=lambda e: float(e.begin)):
+            if entry_obstype(entry) in PLAN_SCIENCE_OBSTYPES:
+                last = int(entry.obsid)
+                dumped = False
+            if entry.desaturation and entry.activity_finishes:
+                dumped = True
+        return {"last_slewed_to": last, "dumped_since_slew": dumped}
 
     def _parallel_taken_at(
         self, committed: Sequence[PlanEntry], utime: float

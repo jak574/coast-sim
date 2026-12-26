@@ -10,7 +10,7 @@ reaches a level. The planners reserve a thruster dump there and plan again.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from functools import cached_property
 from typing import TYPE_CHECKING
 
@@ -164,6 +164,10 @@ class MomentumForecast:
             if start_momentum_eci_n_m_s is not None
             else None
         )
+        self.expand: Callable[[Sequence[_Block]], Sequence[_Block]] | None = None
+        """Adds to a timeline the thruster dumps a planner takes that are
+        not blocks of it (``thruster_dump.before_every_slew``), before the
+        stored momentum is integrated along it."""
         ephem = ctx.ephem
         self._times = np.array(
             [t.timestamp() for t in ephem.timestamp], dtype=np.float64
@@ -327,6 +331,8 @@ class MomentumForecast:
             tracker.start_from_eci(self.start_momentum_eci_n_m_s)
         else:
             tracker.reset()
+        if self.expand is not None:
+            timeline = self.expand(timeline)
         return self._integrate(tracker, self._spans(timeline), reset_at)
 
     def loading(self, block: _Block) -> float:

@@ -54,10 +54,10 @@ class ThrusterDumpConfig(ConfigModel):
     before_every_slew: bool = Field(
         default=False,
         description=(
-            "Whether dispatch takes a dump before each slew to an observation "
-            "of a target other than the one it observed last, whatever the "
-            "wheels hold, unless a dump has ended since the last such slew. A "
-            "dispatch setting: a planned or rolling run refuses it"
+            "Whether dispatch and the planners take a dump before each slew "
+            "to an observation of a target other than the one observed last, "
+            "whatever the wheels hold, unless a dump has ended since the last "
+            "such slew"
         ),
     )
     inside_interruptible: bool = Field(

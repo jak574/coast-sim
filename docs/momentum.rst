@@ -236,8 +236,8 @@ The settings below are under ``spacecraft_bus.attitude_control.stored_momentum``
   rejected for a dump. ``before_observation`` and ``inside_interruptible`` (both
   false by default) put a dump before an observation or inside one instead of
   after it, in dispatch and in the planners (see `Dispatch`_ and `Planners`_).
-  ``before_every_slew`` (false by default) has dispatch take a dump before each
-  slew to a new target. A dump needs a
+  ``before_every_slew`` (false by default) has dispatch and the planners take a
+  dump before each slew to a new target. A dump needs a
   capacity. None means the spacecraft has no
   thrusters, and nothing empties the wheels. The telemetry shows the stored
   momentum as it grows, a planner logs where its forecast passes the capacity,
@@ -524,9 +524,8 @@ observation is slewed to without a dump. The dumps called for at the planning
 level and at the capacity are taken as they are without the setting.
 
 The planners read ``before_observation`` and ``inside_interruptible`` too, and
-place the dump from their own forecast (see `Planners`_). ``before_every_slew``
-applies to dispatch only, and ``create_ditl`` raises an error for a planned or
-rolling run that sets it.
+place the dump from their own forecast. They also take the dump that
+``before_every_slew`` asks for (see `Planners`_).
 
 A consecutive observation group (see :doc:`planning`) with
 ``momentum_dumps_inside`` set to false keeps the dumps called for at the planning
@@ -767,6 +766,39 @@ a pointing. The setting does not apply to a dump with a
 fixed firing attitude, to the ``momentum_dump`` steps of an observation sequence,
 to a scheduled desaturation activity, or to the dump that the planner reserves
 before an observation whose slew would reach the capacity (see `Slews`_).
+
+With ``thruster_dump.before_every_slew`` set, a planner takes a dump before each
+slew to an observation of another request than the one observed last, as dispatch
+does. The planner finds the slew to the observation from the end of a dump that
+begins when the plan entry before the observation ends, so the slew starts at
+least the dump's length after that entry. A dump with the default firing attitude
+holds the attitude that entry leaves. When the plan is finished, such a dump is
+written on the last simulation steps before the slew starts, which is where
+dispatch takes it; where the attitude cannot be held in the dump's mode then,
+the dump stays at the end of the entry before. With a fixed firing attitude the
+spacecraft slews there when that entry ends, the dump fires from the first time
+the attitude can be held for the dump's length, and the slew to the observation
+starts from the firing attitude. Every planner kind finds the slew to an
+observation through the same two functions, and both find it from the end of
+this dump, so an observation that a search moves or removes takes its dump with
+it. The dump is written to the plan as a desaturation activity, and the forecast
+of the stored momentum unloads the wheels where it ends.
+
+The planner takes no such dump in the cases where dispatch takes none: before a
+further snapshot of the request observed last, between the steps of a visit,
+after a visit that ends in a ``momentum_dump`` step, after a scheduled
+desaturation activity or a dump reserved at the planning level, between the
+members of a consecutive group with ``momentum_dumps_inside`` set to false, and
+while the spacecraft is at a pointing whose category sets
+``thruster_dumps_at_pointing`` to false. Where a pass, a charge or another
+activity separates two snapshots of one request, the planner keeps time for a
+dump after it when it finds the slew, and leaves the dump out when the plan is
+finished, so that time stays idle. With a fixed firing attitude the dump is taken
+in that case, because the slew to the observation was found from the firing
+attitude. A rolling-horizon run gives each replan the request of the last
+observation slew flown or committed and whether a dump has ended since, so a
+replan that falls between a dump and the slew it precedes takes no second dump.
+The planner's battery forecast counts the time of such a dump as idle time.
 
 Where the planning level is reached outside any observation, the dump goes at
 that time. If that time falls inside a scheduled activity or a tracked ground

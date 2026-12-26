@@ -33,6 +33,7 @@ from ..config.activity_attitude import ActivityAttitude
 from ..ditl.ditl_log import DITLLog
 from ..ditl.plan_validator import PLAN_SCIENCE_OBSTYPES, entry_obstype
 from ..targets import Plan, PlanEntry, Pointing, ScheduledActivity
+from ..targets.activity import DUMP_WAIT_OBSID, SLEW_DUMP_OBSID
 from ..targets.merit import MeritBreakdown
 from ..targets.plan_entry import is_rounding_remainder, snapshot_min_seconds
 from .battery import Additions
@@ -523,6 +524,8 @@ class LocalSearchScheduler(PriorityScheduler):
                 entry_obstype(entry) != ObsType.ACTIVITY
                 or not entry.desaturation
                 or entry.obsid in occupied
+                # A dump before a slew follows from the plan's observations.
+                or SLEW_DUMP_OBSID <= int(entry.obsid) < DUMP_WAIT_OBSID
                 or start is None
                 or end is None
                 or start < begin

@@ -44,6 +44,10 @@ DUMP_WAIT_OBSID = 995000
 """Obsids given to the holds a planner reserves before a thruster dump that
 has to wait for its firing attitude, in the order of the dumps. They lie
 below the dumps' own, so the two never meet however many dumps there are."""
+SLEW_DUMP_OBSID = 994000
+"""Obsids given to the thruster dumps a planner takes before a slew to
+another request (``thruster_dump.before_every_slew``), in the order of the
+plan's entries."""
 
 
 class ActivityExclusion(BaseModel):

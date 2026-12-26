@@ -14,7 +14,6 @@ from conops.config import (
     ObservationGroup,
     ObservationGroups,
     ObservationTiming,
-    SchedulerMode,
     StoredMomentumConfig,
     ThrusterDumpConfig,
 )
@@ -235,19 +234,6 @@ def test_a_snapshot_is_held_out_where_a_dump_inside_it_would_fire_too_late() -> 
     ditl = _run_with_cleanup(snapshot_min=3600.0)
     assert all(entry.desaturation for entry in ditl.plan)
     assert _norm(ditl).max() < CAPACITY
-
-
-@pytest.mark.parametrize("mode", [SchedulerMode.PLANNED, SchedulerMode.ROLLING])
-def test_a_planned_run_refuses_a_dump_before_every_slew(mode: SchedulerMode) -> None:
-    config = _config()
-    config.spacecraft_bus.attitude_control.stored_momentum = StoredMomentumConfig(
-        linear_buildup_rate_n_m=1e-4,
-        capacity_n_m_s=CAPACITY,
-        thruster_dump=ThrusterDumpConfig(before_every_slew=True),
-    )
-    config.scheduler.mode = mode
-    with pytest.raises(ValueError, match="dispatch setting"):
-        create_ditl(config, [], BEGIN, END)
 
 
 def _group(members: list[int], **settings: bool) -> ObservationGroup:
