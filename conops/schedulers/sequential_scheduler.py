@@ -219,6 +219,8 @@ class SequentialScheduler:
                 continue
             roll, attitude = self._point(target, utime)
             slewtime = self._slewtime(target, utime)
+            if self._before_group_start(target, utime + slewtime):
+                continue
             assert target.exptime is not None
             clear_seconds = min(
                 self._clear_seconds(
@@ -235,6 +237,26 @@ class SequentialScheduler:
                     clear_seconds=clear_seconds,
                 )
         return None
+
+    def _before_group_start(self, target: PlanEntry, collect: float) -> bool:
+        """Whether ``target`` is in a group with a ``start_deadline`` that
+        an observation collecting from ``collect`` would not begin in time.
+
+        The group begins with its first member, by the deadline. Until that
+        member has been observed, in this plan or before it, the first
+        member is taken only where it would begin collecting by the
+        deadline, and no other member is taken.
+        """
+        group = self.config.observation_groups.group_of(int(target.obsid))
+        if group is None or group.start_deadline is None:
+            return False
+        first = group.members[0]
+        if first in self.scheduled or any(
+            int(t.obsid) == first and getattr(t, "collected_seconds", 0.0) > 0.0
+            for t in self.targets
+        ):
+            return False
+        return int(target.obsid) != first or collect > group.start_deadline
 
     def _point(self, target: PlanEntry, utime: float) -> tuple[float, Attitude]:
         """Set the target's attitude for an observation starting at ``utime``.

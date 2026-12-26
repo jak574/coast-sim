@@ -1703,9 +1703,19 @@ The available weights are:
   candidates whose slews have short thermal settles, and it does so without a
   table as well. ``QueueDITL`` works the angle out from the same start attitude,
   target roll and time as its slew-time estimate, for every candidate, including
-  those of a category with ``skip_thermal_settling``. The weight is used in
-  dispatch only: the planning schedulers do not read it, as they do not read the
-  other weights in this list.
+  those of a category with ``skip_thermal_settling``. The planning schedulers
+  read this weight too, and none of the other weights in this list. When a
+  planner chooses the next request to place, it subtracts the weight times the
+  change of the slew from the snapshot it placed last (or from the first attitude
+  of the horizon) from the request's value. The schedulers that score a plan
+  (local search, CP-SAT, time network and the MIP schedulers) subtract the weight
+  times the change of the slew that the plan gives each snapshot from that
+  snapshot's value, down to zero at the lowest, so they compare two orders of
+  the same visits by the changes of all their slews. The CP-SAT-only and
+  MIP-only schedulers, whose solver models do not contain the term, also decode
+  their order with each pair of neighboring visits exchanged and keep an
+  exchange that scores higher. The merit recorded on a plan entry does not
+  include the term, as in dispatch.
 * ``config.targets.collection_time_weight`` - Merit reward per minute of useful
   science collection. Collection time is capped by the target visibility window,
   remaining target exposure, and ``ss_max``, the target's maximum snapshot

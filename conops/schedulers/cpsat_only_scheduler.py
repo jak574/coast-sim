@@ -263,10 +263,11 @@ class CpSatOnlyScheduler(MipOnlyScheduler):
         # The orders before the last improvements: one of them can decode
         # to more than the last where the decoder leaves a snapshot out.
         orders += [([stay for stay, _, _ in held], held) for held in program.earlier]
+        kept: Sequence[Stay] = ()
         for stays, placed in orders:
             decoded = self._decode(_sequence(network, stays, placed))
             score = self._objective(decoded.final)
             self.decoded_scores.append(score)
             if best is None or score > self._objective(best.final):
-                best = decoded
-        return best
+                best, kept = decoded, stays
+        return self._exchanged_for_sun_change(network, best, kept)

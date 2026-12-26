@@ -1402,9 +1402,19 @@ it has been placed). It does not bound the first member's later snapshots or any
 other member. Dispatch keeps time for the first member's start as it does for any
 request with a deadline, and once the first member has collected, no other science
 is selected until the group has finished. ``start_deadline`` is accepted for a
-consecutive group only, and it must not be before the group's ``window_start``. The
-long-range allocator and the upper bound of :mod:`conops.schedulers.bound` do not
-read ``start_deadline``; they apply ``window_start`` and ``window_deadline`` only.
+consecutive group only, and it must not be before the group's ``window_start``.
+
+A group that has not begun cannot be observed once its first member can no longer
+begin collecting by ``start_deadline``, for example because the member is not
+visible until after it. The long-range allocator allocates no time to the members
+of such a group, and the time network of :mod:`conops.schedulers.bound`, which the
+solver-based schedulers build their models from, has no task for them. A group
+whose first member has collected science, or has science already scheduled when
+the allocation or the plan is made, is not tested this way, so the first member's
+remaining exposure and the other members keep their allocation and their tasks.
+``SequentialScheduler`` takes the first member only where it would begin
+collecting by ``start_deadline``, and takes no other member before the first
+member has been observed. It does not otherwise order the members of a group.
 
 Dispatch applies the rule when it selects a target:
 

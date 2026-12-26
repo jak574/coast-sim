@@ -18,6 +18,7 @@ from typing import NamedTuple
 from pydantic import BaseModel, ConfigDict, Field
 
 from ..common import ACSMode, ObsType, unixtime2date
+from ..common.ephemeris import sun_vector_change_deg
 from ..common.numerics import ROLL_TOLERANCE_DEG, TIME_TOLERANCE_S
 from ..common.vector import quaternion_attitude_delta
 from ..config import MissionConfig
@@ -2313,6 +2314,9 @@ class PriorityScheduler:
         remainders."""
         continue_from: float | None = None
         """When that snapshot ends."""
+        self._ranked_after: _Block | None = None
+        """The snapshot placed last, which the next request is ranked as
+        slewing from (see :meth:`_ranking_value`)."""
         while active:
             shares = program_shares(self._program_seconds)
             pool = active
@@ -2397,6 +2401,7 @@ class PriorityScheduler:
                 placed[id(request)] += 1
                 self._record_visit(request, block)
                 self._plan_later_visits(request, block)
+                self._ranked_after = block
                 if request.short_remainder and self._continues(request, block):
                     continuing, continue_from = request, block.end
                 following = self._group_to_follow(request)
@@ -2964,6 +2969,10 @@ class PriorityScheduler:
         self._sequence_pointings.clear()
         merit_model = MeritModel(self.config)
         self._merit_model = merit_model
+        self._sun_change_weight = float(self.config.targets.sun_vector_change_weight)
+        """Merit points a snapshot loses per degree its slew moves the Sun's
+        direction in the body frame."""
+        self._ranked_after = None
         # Science committed outside this plan or locked into it will be
         # collected before what this plan places.
         reserved = self._reserved_collection()
@@ -3214,7 +3223,40 @@ class PriorityScheduler:
     ) -> tuple[float, ...]:
         """What the next request to place is chosen by, highest first, among
         those that can still take a full snapshot: its value."""
-        return (self._value(request, shares),)
+        return (self._ranking_value(request, shares),)
+
+    def _ranking_value(self, request: _Request, shares: Mapping[str, float]) -> float:
+        """A request's value less the price of the Sun-vector change of the
+        slew to it (``sun_vector_change_weight``), as dispatch ranks its
+        candidates.
+
+        The slew is taken to leave the snapshot placed last, when that one
+        ends, or the first attitude of the horizon before any is placed: the
+        request's own slew is not known until it has a place.
+        """
+        value = self._value(request, shares)
+        if not self._sun_change_weight:
+            return value
+        pred = self._ranked_after
+        utime = self._earliest_start(pred)
+        target = request.target
+        pointing = target.step_pointing(0) if target.sequence is not None else target
+        roll, _ = self.ctx.select_instrument_roll(pointing, utime)
+        change = sun_vector_change_deg(
+            self.ctx.ephem,
+            utime,
+            self._start_attitude(pred, utime),
+            pointing.target_body_attitude(roll, at=utime),
+        )
+        return value - self._sun_change_weight * change
+
+    def _sun_change_cost(self, block: _Block) -> float:
+        """Merit points the slew into ``block`` costs its snapshot: the
+        weight times the degrees the slew moves the Sun's direction in the
+        body frame, with the Sun where it is when the slew starts."""
+        if not self._sun_change_weight or block.slew is None:
+            return 0.0
+        return self._sun_change_weight * block.slew.sun_vector_change()
 
     def _rank(self, request: _Request) -> tuple[float, int]:
         """Planning order: value, then a stable tie-break.

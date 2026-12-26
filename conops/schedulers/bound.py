@@ -1399,6 +1399,35 @@ def _placed_science(planner: PriorityScheduler) -> float:
     )
 
 
+def _groups_past_start(
+    planner: PriorityScheduler, requests: Sequence[_Request]
+) -> set[str]:
+    """Names of the groups no plan can observe: each has a
+    ``start_deadline``, has not begun (its first member has no snapshot
+    placed and no science collected or scheduled before the plan), and its
+    first member is not visible between its earliest start and the
+    deadline. The planner places no member of such a group, so none of them
+    is a task."""
+    closed: set[str] = set()
+    for request in requests:
+        target, group = request.target, request.group
+        obsid = int(target.obsid)
+        if (
+            group is None
+            or group.start_deadline is None
+            or obsid != group.members[0]
+            or request.placed_before
+            or target.collected_seconds > 0.0
+            or planner.reserved_seconds.get(obsid, 0.0) > 0.0
+        ):
+            continue
+        opens = max(planner.ctx.ustart, request.earliest_start or planner.ctx.ustart)
+        windows = request.windows or planner.ctx.visibility_windows(target)
+        if not group.can_begin(opens, windows):
+            closed.add(group.name)
+    return closed
+
+
 def _tasks(
     planner: PriorityScheduler,
     requests: Sequence[_Request],
@@ -1415,8 +1444,11 @@ def _tasks(
     as some first visit would open it: any plan's visits are within those."""
     ctx = planner.ctx
     tasks: list[_Task] = []
+    closed = _groups_past_start(planner, requests)
     for request in requests:
         target, group = request.target, request.group
+        if group is not None and group.name in closed:
+            continue
         left = (
             float(request.remaining)
             if remaining is None
