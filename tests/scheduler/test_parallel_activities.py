@@ -220,8 +220,6 @@ class TestAPlannedRun:
         assert sum(
             s.data_gb for e in hosts for s in e.parallel_activities
         ) == pytest.approx(2.0)
-        # The time of the block is planned again.
-        assert any(r.reason.value == "rapid" for r in ditl.replans)
 
     def test_held_as_a_block_while_its_own_instrument_observes(self) -> None:
         ditl = _rolling(_calibration(), instrument=SPECTROGRAPH)
@@ -352,7 +350,7 @@ class TestParallelOnly:
         assert _taken(ditl) == pytest.approx(20 * MIN)
         assert ditl.parallel_activities[-1]["completed"] is True
 
-    def test_a_plan_built_ahead_refuses_it(self) -> None:
+    def test_a_plan_built_ahead_takes_it_and_plans_no_block(self) -> None:
         from conops.config import SchedulerConfig, SchedulerKind
         from conops.config import SchedulerMode as Mode
 
@@ -360,14 +358,18 @@ class TestParallelOnly:
         config.scheduler = SchedulerConfig(
             mode=Mode.PLANNED, kind=SchedulerKind.PRIORITY
         )
-        with pytest.raises(ValueError, match="parallel_only"):
-            create_ditl(
-                config,
-                _targets(config),
-                BEGIN,
-                END,
-                activities=[_calibration(parallel_only=True)],
-            )
+        ditl = create_ditl(
+            config,
+            _targets(config),
+            BEGIN,
+            END,
+            activities=[_calibration(parallel_only=True)],
+        )
+        assert ditl.calc()
+        assert _blocks(ditl.plan) == []
+        assert _taken(ditl) == pytest.approx(20 * MIN)  # type: ignore[arg-type]
+        assert ditl.parallel_activities[-1]["completed"] is True  # type: ignore[attr-defined]
+        assert ditl.validate_plan_matches_execution() == []  # type: ignore[attr-defined]
 
 
 SETTLE = 5 * MIN

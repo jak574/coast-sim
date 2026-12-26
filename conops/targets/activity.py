@@ -260,8 +260,8 @@ class ScheduledActivity(BaseModel):
             "modes, such as a calibration behind a closed shutter. Whatever "
             "is not done when the block begins (at the activity's start, or "
             "later where it slides) is held as the block, shortened by what "
-            "was done; an activity done in full holds no block. Dispatch applies it; the planners reserve the whole "
-            "block. None: the activity is always a block of its own"
+            "was done; an activity done in full holds no block. "
+            "None: the activity is always a block of its own"
         ),
     )
     parallel_only: bool = Field(
@@ -272,8 +272,7 @@ class ScheduledActivity(BaseModel):
             "over for it. It may be taken from parallel_lead_seconds before "
             "its start until the block would have ended at the latest (its "
             "start plus slide_seconds plus its duration); what is not taken "
-            "by then is left undone. Dispatch and rolling runs apply it; a "
-            "plan built once ahead of the run does not accept it"
+            "by then is left undone"
         ),
     )
     parallel_during: tuple[Literal["slew", "settle", "setup", "dump"], ...] = Field(
@@ -288,9 +287,7 @@ class ScheduledActivity(BaseModel):
             "wait until collection begins. 'dump': while a thruster dump "
             "activity fires. for_instrument is put in the activity's mode "
             "for the time taken, in place of its mode for the slew, the "
-            "setup step or the dump. Dispatch applies "
-            "it; planned and rolling runs take the activity only beside "
-            "collecting observations. Empty: only beside a collecting "
+            "setup step or the dump. Empty: only beside a collecting "
             "observation"
         ),
     )
@@ -304,9 +301,8 @@ class ScheduledActivity(BaseModel):
             "which must be one of its internal modes. It is never held as a "
             "block. parallel_during may name 'settle' to let it run on "
             "through the settling wait that ends the slew. What is not "
-            "taken by then is left undone for that slew. Dispatch applies "
-            "it; the planners do not accept it. None: the activity has a "
-            "start of its own"
+            "taken by then is left undone for that slew. None: the "
+            "activity has a start of its own"
         ),
     )
     settled_seconds: float = Field(
@@ -616,7 +612,7 @@ def refuse_dispatch_only(activities: Sequence[ScheduledActivity]) -> None:
     """Raise where an activity uses a setting that only a dispatch run
     applies, for the planners, which would otherwise ignore it."""
     for activity in activities:
-        for setting in ("repeat_interval_seconds", "exclusions", "during_slew"):
+        for setting in ("repeat_interval_seconds", "exclusions"):
             if getattr(activity, setting):
                 raise ValueError(
                     f"activity {activity.name!r} sets {setting}, which a "

@@ -770,13 +770,25 @@ goes on the recorder. ``parallel_activities`` on the run lists the stretches.
 What is not taken this way is held as a block, shortened by what was taken, and
 no block is held for an activity taken whole.
 
-Dispatch decides at every step. A rolling planned run plans the block as any
-other, takes the activity beside the observations of its plan while the block is
-still ahead, and, once the whole activity is taken, plans again at once (where
-rapid replans are on) so that the block's time goes to science; a block a plan
-had already committed is then not commanded. A block planned before part of the
-activity was taken runs at its planned length. A run that follows one plan built
-ahead holds the block.
+Dispatch decides at every step. A planner knows the timing of every entry of its
+plan before the run, so it derives the stretches from those timings once the plan
+is finished: each stretch begins on a simulation step inside the time of the host
+entry that the activity may use, as it would in dispatch, and is written on that
+entry. The block is shortened by what the stretches before it take, and a block
+taken whole in stretches is left out of the plan: a 20-minute activity with 12
+minutes of stretches beside science before its start holds a block of 8 minutes.
+Where stretches take part of a block, the planner builds the plan a second time
+with the block at its shortened length, so that the time the block no longer
+holds is planned like any other, and takes the same seconds in stretches before
+the block of that plan. If the second plan has less room for the stretches than
+the first, the planner builds the plan a third time with the whole block and
+shortens the block's entry, which leaves the rest of the block's time unused. The run that flies the plan puts
+the instrument in the activity's mode over each stretch, stores the stretch's
+share of the data and counts its seconds, a simulation step at a time. A rolling
+planned run passes what has been flown and what its committed entries still hold
+to the next plan, so a replan inside a stretch does not take any of it twice.
+This is done after the plan is built, for every planner kind, so the planners'
+battery and recorder ledgers do not count the stretches.
 
 Until the block begins, its time still limits the science before it: dispatch
 starts no observation whose collection would run into it. An observation that is
@@ -802,11 +814,10 @@ start plus ``slide_seconds`` plus its duration. A stretch under way at that
 time ends there, even inside a simulation step. The part not taken by then is
 left undone and puts no data on the recorder; ``untaken_activities`` on a
 dispatch run lists what was left of each such activity, and the log has an entry
-for it. A rolling planned run takes a parallel-only activity beside the
-observations of its plans in the same interval and plans no block for it. A
-scheduler that builds one plan ahead of the run raises ``ValueError`` when given
-a parallel-only activity, because the run that follows such a plan takes nothing
-beside its observations.
+for it. A planned or rolling run reserves no block
+for a parallel-only activity and shortens no science for it: the plan carries the
+stretches that fit on its entries, the last one ending at that time, and where no
+entry can host the activity nothing is taken.
 
 A parallel activity is taken only while an observation collects, so the time the
 spacecraft spends slewing, waiting to settle, setting up an observation and firing
@@ -863,10 +874,14 @@ A thruster dump that is a step of an observation sequence (``momentum_dump``) is
 step of the observation, so a parallel activity is taken beside it without
 ``parallel_during``.
 
-``parallel_during`` is applied by dispatch only. A rolling planned run takes the
-activity beside collecting observations as before. The power of a stretch is drawn
-when the stretch is taken, and the battery ledger the planners keep does not count
-it, as it does not count a stretch taken beside an observation.
+Planned and rolling runs apply ``parallel_during`` as well. The planner reads the
+slew, the settling wait, the setup steps and the collection of each observation
+entry, and the firing time of each thruster dump entry, from the finished plan,
+and writes the stretches that fit in the named times on those entries under the
+conditions above. The run that flies the plan counts each stretch once, also
+where a rolling replan falls inside it. A stretch in a slew shorter than a
+simulation step is not planned unless the slew begins on a step. The battery
+ledger the planners keep does not count the power of a stretch.
 
 Activities tied to a slew
 ^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -936,8 +951,15 @@ Where ``begin`` is given, slews that begin before it are not used. An activity w
 ``skip_if_unused_seconds`` or ``settled_seconds``, and ``"settle"`` is the only
 time ``parallel_during`` can add to the slew.
 
-``during_slew`` is applied by dispatch. The planners and a rolling planned run
-raise ``ValueError`` when given an activity that sets it.
+Planned and rolling runs apply ``during_slew`` to the order of observations the
+finished plan has, so a planner that moves an observation changes which slews
+host the activity. The planner writes each stretch on the entry whose slew it is
+taken in, and skips the slew between two entries of one request, such as the
+steps of a sequence visit. A rolling replan keeps the stretch on an entry it has
+committed and tells the next plan which request was observed last, for the
+activities tied to the slew that leaves an observation. A planner does not take
+an activity in a thruster dump that flies the slew away from an observation,
+which dispatch does where the dump fires at the next observation's attitude.
 
 Sliding and fixed activities
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^

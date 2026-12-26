@@ -180,6 +180,13 @@ class ParallelActivity(BaseModel):
     end: float
     instrument_modes: dict[str, str]
     data_gb: float = Field(default=0.0, ge=0.0)
+    completes: bool = Field(
+        default=False,
+        description=(
+            "Whether a planner placed this stretch as the one that takes "
+            "the last of the activity"
+        ),
+    )
 
 
 class PlanEntry(BaseModel):
