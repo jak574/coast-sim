@@ -6540,15 +6540,18 @@ class PriorityScheduler:
         a charge or an activity was of the same request, a dump has ended
         since the last observation slew, or a consecutive group that takes
         no dump inside is under way. The time found for it then stays idle.
-        With a fixed firing attitude the dump is kept, since the slew to
-        the observation leaves from that attitude."""
+        With a fixed firing attitude the observation's slew was found from
+        that attitude, so the observation is written with a slew from the
+        entry before it instead (see :meth:`_slewed_directly`). Where no
+        such slew is allowed, the dump is taken and the spacecraft leaves
+        from the firing attitude."""
         dump = self.config.spacecraft_bus.attitude_control.stored_momentum.thruster_dump
         if dump is None or not dump.before_every_slew:
             return list(timeline)
         state = self.start_state
         last = state.last_slewed_to if state is not None else None
         dumped = state.dumped_since_slew if state is not None else False
-        kept = dump.attitude.fixed_pointing is not None
+        fixed = dump.attitude.fixed_pointing is not None
         observed: set[int] = set()
         result: list[_Block] = []
         count = 0
@@ -6570,17 +6573,23 @@ class PriorityScheduler:
                         )
                     )
                     lead = self._slew_dump(pred)
+                    fire = not (dumped or last == obsid or under_way)
                     if (
                         lead is not None
-                        and (kept or not (dumped or last == obsid or under_way))
                         and lead.end <= float(block.entry.begin) + TIME_TOLERANCE_S
                     ):
-                        taken = self._copy_for_reconnection(lead)
-                        taken.entry.obsid = SLEW_DUMP_OBSID + count
-                        count += 1
-                        if not kept:
-                            self._fire_before_slew(taken, float(block.entry.begin))
-                        result.append(taken)
+                        direct = None
+                        if fixed and not fire:
+                            direct = self._slewed_directly(pred, block)
+                        if direct is not None:
+                            block = direct
+                        elif fire or fixed:
+                            taken = self._copy_for_reconnection(lead)
+                            taken.entry.obsid = SLEW_DUMP_OBSID + count
+                            count += 1
+                            if not fixed:
+                                self._fire_before_slew(taken, float(block.entry.begin))
+                            result.append(taken)
                 last = obsid
                 observed.add(obsid)
                 final = (block.steps or [block.entry])[-1]
@@ -6588,6 +6597,23 @@ class PriorityScheduler:
             result.append(block)
             pred = block
         return result
+
+    def _slewed_directly(self, pred: _Block | None, block: _Block) -> _Block | None:
+        """A copy of the observation ``block`` with the slew into it found
+        from ``pred``, for a block whose slew was found from a dump at a
+        fixed firing attitude that is not taken. The observation begins to
+        collect when it did. None where no slew from ``pred`` is allowed."""
+        earliest = self._earliest_start(pred)
+        floor = self._cadence_floor(block)
+        if floor is not None:
+            earliest = max(earliest, floor)
+        copy = self._copy_for_reconnection(block)
+        limit = self._idle_limit(pred, earliest, copy.ready)
+        slew = self._connect_to(pred, copy, earliest, None, limit)
+        if slew is None:
+            return None
+        self._apply_slew(copy, slew)
+        return copy
 
     def _fire_before_slew(self, taken: _Block, slew_start: float) -> None:
         """Move a dump that holds the attitude it finds from the end of the

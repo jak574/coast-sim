@@ -382,6 +382,73 @@ def test_no_dump_follows_an_activity_between_two_snapshots_of_a_request(
     _assert_dumps_fired(run)
 
 
+def _away(sky: tuple[float, float] = AWAY) -> ActivityAttitude:
+    return ActivityAttitude(kind="fixed", ra_deg=sky[0], dec_deg=sky[1], roll_deg=0.0)
+
+
+def _return_after_a_hold(
+    kind: SchedulerKind, mode: SchedulerMode, held_at: tuple[float, float]
+) -> DITL:
+    """A run whose dumps fire at the fixed attitude ``AWAY``, with a hold at
+    ``held_at`` between two snapshots of request 1 and a second request
+    after them."""
+    config = _config(attitude=_away())
+    hold = ScheduledActivity(
+        name="Hold",
+        begin=T0 + 35 * MIN,
+        duration_seconds=5 * MIN,
+        obsid=900,
+        attitude=_away(held_at),
+    )
+    targets = [
+        make_target(config, 1, *FIRST, minutes=40, snapshot=20, deadline=T0 + 55 * MIN),
+        _target(config, 2, SECOND, 20, opens=70),
+    ]
+    return _run(config, kind, mode, targets, 20 * MIN, [hold])
+
+
+@pytest.mark.parametrize("held_at", [AWAY, FOURTH], ids=["firing", "elsewhere"])
+@pytest.mark.parametrize("kind", KIND_PARAMS)
+def test_no_dump_at_a_fixed_attitude_follows_an_activity_inside_a_request(
+    kind: SchedulerKind, held_at: tuple[float, float]
+) -> None:
+    """The dumps fire at a fixed attitude, and an activity that is no dump
+    separates two snapshots of one request. The slew back to the request
+    follows no dump, whether the activity holds the firing attitude or
+    another, and the planned and the rolling run take the same entries."""
+    planned = _return_after_a_hold(kind, SchedulerMode.PLANNED, held_at)
+    rolling = _return_after_a_hold(kind, SchedulerMode.ROLLING, held_at)
+    for run in (planned, rolling):
+        assert _flown(run) == ["dump", "1", "Hold", "1", "dump", "2"]
+        _assert_dumps_fired(run)
+        fired = _fired_at(run)
+        assert len(fired) == 2
+        assert all(angular_separation(*at, *AWAY) <= 1e-3 for _, at in fired)
+        assert sum(end - begin for begin, end in collection_spans(run, 1)) == (
+            pytest.approx(40 * MIN, abs=2 * STEP)
+        )
+
+
+def test_dispatch_takes_no_dump_after_an_activity_inside_a_request() -> None:
+    config = _config(attitude=_away())
+    config.scheduler.mode = SchedulerMode.DISPATCH
+    hold = ScheduledActivity(
+        name="Hold",
+        begin=T0 + 35 * MIN,
+        duration_seconds=5 * MIN,
+        obsid=900,
+        attitude=_away(),
+    )
+    targets = [
+        make_target(config, 1, *FIRST, minutes=40, snapshot=20, deadline=T0 + 55 * MIN),
+        _target(config, 2, SECOND, 20, opens=70),
+    ]
+    run = create_ditl(config, _ranked(targets), BEGIN, activities=[hold])
+    assert isinstance(run, QueueDITL)
+    assert run.calc()
+    assert _flown(run)[:6] == ["dump", "1", "Hold", "1", "dump", "2"]
+
+
 @pytest.mark.parametrize("mode", MODE_PARAMS)
 @pytest.mark.parametrize("kind", KIND_PARAMS)
 def test_a_group_that_takes_no_dump_inside_gets_one_before_its_first_member(

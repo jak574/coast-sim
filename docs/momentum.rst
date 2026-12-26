@@ -793,9 +793,11 @@ while the spacecraft is at a pointing whose category sets
 ``thruster_dumps_at_pointing`` to false. Where a pass, a charge or another
 activity separates two snapshots of one request, the planner keeps time for a
 dump after it when it finds the slew, and leaves the dump out when the plan is
-finished, so that time stays idle. With a fixed firing attitude the dump is taken
-in that case, because the slew to the observation was found from the firing
-attitude. A rolling-horizon run gives each replan the request of the last
+finished, so that time stays idle. With a fixed firing attitude the slew to the
+observation was found from the firing attitude, so the finished plan gives the
+observation a slew from the entry before it instead, and the observation collects
+when it did. The dump is taken in that case only where no slew from the entry
+before is allowed. A rolling-horizon run gives each replan the request of the last
 observation slew flown or committed and whether a dump has ended since, so a
 replan that falls between a dump and the slew it precedes takes no second dump.
 The planner's battery forecast counts the time of such a dump as idle time.
