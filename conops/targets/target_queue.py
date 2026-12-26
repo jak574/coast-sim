@@ -560,14 +560,22 @@ class TargetQueue:
                 target.spacecraft_attitude = target.target_body_attitude()
             if self.sun_vector_change_weight == 0.0:
                 return 0.0
-            end = target.target_body_attitude()
-            if roll is None or end[2] == -1.0 or utime is None or self.ephem is None:
+            # -1.0 marks a roll that is not set; the body attitude reads an
+            # unset target roll as zero, so the rolls are checked as given.
+            if (
+                roll is None
+                or -1.0 in (roll, target.roll)
+                or utime is None
+                or self.ephem is None
+            ):
                 raise ValueError(
                     "sun_vector_change_weight needs the time, the starting roll "
                     "and the target's roll, or a slew estimator that gives the "
                     "change of the Sun's direction"
                 )
-            return sun_vector_change_deg(self.ephem, utime, (ra, dec, roll), end)
+            return sun_vector_change_deg(
+                self.ephem, utime, (ra, dec, roll), target.target_body_attitude()
+            )
 
         estimate = slew_estimator(target)
         target.slewtime = scheduled_slew_time(estimate.slewtime)
