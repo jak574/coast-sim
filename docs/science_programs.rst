@@ -301,6 +301,8 @@ observation IDs and gives them something in common:
   calibration followed by the observations that use it. A consecutive group with no
   window waits for a request whose own window would close while the group runs; give
   the group a window where it has to run by a given time (see :doc:`planning`).
+* ``start_deadline`` is the time by which a consecutive group must begin. It applies
+  to the first member's first observation and to nothing after it.
 
 Use a group for requests that only make sense together, such as the tiles of a
 mosaic or the targets of one redshift bin. Groups are stored in the program, not in

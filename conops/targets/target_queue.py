@@ -569,7 +569,12 @@ class TargetQueue:
         target's own is."""
         start, deadline = self._own_bounds(target, utime)
         group = self.merit_model.group(target)
-        group_start, group_deadline = group.bounds if group else (None, None)
+        group_start = group.window_start if group else None
+        group_deadline = (
+            group.deadline_for(int(target.obsid), self._has_collected(target))
+            if group
+            else None
+        )
         if group_start is not None:
             start = group_start if start is None else max(start, group_start)
         if group_deadline is not None:
@@ -577,6 +582,18 @@ class TargetQueue:
                 group_deadline if deadline is None else min(deadline, group_deadline)
             )
         return start, deadline
+
+    @staticmethod
+    def _has_collected(target: Pointing) -> bool:
+        """Whether ``target`` has collected science: the request's own
+        collection, where ``target`` is one visit of a request with a
+        pointing or roll of its own. (A test double's target has no number
+        for it.)"""
+        parent = getattr(target, "visit_parent", None)
+        if isinstance(parent, Pointing):
+            target = parent
+        collected = getattr(target, "collected_seconds", 0.0)
+        return isinstance(collected, (int, float)) and collected > 0
 
     @staticmethod
     def _own_bounds(

@@ -45,6 +45,16 @@ class ObservationGroup(ConfigModel):
             "own deadline"
         ),
     )
+    start_deadline: float | None = Field(
+        default=None,
+        description=(
+            "For a consecutive group: by when the group must begin, which is by "
+            "when its first member must begin collecting, in Unix seconds, a "
+            "datetime or an ISO string; None for no such deadline. It bounds the "
+            "first member until that member has collected science, and no later "
+            "observation of the group"
+        ),
+    )
     time_budget_seconds: float | None = Field(
         default=None,
         gt=0,
@@ -82,20 +92,22 @@ class ObservationGroup(ConfigModel):
             "Ground contacts, charging, thruster dumps and other activities may "
             "fall between two of its observations. The group ends at a member "
             "that can no longer be observed, and the members after it are then "
-            "not observed. A group with no window of its own does not begin "
-            "where a request with visit windows or a deadline would lose its "
-            "window while the group runs"
+            "not observed. A group with no window or start deadline of its own "
+            "does not begin where a request with visit windows or a deadline "
+            "would lose its window while the group runs"
         ),
     )
 
-    @field_validator("window_start", "window_deadline", mode="before")
+    @field_validator("window_start", "window_deadline", "start_deadline", mode="before")
     @classmethod
     def _as_unix(cls, value: float | int | str | datetime | None) -> float | None:
         if value is None:
             return None
         return unixtime_from(value)
 
-    @field_serializer("window_start", "window_deadline", when_used="json")
+    @field_serializer(
+        "window_start", "window_deadline", "start_deadline", when_used="json"
+    )
     def _serialize_time(self, value: float | None) -> str | None:
         if value is None:
             return None
@@ -111,6 +123,19 @@ class ObservationGroup(ConfigModel):
             and self.window_deadline <= self.window_start
         ):
             raise ValueError(f"group {self.name!r}'s window must end after it starts")
+        if self.start_deadline is not None:
+            if not self.consecutive:
+                raise ValueError(
+                    f"group {self.name!r} sets start_deadline, which applies to a "
+                    "consecutive group only"
+                )
+            if (
+                self.window_start is not None
+                and self.start_deadline < self.window_start
+            ):
+                raise ValueError(
+                    f"group {self.name!r}'s start_deadline is before its window_start"
+                )
         return self
 
     @property
@@ -120,8 +145,24 @@ class ObservationGroup(ConfigModel):
 
     @property
     def has_window(self) -> bool:
-        """Whether the group has a start or a deadline of its own."""
-        return self.window_start is not None or self.window_deadline is not None
+        """Whether the group has a start, a deadline or a start deadline of
+        its own."""
+        return (
+            self.window_start is not None
+            or self.window_deadline is not None
+            or self.start_deadline is not None
+        )
+
+    def deadline_for(self, obsid: int, begun: bool) -> float | None:
+        """By when an observation of member ``obsid`` must begin collecting:
+        the window's deadline, and for the first member of a group that has
+        not ``begun`` (the member has collected no science) the start
+        deadline too. None where neither applies."""
+        if self.start_deadline is None or begun or obsid != self.members[0]:
+            return self.window_deadline
+        if self.window_deadline is None:
+            return self.start_deadline
+        return min(self.window_deadline, self.start_deadline)
 
 
 def group_start_wait(
@@ -139,7 +180,8 @@ def group_start_wait(
     and a group that begins at ``precedes_from`` or later leaves room for
     the request before it. The group waits where a window closes before
     the group would end and the request cannot go before it. A group with
-    a window of its own is not held this way: its window says when it runs.
+    a window or a start deadline of its own is not held this way: its
+    window says when it runs.
 
     The time returned is the earliest at which the first such window no
     longer holds the group: when the request can go first. A request that
