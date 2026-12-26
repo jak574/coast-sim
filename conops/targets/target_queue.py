@@ -119,6 +119,11 @@ class TargetQueue:
         estimator it is given. Dispatch times the slew again when it flies
         it and leaves this False; the offline queue scheduler plans from
         the estimate alone and sets it."""
+        self.plan_end: float | None = None
+        """The time a selection made by :meth:`get` has to end by, cleanup
+        included; None for no limit. The offline queue scheduler sets it to
+        the end of its plan. Dispatch leaves it None, because a run ends the
+        observation under way when it ends."""
         self._due_requests: list[Pointing] = []
         self._held_outside_group: frozenset[int] = frozenset()
         self.passed_over: set[int] = set()
@@ -1741,6 +1746,13 @@ class TargetQueue:
             # target's last chance to observe. Score its physical visibility
             # window so identical dispatch and planned visits have one value.
             merit_window = visibility_window if visibility_window else None
+            if visibility_window and self.plan_end is not None:
+                # The snapshot ends by the end of the plan; one whose
+                # minimum does not fit before it is passed over below.
+                visibility_window = [
+                    float(visibility_window[0]),
+                    min(float(visibility_window[1]), self.plan_end),
+                ]
             if visibility_window and self._repoints_forbidden(target):
                 # Not during a repoint, and the minimum snapshot before the
                 # next one; the window then ends where the repoint begins.

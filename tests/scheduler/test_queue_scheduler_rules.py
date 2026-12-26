@@ -5,9 +5,10 @@ from datetime import timedelta
 
 import pytest
 
-from conops import DITL, QueueScheduler
+from conops import DITL, QueueScheduler, SequentialScheduler
 from conops.config import MissionConfig
 from conops.config.observation_categories import ObservationCategory
+from conops.config.observation_timing import ObservationTiming
 from conops.targets import Plan, Pointing, TargetQueue
 from conops.targets.pointing import WaitAfter
 
@@ -218,3 +219,63 @@ class TestCollectAtOpening:
             assert before[case] == plan[0].collection_end - plan[0].collection_begin
         assert slew["short"] < slew["long"]
         assert before["short"] > before["long"]
+
+
+class TestPlanEnd:
+    """A one hour plan over a four hour ephemeris, for a 120 minute request
+    cut into snapshots of 10 to 40 minutes."""
+
+    END = BEGIN + timedelta(hours=1)
+
+    def _plan(self, config: MissionConfig, targets: list[Pointing], cls: type) -> Plan:
+        if cls is SequentialScheduler:
+            return cls(config, targets, BEGIN, self.END).schedule()
+        queue = TargetQueue(config=config, ephem=config.constraint.ephem)
+        for target in targets:
+            queue.add_request(target)
+        return cls(queue, BEGIN, self.END).schedule()
+
+    @pytest.mark.parametrize("cls", [QueueScheduler, SequentialScheduler])
+    def test_last_snapshot_ends_at_the_plan_end_and_is_charged_as_collected(
+        self, cls: type
+    ) -> None:
+        config = make_config(HOURS, open_sky=True)
+        long = make_target(config, 1, 20.0, 0.0, minutes=120, snapshot=40, ss_min=10)
+
+        plan = self._plan(config, [long], cls)
+
+        assert plan[-1].end == T0 + HOUR
+        planned = sum(e.collection_seconds_between(e.begin, e.end) for e in plan)
+        assert 0 < planned < HOUR
+        assert long.exptime == 120 * MIN - planned
+        assert not getattr(long, "done", False)
+
+    def test_cleanup_ends_at_the_plan_end(self) -> None:
+        config = make_config(HOURS, open_sky=True)
+        config.payload.observation_timing = ObservationTiming(
+            setup_seconds=60, cleanup_seconds=30, handoff_seconds=0
+        )
+        long = make_target(config, 1, 20.0, 0.0, minutes=120, snapshot=40, ss_min=10)
+
+        plan = self._plan(config, [long], QueueScheduler)
+
+        assert plan[-1].end == T0 + HOUR
+        assert plan[-1].collection_end == T0 + HOUR - 30
+        planned = sum(e.collection_end - e.collection_begin for e in plan)
+        assert long.exptime == 120 * MIN - planned
+
+    def test_snapshot_whose_minimum_does_not_fit_is_not_planned(self) -> None:
+        config = make_config(HOURS, open_sky=True)
+        # Two 25 minute snapshots end with less than 10 minutes left; the
+        # shorter request of lower merit still fits.
+        long = make_target(
+            config, 1, 20.0, 0.0, merit=90, minutes=120, snapshot=25, ss_min=10
+        )
+        short = make_target(config, 2, 21.0, 0.0, merit=40, minutes=3)
+
+        plan = self._plan(config, [long, short], QueueScheduler)
+
+        assert [e.obsid for e in plan] == [1, 1, 2]
+        assert plan[-1].end <= T0 + HOUR
+        assert long.exptime == 70 * MIN and not long.done
+        assert short.exptime == 0 and short.done

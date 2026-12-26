@@ -33,7 +33,10 @@ class QueueScheduler:
        best target given the current time and attitude.
     2. Append the returned entry to the plan, charge its collection to the
        target's exposure, and advance the clock by its duration and the
-       attitude to its pointing. A target is done when it has less exposure
+       attitude to its pointing. A selection of a
+       :class:`~conops.targets.TargetQueue` ends by ``end``, cleanup
+       included, and one whose minimum snapshot does not fit before ``end``
+       is passed over. A target is done when it has less exposure
        left than its minimum snapshot; until then the queue can select it
        again.
     3. When a :class:`~conops.targets.TargetQueue` selects nothing, wait
@@ -77,6 +80,7 @@ class QueueScheduler:
                 # The queue prints each search it makes when it has no log.
                 self.queue.log = DITLLog()
             self.queue.estimate_every_slew = True
+            self.queue.plan_end = uend
             self.queue.slew_seconds_between = lambda origin, target, at: (
                 self._seconds_between(ctx, origin, target, at)
             )

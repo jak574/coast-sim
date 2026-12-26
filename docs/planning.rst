@@ -2367,6 +2367,10 @@ while it builds the plan:
   at least its minimum snapshot left is offered again, so a long request is planned as
   several snapshots, and a request with ``observe_after`` is planned once the requests
   it follows have used their exposure.
+* It gives the queue the end of the plan (``TargetQueue.plan_end``). The queue ends
+  each selection by then, cleanup included, so the exposure charged is the collection
+  that is in the plan, and it passes over a target whose minimum snapshot does not
+  fit before the end of the plan.
 * It reports the end of each entry's collection to the queue, so a request with
   ``wait_after`` on a request or a category is held until the wait has passed. This
   scheduler places no scheduled activities, so a wait after an activity never applies.
