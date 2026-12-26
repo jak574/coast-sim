@@ -6,7 +6,7 @@ import pytest
 
 from conops.config import MissionConfig, SchedulerKind, SchedulerMode
 from conops.ditl import DITL, RollingHorizonDITL
-from conops.targets import Pointing
+from conops.targets import Pointing, visit_windows
 
 from .planning_scenario import (
     KIND_OPTIONS,
@@ -26,6 +26,7 @@ FILLER, TIMED = 1, 2
 OPENING = 60 * MIN
 REPLAN = 30 * MIN
 NEAR, FAR = 40.0, 140.0
+SLACK = 150 * MIN
 
 
 def _targets(
@@ -34,10 +35,15 @@ def _targets(
     *,
     at_opening: bool = True,
     filler_minutes: float = 180,
+    openings: tuple[float, ...] = (),
+    slack: float = SLACK,
 ) -> list[Pointing]:
     """A filler of ``filler_minutes`` that ranks first and may be observed
     in snapshots of 10 minutes or more, and a request of 30 minutes at right
-    ascension ``ra`` whose window opens an hour into the run."""
+    ascension ``ra`` whose window opens an hour into the run. With
+    ``openings`` the request has a visit window (a span of time in which one
+    visit's collection may begin) of ``slack`` seconds from each of those
+    times after the start of the run, in place of an earliest start."""
     filler = make_target(
         config,
         FILLER,
@@ -51,6 +57,18 @@ def _targets(
     timed = make_target(
         config, TIMED, ra, 0.0, merit=60, minutes=30, earliest_start=T0 + OPENING
     )
+    if openings:
+        timed = Pointing(
+            config=config,
+            obsid=TIMED,
+            name=timed.name,
+            ra=ra,
+            dec=0.0,
+            merit=60,
+            fom=60,
+            ss_max=30 * MIN,
+            visit_windows=visit_windows([T0 + at for at in openings], slack),
+        )
     timed.collect_at_opening = at_opening
     return [filler, timed]
 
@@ -82,6 +100,64 @@ def test_the_request_collects_at_its_opening_behind_a_filler_of_higher_merit(
         # A plan was built while the filler was observed before the opening.
         replans = [record.utime - run.ustart for record in run.replans]
         assert any(0 < at < OPENING for at in replans)
+
+
+@pytest.mark.parametrize("mode", MODE_PARAMS)
+@pytest.mark.parametrize("kind", KIND_PARAMS)
+def test_a_visit_collects_at_the_opening_of_its_visit_window(
+    kind: SchedulerKind, mode: SchedulerMode
+) -> None:
+    config = make_config(HOURS, open_sky=True)
+    targets = _targets(config, openings=(OPENING,))
+    run = run_kind(config, kind, mode, targets, replan_seconds=REPLAN)
+    spans = collection_spans(run, TIMED)
+    assert len(spans) == 1
+    assert spans[0] == pytest.approx((OPENING, OPENING + 30 * MIN))
+    filler = collection_spans(run, FILLER)
+    assert _filler_before_opening(run) >= 10 * MIN
+    assert all(end <= OPENING or begin >= spans[0][1] for begin, end in filler)
+    assert sum(end - begin for begin, end in filler) == pytest.approx(180 * MIN)
+
+
+@pytest.mark.parametrize("mode", MODE_PARAMS)
+@pytest.mark.parametrize("kind", KIND_PARAMS)
+def test_each_visit_collects_at_the_opening_of_its_own_visit_window(
+    kind: SchedulerKind, mode: SchedulerMode
+) -> None:
+    """The second window opens after the first visit has been executed, so a
+    rolling run plans it again with the first visit already collected."""
+    later = 150 * MIN
+    config = make_config(HOURS, open_sky=True)
+    targets = _targets(
+        config, openings=(OPENING, later), slack=60 * MIN, filler_minutes=120
+    )
+    run = run_kind(config, kind, mode, targets, replan_seconds=REPLAN)
+    spans = collection_spans(run, TIMED)
+    assert [begin for begin, _ in spans] == pytest.approx([OPENING, later])
+    assert [end - begin for begin, end in spans] == pytest.approx([30 * MIN] * 2)
+    filler = collection_spans(run, FILLER)
+    assert sum(end - begin for begin, end in filler) == pytest.approx(120 * MIN)
+    if isinstance(run, RollingHorizonDITL):
+        replans = [record.utime - run.ustart for record in run.replans]
+        assert any(spans[0][1] <= at < later for at in replans)
+
+
+@pytest.mark.parametrize("mode", MODE_PARAMS)
+@pytest.mark.parametrize("kind", KIND_PARAMS)
+def test_a_later_window_is_met_at_its_opening_when_the_first_is_already_open(
+    kind: SchedulerKind, mode: SchedulerMode
+) -> None:
+    """The first window opened before the run began, so its visit is placed
+    with the other science; the visit in the second window is not."""
+    later = 150 * MIN
+    config = make_config(HOURS, open_sky=True)
+    targets = _targets(
+        config, openings=(-10 * MIN, later), slack=60 * MIN, filler_minutes=120
+    )
+    run = run_kind(config, kind, mode, targets, replan_seconds=REPLAN)
+    spans = collection_spans(run, TIMED)
+    assert spans[-1] == pytest.approx((later, later + 30 * MIN))
+    assert all(begin <= 50 * MIN for begin, _ in spans[:-1])
 
 
 # The MIP-only program gives the filler a stay of whole slots of 15 minutes

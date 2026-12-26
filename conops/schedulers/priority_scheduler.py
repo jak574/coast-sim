@@ -788,6 +788,8 @@ class PriorityScheduler:
         self._placing_openings = False
         """Whether the pass being built places the requests that collect at
         their opening (see :meth:`_place_at_openings`)."""
+        self._opening_visits: dict[int, set[int]] = {}
+        """The visit windows that pass placed a visit in, by obsid."""
         """Targets whose visit stores more than the wheels' capacity from
         empty, or whose slew asks more of them at the slowest configured
         rate: not planned."""
@@ -2873,20 +2875,25 @@ class PriorityScheduler:
     def _reserves_opening(self, target: Pointing) -> bool:
         """Whether the plan places ``target`` at its opening before it
         places other science: it collects at its opening
-        (``Pointing.collect_at_opening``), the opening is an earliest start
-        of its own after the plan begins, and none of it has been collected,
-        committed or placed. A target with visit windows or in a consecutive
-        group is not placed this way."""
+        (``Pointing.collect_at_opening``), it is not in a consecutive group,
+        and it has an opening after the plan begins. For a target with visit
+        windows that is the start of a window; which of them are still to
+        visit is decided with its request (see :meth:`_requests`). For any
+        other target it is an earliest start of its own, and none of the
+        target has been collected, committed or placed."""
         obsid = int(target.obsid)
-        return (
-            getattr(target, "collect_at_opening", False) is True
-            and target.earliest_start is not None
-            and float(target.earliest_start) > self.ctx.ustart
-            and not target.visit_windows
-            and not any(
-                obsid in group.members
-                for group in self.config.observation_groups.consecutive
+        if getattr(target, "collect_at_opening", False) is not True or any(
+            obsid in group.members
+            for group in self.config.observation_groups.consecutive
+        ):
+            return False
+        if target.visit_windows:
+            return any(
+                window.start > self.ctx.ustart for window in target.visit_windows
             )
+        return (
+            target.earliest_start is not None
+            and float(target.earliest_start) > self.ctx.ustart
             and not target.collected_seconds > 0.0
             and not self.reserved_seconds.get(obsid, 0.0) > 0.0
             and not any(
@@ -2897,24 +2904,32 @@ class PriorityScheduler:
         )
 
     def _place_at_openings(self) -> None:
-        """Place one snapshot of each request that collects at its opening
-        (see :meth:`_reserves_opening`) before any other science is planned.
+        """Place the requests that collect at their opening (see
+        :meth:`_reserves_opening`) before any other science is planned: one
+        snapshot of a request with an earliest start, and one visit in each
+        visit window that opens after the plan begins and is still to visit.
 
-        The snapshot begins collecting at the opening, or as soon after it
-        as the fixed blocks allow, and then stays where it is: every planner
-        plans the remaining science around it, and a snapshot placed before
-        it ends in time for the slew from its own attitude and the setup.
-        The rest of the request's exposure is placed with the other science.
+        Each begins collecting at the opening, or as soon after it as the
+        fixed blocks allow, and then stays where it is: every planner plans
+        the remaining science around it, and a snapshot placed before it
+        ends in time for the slew from its own attitude and the setup. The
+        rest of the request's exposure, and a visit whose window was open
+        when the plan began or has no place in this pass, is placed with the
+        other science.
         """
+        self._opening_visits = {}
         if not any(self._reserves_opening(target) for target in self.targets):
             return
-        placed = set(self._movable)
+        placed = {id(block) for block in self.timeline}
         unplaced = list(self.unplaced)
         self._placing_openings = True
         try:
             requests = self._requests()
             for request in requests:
-                request.remaining = min(request.remaining, float(request.target.ss_max))
+                if not request.timed:
+                    request.remaining = min(
+                        request.remaining, float(request.target.ss_max)
+                    )
             self._rest_of = {}
             self._place_requests(requests)
         finally:
@@ -2922,9 +2937,14 @@ class PriorityScheduler:
         # A request that has no place at its opening is placed with the rest.
         self.unplaced = unplaced
         for block in self.timeline:
-            if id(block) not in placed:
-                # It does not move later to make room before it.
-                self._movable.pop(id(block), None)
+            if id(block) in placed:
+                continue
+            # It does not move later to make room before it.
+            self._movable.pop(id(block), None)
+            if block.entry.visit is not None and not block.is_fixed:
+                self._opening_visits.setdefault(int(block.entry.obsid), set()).add(
+                    block.entry.visit
+                )
 
     def _recorder_ledger(self) -> RecorderLedgers:
         return RecorderLedgers(
@@ -4142,10 +4162,16 @@ class PriorityScheduler:
                     index = target.visit_index_at(last - target.per_visit_seconds)
                 if index is not None:
                     visited.update(range(index + 1))
+                # Nor one that holds a visit placed at its opening. The pass
+                # that places those takes the windows that have yet to open.
+                visited.update(self._opening_visits.get(int(target.obsid), ()))
+                opens_after = self.ctx.ustart if self._placing_openings else -inf
                 candidates = [
                     k
                     for k, window in enumerate(target.visit_windows)
-                    if k not in visited and window.deadline >= self.ctx.ustart
+                    if k not in visited
+                    and window.deadline >= self.ctx.ustart
+                    and window.start > opens_after
                 ]
                 remaining = target.per_visit_seconds * len(candidates)
                 if getattr(target, "any_visit_window", False) is True:
