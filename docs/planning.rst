@@ -770,13 +770,18 @@ goes on the recorder. ``parallel_activities`` on the run lists the stretches.
 What is not taken this way is held as a block, shortened by what was taken, and
 no block is held for an activity taken whole.
 
-Dispatch decides at every step. A rolling planned run plans the block as any
-other, takes the activity beside the observations of its plan while the block is
-still ahead, and, once the whole activity is taken, plans again at once (where
-rapid replans are on) so that the block's time goes to science; a block a plan
-had already committed is then not commanded. A block planned before part of the
-activity was taken runs at its planned length. A run that follows one plan built
-ahead holds the block.
+Dispatch decides at every step. A planner knows the timing of every entry of its
+plan before the run, so it derives the stretches from those timings once the plan
+is finished: each stretch begins on a simulation step inside the time of the host
+entry that the activity may use, as it would in dispatch, and is written on that
+entry. The block is shortened by what the stretches before it take, and a block
+taken whole in stretches is left out of the plan. The run that flies the plan puts
+the instrument in the activity's mode over each stretch, stores the stretch's
+share of the data and counts its seconds, a simulation step at a time. A rolling
+planned run passes what has been flown and what its committed entries still hold
+to the next plan, so a replan inside a stretch does not take any of it twice.
+This is done after the plan is built, for every planner kind, so the planners'
+battery and recorder ledgers do not count the stretches.
 
 Until the block begins, its time still limits the science before it: dispatch
 starts no observation whose collection would run into it. An observation that is
@@ -802,11 +807,10 @@ start plus ``slide_seconds`` plus its duration. A stretch under way at that
 time ends there, even inside a simulation step. The part not taken by then is
 left undone and puts no data on the recorder; ``untaken_activities`` on a
 dispatch run lists what was left of each such activity, and the log has an entry
-for it. A rolling planned run takes a parallel-only activity beside the
-observations of its plans in the same interval and plans no block for it. A
-scheduler that builds one plan ahead of the run raises ``ValueError`` when given
-a parallel-only activity, because the run that follows such a plan takes nothing
-beside its observations.
+for it. A planned or rolling run reserves no block
+for a parallel-only activity and shortens no science for it: the plan carries the
+stretches that fit on its entries, the last one ending at that time, and where no
+entry can host the activity nothing is taken.
 
 A parallel activity is taken only while an observation collects, so the time the
 spacecraft spends slewing, waiting to settle, setting up an observation and firing

@@ -209,7 +209,13 @@ class DITLMixin:
             ppt = getattr(self, "ppt", None)
             if getattr(ppt, "obstype", None) == ObsType.ACTIVITY:
                 modes = getattr(ppt, "instrument_modes", None)
-                return dict(modes) if isinstance(modes, dict) else None
+                if not isinstance(modes, dict):
+                    return None
+                # A parallel activity a plan takes during a dump has its
+                # instrument in its own mode.
+                beside = getattr(ppt, "parallel_modes_at", None)
+                extra = beside(utime) if utime is not None and callable(beside) else {}
+                return {**modes, **extra} if isinstance(extra, dict) else dict(modes)
             return None
         ppt = getattr(self, "ppt", None)
         if acs_mode is ACSMode.SLEWING:

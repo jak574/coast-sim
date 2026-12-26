@@ -260,8 +260,8 @@ class ScheduledActivity(BaseModel):
             "modes, such as a calibration behind a closed shutter. Whatever "
             "is not done when the block begins (at the activity's start, or "
             "later where it slides) is held as the block, shortened by what "
-            "was done; an activity done in full holds no block. Dispatch applies it; the planners reserve the whole "
-            "block. None: the activity is always a block of its own"
+            "was done; an activity done in full holds no block. "
+            "None: the activity is always a block of its own"
         ),
     )
     parallel_only: bool = Field(
@@ -272,8 +272,7 @@ class ScheduledActivity(BaseModel):
             "over for it. It may be taken from parallel_lead_seconds before "
             "its start until the block would have ended at the latest (its "
             "start plus slide_seconds plus its duration); what is not taken "
-            "by then is left undone. Dispatch and rolling runs apply it; a "
-            "plan built once ahead of the run does not accept it"
+            "by then is left undone"
         ),
     )
     parallel_during: tuple[Literal["slew", "settle", "setup", "dump"], ...] = Field(
