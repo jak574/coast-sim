@@ -1617,6 +1617,15 @@ class PriorityScheduler:
         )
         # The wheels go on filling through the dump: it must end within the capacity.
         after = self.ctx.ceil_step(float(block.end))
+        if dump.before_observation and self._under_level_after_dump(block):
+            return (
+                self.ctx.floor_step(float(block.entry.begin)),
+                f"before observation {obsid}, which would reach the planning level",
+            )
+        if dump.inside_interruptible:
+            inside = self._dump_inside(block, crossing, at_capacity)
+            if inside is not None:
+                return inside
         if at_capacity is None or at_capacity > after + dump.duration_seconds:
             return after, f"after observation {obsid}"
         assert capacity is not None
@@ -1639,6 +1648,110 @@ class PriorityScheduler:
             self.ctx.ceil_step(crossing),
             f"inside observation {obsid}, which stores more than the capacity",
         )
+
+    def _unloaded_before(self, block: _Block) -> bool:
+        """Whether a dump already ends where ``block`` begins: another dump
+        before the block would find the wheels as that one leaves them."""
+        begin = self.ctx.floor_step(float(block.entry.begin))
+        step = self.ctx.step_size
+        return any(
+            begin - step <= d.begin + d.duration_seconds <= begin + step
+            for d in [*self.dumps, *(a for a in self.activities if a.desaturation)]
+        )
+
+    def _level_after_dump_before(self, block: _Block) -> float | None:
+        """When the forecast reaches the planning level after ``block``
+        begins with the wheels unloaded there, as a dump before the block
+        would leave them; None where it does not."""
+        forecast = self._momentum
+        assert forecast is not None
+        level = forecast.level_n_m_s
+        assert level is not None
+        begin = self.ctx.floor_step(float(block.entry.begin))
+        return forecast.first_crossing(
+            self.timeline,
+            level,
+            after=begin,
+            reset_at=[*self._forecast_resets, begin],
+        )
+
+    def _under_level_after_dump(self, block: _Block) -> bool:
+        """Whether a dump taken before ``block`` keeps the forecast under the
+        planning level until the block has ended
+        (``thruster_dump.before_observation``): the forecast along the
+        timeline with the wheels unloaded where the block begins, compared
+        with the forecast as it stands, which reaches the level inside the
+        block. The dump delays the block by its own length, so the second
+        forecast has to stay under the level for that much longer."""
+        dump = self.config.spacecraft_bus.attitude_control.stored_momentum.thruster_dump
+        assert dump is not None
+        if self._unloaded_before(block):
+            return False
+        crossing = self._level_after_dump_before(block)
+        return crossing is None or crossing > float(block.end) + dump.duration_seconds
+
+    def _dump_inside(
+        self, block: _Block, crossing: float, at_capacity: float | None
+    ) -> tuple[float, str] | None:
+        """Where a dump called for at ``crossing`` goes for a block that can
+        be split (``thruster_dump.inside_interruptible``); None where the
+        block is not one.
+
+        A block can be split where it is a plain observation of an
+        interruptible category. The dump is reserved as a fixed activity,
+        so the pass that follows ends the observation's collection its
+        cleanup and handoff budget before the firing, and places what is
+        left of its exposure after the dump with the other science. The
+        firing begins once that budget is paid from the crossing, where the
+        wheels stay under the capacity until the firing ends; at the
+        crossing otherwise, with the collection ended that much earlier.
+
+        A plan holds no snapshot shorter than the target's minimum, so
+        where the level is reached before that much is collected the dump
+        goes before the observation, which then begins after it. A replan
+        made where an earlier plan split an observation finds the level
+        reached as the second part begins, and reserves the dump there
+        again. No dump goes before an observation that would reach the level
+        again before its minimum snapshot is collected.
+        """
+        dump = self.config.spacecraft_bus.attitude_control.stored_momentum.thruster_dump
+        assert dump is not None
+        entry = block.entry
+        obsid = int(entry.obsid)
+        target = self._targets_by_obsid.get(obsid)
+        if block.steps or target is None or entry.collection_begin is None:
+            return None
+        if not self._merit_model.category(target).interruptible:
+            return None
+        budget = self.ctx.timing_for(obsid).post_collection_seconds
+        collects = float(entry.collection_begin)
+        ss_min = float(snapshot_min_seconds(target))
+        for begin in (
+            self.ctx.ceil_step(crossing + budget),
+            self.ctx.ceil_step(crossing),
+        ):
+            if at_capacity is not None and at_capacity <= begin + dump.duration_seconds:
+                continue
+            if begin < float(block.end) and _long_enough(
+                begin - budget - collects, ss_min
+            ):
+                return begin, f"inside observation {obsid}, which is interruptible"
+        if crossing - collects >= ss_min or self._unloaded_before(block):
+            return None
+        # The dump delays the block by its own length.
+        delay = dump.duration_seconds
+        later = self._level_after_dump_before(block)
+        if (
+            later is None
+            or later > float(block.end) + delay
+            or later - budget - collects - delay >= ss_min
+        ):
+            return (
+                self.ctx.floor_step(float(entry.begin)),
+                f"before observation {obsid}, which reaches the planning level "
+                "before its minimum snapshot is collected",
+            )
+        return None
 
     def _dump_around_fixed(
         self, crossing: float, capacity: float | None, duration: float

@@ -234,9 +234,10 @@ The settings below are under ``spacecraft_bus.attitude_control.stored_momentum``
   attitude the spacecraft already has, or ``fixed``, which takes ``ra_deg``,
   ``dec_deg`` and ``roll_deg`` (see `Dumps`_). The ``power_positive`` kind is
   rejected for a dump. ``before_observation`` and ``inside_interruptible`` (both
-  false by default) let dispatch take a dump before an observation or inside one
-  instead of after it, and ``before_every_slew`` (false by default) has dispatch
-  take a dump before each slew to a new target (see `Dispatch`_). A dump needs a
+  false by default) put a dump before an observation or inside one instead of
+  after it, in dispatch and in the planners (see `Dispatch`_ and `Planners`_).
+  ``before_every_slew`` (false by default) has dispatch take a dump before each
+  slew to a new target. A dump needs a
   capacity. None means the spacecraft has no
   thrusters, and nothing empties the wheels. The telemetry shows the stored
   momentum as it grows, a planner logs where its forecast passes the capacity,
@@ -522,10 +523,10 @@ slews between the steps of a visit. A Target of Opportunity that interrupts an
 observation is slewed to without a dump. The dumps called for at the planning
 level and at the capacity are taken as they are without the setting.
 
-``before_observation``, ``inside_interruptible`` and ``before_every_slew`` apply
-to dispatch only. ``create_ditl`` raises an error for a planned or rolling run
-that sets any of them, because the planners place their dumps from their own
-forecast (see `Planners`_).
+The planners read ``before_observation`` and ``inside_interruptible`` too, and
+place the dump from their own forecast (see `Planners`_). ``before_every_slew``
+applies to dispatch only, and ``create_ditl`` raises an error for a planned or
+rolling run that sets it.
 
 A consecutive observation group (see :doc:`planning`) with
 ``momentum_dumps_inside`` set to false keeps the dumps called for at the planning
@@ -663,6 +664,30 @@ observation inside which the planning level is reached:
 * Where the capacity would be reached by then, and the observation does not fit
   from empty wheels, a visit is left out and a plain observation is cut at the
   planning level.
+
+With ``thruster_dump.before_observation`` set, the planner forecasts the plan a
+second time with the wheels unloaded where that observation begins. Where the
+second forecast stays under the planning level until the observation has ended,
+the dump goes before the observation. Where it does not, the dump is placed as it
+is without the setting.
+
+With ``thruster_dump.inside_interruptible`` set, the planner splits a plain
+observation of an interruptible category where the planning level is reached
+inside it. The dump is reserved as a fixed activity, and the plan is built again
+around it: the observation's collection ends its cleanup and handoff budget
+before the firing begins, and the exposure the observation has left is planned
+after the dump with the other science. The firing begins once that budget is paid
+from the time the level is reached, where the forecast stays under the capacity
+until the firing ends. Otherwise the firing begins when the level is reached and
+the collection ends that much earlier. A plan holds no snapshot shorter than the
+target's minimum snapshot, so the observation is split only where it has
+collected that much before the dump. Where the level is reached earlier in the
+observation than that, the dump goes before the observation, provided the
+observation then ends under the level or can be split later. A replan of a
+rolling run that starts where an earlier plan split an observation finds the
+level reached as the second part begins, and reserves the dump there again. A
+visit of an observation sequence and an observation of a category that is not
+interruptible are not split.
 
 Where the planning level is reached outside any observation, the dump goes at
 that time. If that time falls inside a scheduled activity or a tracked ground

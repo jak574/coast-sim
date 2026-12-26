@@ -238,20 +238,15 @@ def test_a_snapshot_is_held_out_where_a_dump_inside_it_would_fire_too_late() -> 
 
 
 @pytest.mark.parametrize("mode", [SchedulerMode.PLANNED, SchedulerMode.ROLLING])
-@pytest.mark.parametrize(
-    "setting", ["before_observation", "inside_interruptible", "before_every_slew"]
-)
-def test_a_planned_run_refuses_the_dispatch_settings(
-    mode: SchedulerMode, setting: str
-) -> None:
+def test_a_planned_run_refuses_a_dump_before_every_slew(mode: SchedulerMode) -> None:
     config = _config()
     config.spacecraft_bus.attitude_control.stored_momentum = StoredMomentumConfig(
         linear_buildup_rate_n_m=1e-4,
         capacity_n_m_s=CAPACITY,
-        thruster_dump=ThrusterDumpConfig(**{setting: True}),
+        thruster_dump=ThrusterDumpConfig(before_every_slew=True),
     )
     config.scheduler.mode = mode
-    with pytest.raises(ValueError, match="dispatch settings"):
+    with pytest.raises(ValueError, match="dispatch setting"):
         create_ditl(config, [], BEGIN, END)
 
 
