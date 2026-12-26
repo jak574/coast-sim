@@ -469,6 +469,18 @@ class TestDuringSlewsSettlingWaitsAndDumps:
         ) == pytest.approx(3.0 * taken / (3 * HOUR))
         assert _blocks(ditl.plan) == []
 
+    def test_taken_from_the_step_a_slew_is_commanded_in(self) -> None:
+        """Each slew hosts a stretch from its own start to when it stops
+        moving, including the slews that are shorter than a step."""
+        ditl = _during("slew")
+        slews, stretches = _slews(ditl), _stretches(ditl)
+        assert min(stopped - begin for begin, stopped, _ in slews) < ditl.step_size
+        assert stretches[0][0] == slews[0][0]
+        assert stretches == [(begin, stopped) for begin, stopped, _ in slews]
+        assert _taken(ditl) == pytest.approx(
+            sum(stopped - begin for begin, stopped, _ in slews)
+        )
+
     def test_the_payload_draws_the_activitys_power_in_the_slew(self) -> None:
         plain, ditl = _during(), _during("slew")
         lamp = {t for t, _ in _lamp_steps(ditl)}

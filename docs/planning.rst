@@ -781,7 +781,9 @@ the settling wait that ends that slew (``PlanEntry.settle_seconds``), and
 ``"dump"`` is the time a thruster dump activity fires. Dispatch takes the activity
 in those times under the same conditions as beside an observation: from
 ``parallel_lead_seconds`` before its start, and only where the slew or the dump
-does not put ``for_instrument`` in an observing mode. For the time taken,
+does not put ``for_instrument`` in an observing mode. A stretch begins in the
+simulation step in which the slew or the dump begins, so a slew shorter than a
+step is used as well. For the time taken,
 ``for_instrument`` is in the activity's mode in place of the mode it would have
 had (see ``slew_instrument_modes`` for the modes during a slew), the payload draws
 that mode's power, and the activity's share of its data goes on the recorder. A
