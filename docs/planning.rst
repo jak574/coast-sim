@@ -752,7 +752,8 @@ falls inside it, although the activity could have been taken beside it. With
 Dispatch then ends no observation for the activity and passes none over. The
 activity is taken beside observations from ``parallel_lead_seconds`` before its
 start until the time its block would have ended at the latest, which is its
-start plus ``slide_seconds`` plus its duration. The part not taken by then is
+start plus ``slide_seconds`` plus its duration. A stretch under way at that
+time ends there, even inside a simulation step. The part not taken by then is
 left undone and puts no data on the recorder; ``untaken_activities`` on a
 dispatch run lists what was left of each such activity, and the log has an entry
 for it. A rolling planned run takes a parallel-only activity beside the
@@ -780,7 +781,9 @@ the settling wait that ends that slew (``PlanEntry.settle_seconds``), and
 ``"dump"`` is the time a thruster dump activity fires. Dispatch takes the activity
 in those times under the same conditions as beside an observation: from
 ``parallel_lead_seconds`` before its start, and only where the slew or the dump
-does not put ``for_instrument`` in an observing mode. For the time taken,
+does not put ``for_instrument`` in an observing mode. A stretch begins in the
+simulation step in which the slew or the dump begins, so a slew shorter than a
+step is used as well. For the time taken,
 ``for_instrument`` is in the activity's mode in place of the mode it would have
 had (see ``slew_instrument_modes`` for the modes during a slew), the payload draws
 that mode's power, and the activity's share of its data goes on the recorder. A

@@ -516,6 +516,8 @@ class RollingHorizonDITL(DITL):
         before = self._parallel_done.get(activity.obsid, 0.0)
         left = whole - before
         taken = min(float(self.step_size), left, float(host.collection_end) - utime)
+        if activity.parallel_only:
+            taken = min(taken, activity.parallel_until - utime)
         if taken <= 0.0:
             return
         data_gb = float(activity.data_gb) * taken / whole
