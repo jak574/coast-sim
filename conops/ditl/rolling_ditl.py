@@ -1533,7 +1533,11 @@ class RollingHorizonDITL(DITL):
         taken = dict(self._parallel_done)
         for entry in committed:
             for stretch in entry.parallel_activities:
-                ahead = float(stretch.end) - max(float(stretch.begin), utime)
+                # An entry cut short by an interrupt flies no stretch past
+                # its new end.
+                ahead = min(float(stretch.end), float(entry.end)) - max(
+                    float(stretch.begin), utime
+                )
                 if ahead > 0.0 and stretch.obsid is not None:
                     taken[stretch.obsid] = taken.get(stretch.obsid, 0.0) + ahead
         return taken
