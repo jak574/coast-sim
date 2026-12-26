@@ -1807,36 +1807,24 @@ class QueueDITL(DITLMixin, DITLStats):
         return True
 
     def _note_ends(self, utime: float) -> None:
-        """Tell the queue what is under way on the step from ``utime``, for
-        the requests that wait after it (``Pointing.wait_after``): the block
-        of a scheduled activity during its hold, or the collecting
-        observation's request and category. Each is recorded as ended at
-        the end of the step, or at its own end where that is sooner, so the
-        record is its last end once it has stopped."""
+        """Tell the queue of the scheduled activity whose block is under way
+        on the step from ``utime``, for the requests that wait after it
+        (``Pointing.wait_after``). It is recorded as ended at the end of the
+        step, or at its own end where that is sooner, so the record is its
+        last end once it has stopped. An observation is recorded where its
+        collection is credited (see ``_handle_data_management``)."""
         if not isinstance(self.queue, Queue):
             return
-        step_end = utime + self.step_size
         active = self._active_activity
-        if active is not None:
-            if self._activity_hold_begin <= utime < self._activity_end:
-                self.queue.note_ended(
-                    "activity", active.name, min(step_end, self._activity_end)
-                )
-            return
-        ppt = self.ppt
         if (
-            ppt is None
-            or ppt == self.charging_ppt
-            or ppt.collection_begin is None
-            or ppt.collection_end is None
-            or not float(ppt.collection_begin) <= utime < float(ppt.collection_end)
+            active is not None
+            and self._activity_hold_begin <= utime < self._activity_end
         ):
-            return
-        end = min(step_end, float(ppt.collection_end))
-        run = self._sequence
-        request = run.parent if run is not None else self._request_of(ppt)
-        self.queue.note_ended("request", int(request.obsid), end)
-        self.queue.note_ended("category", self.merit_model.category(request).name, end)
+            self.queue.note_ended(
+                "activity",
+                active.name,
+                min(utime + self.step_size, self._activity_end),
+            )
 
     def _make_repeats(self, utime: float) -> None:
         """Make the next repeat of each repeating activity that no longer
@@ -4496,6 +4484,19 @@ class QueueDITL(DITLMixin, DITLStats):
                         visit=visit,
                         step=self.step_size,
                     )
+            if isinstance(self.queue, Queue):
+                # For the requests that wait after this one or its category
+                # (``Pointing.wait_after``): the end of what was collected in
+                # this step, which can lie wholly inside the step.
+                request = self._request_of(
+                    self._sequence.parent if self._sequence is not None else self.ppt
+                )
+                self.queue.note_ended("request", int(request.obsid), collection_stop)
+                self.queue.note_ended(
+                    "category",
+                    self.merit_model.category(request).name,
+                    collection_stop,
+                )
         # Use the mixin method to process data generation and downlink
         data_generated, data_downlinked = self._process_data_management(
             utime, mode, self.step_size, collection_seconds=collection_seconds

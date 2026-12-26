@@ -206,6 +206,20 @@ class TestDispatch:
             for e in ditl.log.events
         )
 
+    def test_waits_after_a_collection_that_lies_inside_one_step(self) -> None:
+        """The bright request collects for 30 s between two steps of the
+        60 s run, and the faint request still waits after its end."""
+        config = _config()
+        targets = _targets(config, WaitAfter(request=BRIGHT, seconds=WAIT))
+        targets[0] = make_target(config, BRIGHT, *PATCH[1], merit=90.0, minutes=0.5)
+        ditl = _run(config, targets)
+        bright_begin, bright_end = _collection(ditl, BRIGHT)
+        assert bright_end - bright_begin == 30
+        assert (bright_begin - T0) // 60 == (bright_end - 1 - T0) // 60
+        assert (bright_begin - T0) % 60 > 0
+        selected = min(float(e.begin) for e in ditl.plan if int(e.obsid) == FAINT)
+        assert selected >= bright_end + WAIT
+
     def test_waits_after_a_block_of_an_activity(self) -> None:
         config = _config()
         targets = _targets(config, WaitAfter(activity=LAMP, seconds=WAIT))

@@ -1536,7 +1536,8 @@ the entry names last ended. For an activity, the end counted is the end of a blo
 hold or of a stretch taken beside an observation (``parallel_lead_seconds``), and
 the repeats of an activity count because they have its name. For a request or a
 category, the end counted is the time an observation of it stopped collecting,
-whether it finished or was cut short. A request with several entries waits until
+whether it finished or was cut short, including a collection that begins and ends
+between two dispatch steps. A request with several entries waits until
 every one of them has passed. Other targets are selected by merit in the meantime,
 and dispatch logs the targets it holds back for this reason, with the time the wait
 ends and the entry that sets it. A Target of Opportunity with ``wait_after`` does not
