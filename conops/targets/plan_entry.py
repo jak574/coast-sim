@@ -1433,6 +1433,16 @@ class PlanEntry(BaseModel):
             return scheduled_slew_time(
                 limits.slew_time(self.slewdist, rotation_axis_body)
             )
+        if (
+            rotation_axis_body is None
+            and self.acs_config.settles_by_slew_angle
+            and lastroll is not None
+            and -1.0 not in (lastroll, self.roll)
+        ):
+            # The motion is the rotation the table is read at, roll included.
+            self.slewdist, _ = quaternion_attitude_delta(
+                lastra, lastdec, lastroll, endra, enddec, endroll
+            )
         if self.slewdist <= 0.0 or np.isnan(self.slewdist):
             return 0
         return scheduled_slew_time(
