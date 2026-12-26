@@ -423,6 +423,9 @@ class QueueDITL(DITLMixin, DITLStats):
         was commanded (see ``thruster_dump.before_every_slew``)."""
         self._slewed_to: Pointing | None = None
         """The target of the last slew to an observation."""
+        self._flown: Pointing | None = None
+        """The observation of the last slew to one, which a visit can point
+        elsewhere than its target; None for a step of a sequence."""
         self._resume_after_dump: Pointing | None = None
         """The observation a dump interrupted (see
         ``thruster_dump.inside_interruptible``), offered alone at the next
@@ -1013,6 +1016,7 @@ class QueueDITL(DITLMixin, DITLStats):
         self._momentum_recovery = commitment.momentum_recovery
         self._sequence = replacement_run
         self._slewed_to = self._observed_request()
+        self._flown = self.ppt if self._sequence is None else None
         self._slew_dump_taken = False
         self.acs.slew_dists.append(commitment.slew.slewdist)
         self.acs.enqueue_command(
@@ -2803,6 +2807,18 @@ class QueueDITL(DITLMixin, DITLStats):
                 <= _SAME_POINTING_DEG
             ):
                 here.append((float(last.ra), float(last.dec)))
+        # A visit can point elsewhere than its request (``VisitWindow.ra``).
+        # Where the spacecraft still holds the attitude of the observation it
+        # last slewed to, it is at the pointing of that observation's request.
+        # The time after a sequence visit is not covered.
+        flown = self._flown
+        if flown is not None and self._takes_no_dump(self._request_of(flown)):
+            held = flown.target_body_attitude()
+            if (
+                angular_separation(self.acs.ra, self.acs.dec, held[0], held[1])
+                <= _SAME_POINTING_DEG
+            ):
+                return self._request_of(flown)
         return next(
             (
                 target
@@ -7875,6 +7891,7 @@ class QueueDITL(DITLMixin, DITLStats):
         """Command the slew to the observation just admitted as ``ppt``."""
         assert self.ppt is not None
         self._slewed_to = self._observed_request()
+        self._flown = self.ppt if self._sequence is None else None
         self._slew_dump_taken = False
         self.acs.slew_dists.append(slew.slewdist)
         self.log.log_event(

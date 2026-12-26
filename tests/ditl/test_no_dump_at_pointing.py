@@ -17,7 +17,7 @@ from conops.config import (
     ThrusterDumpConfig,
 )
 from conops.ditl import QueueDITL, create_ditl
-from conops.targets import Pointing
+from conops.targets import Pointing, VisitWindow
 
 from .test_momentum_dumps import BEGIN, END, STEP, _config
 
@@ -40,13 +40,16 @@ def _run(
     quiet: bool = True,
     group: list[int] | None = None,
     off_axis: bool = False,
+    visit_ra: dict[int, float] | None = None,
     **dump: object,
 ) -> QueueDITL:
     """Dispatch over ``targets``, each an obsid, an exposure in seconds and a
     right ascension, in the order given, with momentum that builds up at a
     fixed rate. Obsids from ``QUIET`` up are of a category that, with
     ``quiet``, takes no dump at its pointing. With ``off_axis`` the instrument
-    is a telescope mounted five degrees off the spacecraft's boresight."""
+    is a telescope mounted five degrees off the spacecraft's boresight.
+    ``visit_ra`` gives, by obsid, the right ascension of a request's one
+    visit where the visit points elsewhere than the request."""
     config = _config()
     if off_axis:
         tilt = np.radians(5.0)
@@ -102,6 +105,15 @@ def _run(
             ss_max=seconds,
         )
         target.exptime = seconds
+        if visit_ra and obsid in visit_ra:
+            target.visit_windows = [
+                VisitWindow(
+                    start=BEGIN.timestamp(),
+                    deadline=END.timestamp(),
+                    ra=visit_ra[obsid],
+                    dec=-20.0,
+                )
+            ]
         pointings.append(target)
     ditl = create_ditl(config, pointings, BEGIN, END)
     assert isinstance(ditl, QueueDITL)
@@ -205,6 +217,20 @@ def test_a_dump_at_the_level_waits_for_the_slew_away() -> None:
     spans = _observations(ditl)
     first = _dumps(ditl)[0]
     assert first[1] == ELSEWHERE
+    assert first[0] >= spans[2][1]
+
+
+def test_a_dump_waits_for_the_slew_away_from_where_a_visit_pointed() -> None:
+    """The request's one visit points at another right ascension than the
+    request itself. The level is reached during the visit, and the dump
+    waits for the slew away from where the visit pointed."""
+    targets = [(QUIET, 4000.0, ELSEWHERE), (2, 600.0, THIRD)]
+    default = _run(targets, quiet=False, visit_ra={QUIET: FIELD})
+    assert _dumps(default)[0][1] == FIELD
+    ditl = _run(targets, visit_ra={QUIET: FIELD})
+    spans = _observations(ditl)
+    first = _dumps(ditl)[0]
+    assert first[1] == THIRD
     assert first[0] >= spans[2][1]
 
 
