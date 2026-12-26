@@ -303,6 +303,8 @@ class QueueDITL(DITLMixin, DITLStats):
         self._activity_started: float = 0.0
         self._activity_hold_begin: float = 0.0
         self._automatic_dumps: set[int] = set()
+        self._dumps_for_member: set[int] = set()
+        """Dumps a group's member needs before it begins: no group defers them."""
         # When safe mode was first on during the activity under way, and
         # whether it took the spacecraft from an attitude the activity asked for.
         self._activity_safe_mode: float | None = None
@@ -1839,6 +1841,7 @@ class QueueDITL(DITLMixin, DITLStats):
         fixed = activity.attitude.fixed_pointing
         if (
             activity.obsid in self._automatic_dumps
+            and activity.obsid not in self._dumps_for_member
             and not self.acs.in_safe_mode
             and self._group_deferring_dumps(utime) is not None
             and not self._wheels_at_capacity()
@@ -2634,6 +2637,14 @@ class QueueDITL(DITLMixin, DITLStats):
         self._ppt_unavailable = True
         # Activities are managed before the fetch at each step: due at the next.
         self._add_dump(utime + self.step_size)
+        called = self._dump_called_for()
+        if (
+            called is not None
+            and called.obsid is not None
+            and self._group_deferring_dumps(utime) is not None
+        ):
+            # The group's next member cannot begin without this dump.
+            self._dumps_for_member.add(called.obsid)
         return False
 
     def _dump_fires_within_capacity(

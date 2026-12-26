@@ -294,3 +294,15 @@ def test_a_planned_run_refuses_a_group_that_takes_no_dump(mode: SchedulerMode) -
     config.scheduler.mode = mode
     with pytest.raises(ValueError, match="dispatch setting"):
         create_ditl(config, [], BEGIN, END)
+
+
+def test_a_dump_goes_before_a_member_the_wheels_cannot_take() -> None:
+    """The group's last member would pass the capacity from where the first
+    two leave the wheels, so the dump it needs fires inside the group."""
+    ditl, _ = _run(
+        [(2, 1500.0), (3, 1500.0), (4, 5000.0)],
+        group=_group([2, 3, 4], momentum_dumps_inside=False),
+    )
+    names = [name for name, _, _ in _timeline(ditl)]
+    assert names[:5] == ["2", "3", "dump", "4", "dump"]
+    assert _norm(ditl).max() < CAPACITY
