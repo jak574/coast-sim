@@ -5826,7 +5826,18 @@ class QueueDITL(DITLMixin, DITLStats):
             if cut is not None:
                 deadlines.append((cut[0], f"request {cut[1]} must start"))
 
-        visibility_end = self._current_ppt_visibility_deadline(slew_end, target=target)
+        # A candidate that collects at its opening has to be visible from
+        # the time its setup begins, which may be after its slew ends.
+        visible_from = slew_end
+        if target is not None:
+            opening = self._collection_opening(target, current_time)
+            if opening is not None:
+                visible_from = max(
+                    slew_end, opening - self._ppt_timing(target).setup_seconds
+                )
+        visibility_end = self._current_ppt_visibility_deadline(
+            visible_from, target=target
+        )
         if visibility_end is not None:
             deadlines.append((visibility_end, "visibility window"))
 
@@ -6492,8 +6503,16 @@ class QueueDITL(DITLMixin, DITLStats):
             requested = min(requested, float(limit))
         if requested < snapshot_min_seconds(target):
             return None
-        # Check if target is visible
-        visstart = target.next_vis(utime)
+        # Check if target is visible. A target that collects at its opening
+        # has to be visible from the time its setup begins, so its slew may
+        # begin before then.
+        opening = self._collection_opening(target, utime)
+        visible_from = (
+            utime
+            if opening is None
+            else max(utime, opening - self._ppt_timing(target).setup_seconds)
+        )
+        visstart = target.next_vis(visible_from)
         if not visstart:
             self.log.log_event(
                 utime=utime,
@@ -6521,7 +6540,7 @@ class QueueDITL(DITLMixin, DITLStats):
             )
 
         # Wait for target visibility if constrained
-        if visstart and visstart > execution_time:
+        if visstart and visstart > max(execution_time, visible_from):
             self.log.log_event(
                 utime=utime,
                 event_type="SLEW",

@@ -1611,7 +1611,10 @@ where that is later. Dispatch then does the following:
 * The request arrives up to one step before the opening and waits there. Its
   collection begins at the opening, and the plan entry's ``collection_begin`` is the
   opening.
-* The request must be visible when it is selected, as every dispatch candidate must.
+* The request has to be visible from the time its setup begins and through its
+  observation. It does not have to be visible on the step on which it is selected or
+  while the spacecraft slews to it, where any other candidate has to be visible from
+  the step on which it is selected.
 * A request whose lead has already passed when dispatch first considers it is selected
   at once and collects when it is ready.
 
