@@ -285,22 +285,6 @@ def _assert_rules(run: DITL, every_slew: bool) -> None:
             last, dumped = obsid, False
 
 
-# The local-search kinds give a replan the plan before it as a start, with
-# that plan's dumps reserved. The replan made 50 minutes into the run then
-# keeps a plan that observes the timed request after the group, 120 minutes
-# after its opening, with the time from the replan to the group left idle.
-SEEDED = {
-    SchedulerKind.LOCAL_SEARCH,
-    SchedulerKind.CP_SAT,
-    SchedulerKind.TIME_NETWORK,
-    SchedulerKind.MIP,
-}
-_SEEDED_DUMPS = (
-    "a replan that starts from the plan before it and that plan's dumps "
-    "plans the request that collects at its opening after the group"
-)
-
-
 @pytest.mark.parametrize("every_slew", [False, True], ids=["at-level", "every-slew"])
 @pytest.mark.parametrize("mode", MODE_PARAMS)
 @pytest.mark.parametrize("kind", KIND_PARAMS)
@@ -308,9 +292,6 @@ def test_the_rules_hold_together(
     kind: SchedulerKind,
     mode: SchedulerMode,
     every_slew: bool,
-    request: pytest.FixtureRequest,
 ) -> None:
-    if kind in SEEDED and mode is SchedulerMode.ROLLING and not every_slew:
-        request.applymarker(pytest.mark.xfail(strict=True, reason=_SEEDED_DUMPS))
     run = _run(kind, mode, every_slew)
     _assert_rules(run, every_slew)

@@ -517,6 +517,23 @@ class LocalSearchScheduler(PriorityScheduler):
         occupied = {activity.obsid for activity in self.activities}
         occupied.update(int(target.obsid) for target in self.targets)
         quiet = bool(self._quiet_targets())
+        grouped = {
+            int(member)
+            for group in self.config.observation_groups.consecutive
+            for member in group.members
+        }
+        leading: set[int] = set()
+        """The seed's entries that come last before an observation of a
+        consecutive group."""
+        before: PlanEntry | None = None
+        for entry in sorted(seed, key=lambda e: float(e.begin)):
+            if (
+                before is not None
+                and entry_obstype(entry) in PLAN_SCIENCE_OBSTYPES
+                and int(entry.obsid) in grouped
+            ):
+                leading.add(id(before))
+            before = entry
         dumps = []
         for entry in seed:
             start, end = entry.activity_hold_begin, entry.activity_hold_end
@@ -535,10 +552,19 @@ class LocalSearchScheduler(PriorityScheduler):
                 continue
             attitude = firing.attitude
             held = (float(entry.ra), float(entry.dec), float(entry.roll))
-            if quiet and self._quiet_pointing(None, held) is None:
+            if (quiet and self._quiet_pointing(None, held) is None) or (
+                id(entry) in leading and firing.attitude.fixed_pointing is None
+            ):
                 # The seed's dump fires where the seed's plan put it, away
                 # from the pointings that take no dump, whatever this plan
-                # places before it.
+                # places before it. So does a dump the seed took last before
+                # an observation of a consecutive group. The group is placed
+                # before any other science, when a dump that holds the
+                # attitude it finds would still hold the attitude the plan
+                # starts from, and the group's block then keeps the arrival
+                # time of the slew from there. The seed's science before the
+                # dump could not be placed again if its slew to the group is
+                # longer than that one.
                 attitude = ActivityAttitude(
                     kind="fixed", ra_deg=held[0], dec_deg=held[1], roll_deg=held[2]
                 )
