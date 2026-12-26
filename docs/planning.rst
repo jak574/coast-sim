@@ -867,10 +867,14 @@ A thruster dump that is a step of an observation sequence (``momentum_dump``) is
 step of the observation, so a parallel activity is taken beside it without
 ``parallel_during``.
 
-``parallel_during`` is applied by dispatch only. A rolling planned run takes the
-activity beside collecting observations as before. The power of a stretch is drawn
-when the stretch is taken, and the battery ledger the planners keep does not count
-it, as it does not count a stretch taken beside an observation.
+Planned and rolling runs apply ``parallel_during`` as well. The planner reads the
+slew, the settling wait, the setup steps and the collection of each observation
+entry, and the firing time of each thruster dump entry, from the finished plan,
+and writes the stretches that fit in the named times on those entries under the
+conditions above. The run that flies the plan counts each stretch once, also
+where a rolling replan falls inside it. A stretch in a slew shorter than a
+simulation step is not planned unless the slew begins on a step. The battery
+ledger the planners keep does not count the power of a stretch.
 
 Activities tied to a slew
 ^^^^^^^^^^^^^^^^^^^^^^^^^

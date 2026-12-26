@@ -7,11 +7,18 @@ from math import ceil
 
 import pytest
 
-from conops.config import MissionConfig, SchedulerKind, SchedulerMode
+from conops.config import (
+    BudgetStep,
+    MissionConfig,
+    ObservationTiming,
+    SchedulerKind,
+    SchedulerMode,
+)
 from conops.ditl import DITL
 from conops.targets import Pointing, ScheduledActivity
 
 from .planning_scenario import (
+    HOUR,
     KIND_PARAMS,
     MIN,
     MODE_PARAMS,
@@ -19,10 +26,13 @@ from .planning_scenario import (
     run_kind,
 )
 from .test_parallel_activities import (
+    ACQUIRE,
     CALIBRATION,
+    FOCUS,
     IDLE_W,
     IMAGER,
     LAMP_W,
+    SETTLE,
     SPECTROGRAPH,
     _calibration,
     _config,
@@ -170,3 +180,143 @@ class TestParallelOnly:
         assert ditl.parallel_activities == []
         assert lamp_steps(ditl) == []
         assert stored_gb(ditl) == pytest.approx(stored_gb(plain))
+
+
+def step_at(time: float) -> float:
+    """The first simulation step at or after ``time``."""
+    return T0 + 60 * ceil((time - T0) / 60)
+
+
+def during_config(setup_steps: tuple[BudgetStep, ...] = ()) -> MissionConfig:
+    """A five-minute settling wait ends each slew."""
+    config = _config()
+    config.spacecraft_bus.attitude_control.settle_time = float(SETTLE)
+    if setup_steps:
+        config.payload.observation_timing = ObservationTiming(
+            setup_steps=list(setup_steps)
+        )
+    return config
+
+
+def during(
+    kind: SchedulerKind,
+    mode: SchedulerMode,
+    *phases: str,
+    setup_steps: tuple[BudgetStep, ...] = (),
+    others: tuple[ScheduledActivity, ...] = (),
+    replan_seconds: float | None = None,
+) -> DITL:
+    """Three observations with the spectrograph, so that a calibration of
+    the spectrograph cannot be taken while they collect, and a three-hour
+    calibration that is never a block and may be taken in ``phases``. With
+    no phase the calibration is left out."""
+    calibration = _calibration(
+        duration_seconds=3 * HOUR,
+        data_gb=3.0,
+        parallel_only=True,
+        parallel_during=phases,
+    )
+    return run(
+        kind,
+        mode,
+        [*([calibration] if phases else []), *others],
+        instrument=SPECTROGRAPH,
+        config=during_config(setup_steps),
+        replan_seconds=replan_seconds,
+    )
+
+
+def phase_spans(ditl: DITL, phase: str) -> list[tuple[float, float]]:
+    """The stretch each entry of the run's plan has room for in ``phase``:
+    from the first simulation step inside it to its end."""
+    spans = []
+    for e in sorted(ditl.plan, key=lambda e: float(e.begin)):
+        if phase == "dump":
+            if e.desaturation:
+                spans.append((float(e.activity_hold_begin), float(e.end)))  # type: ignore[arg-type]
+            continue
+        if e.collection_begin is None:
+            continue
+        arrived = float(e.begin) + float(e.slewtime)
+        stopped = arrived - e.settle_seconds
+        spans.append(
+            {
+                "slew": (float(e.begin), stopped),
+                "settle": (stopped, arrived),
+                "setup": (arrived, arrived + 6 * MIN),
+            }[phase]
+        )
+    return [(step_at(b), e) for b, e in spans if step_at(b) < e]
+
+
+def assert_taken_once(ditl: DITL, plain: DITL, phase: str) -> None:
+    """The plan carries exactly the stretches its entries have room for in
+    ``phase``, and the run counted their time, mode, power and data once."""
+    stretches = planned(ditl)
+    assert stretches and stretches == phase_spans(ditl, phase)
+    assert science(ditl) == science(plain)
+    assert blocks(ditl) == []
+    taken = sum(end - begin for begin, end in stretches)
+    assert flown(ditl) == pytest.approx(taken)
+    assert lamp_steps(ditl) == [
+        t for begin, end in stretches for t in range(int(begin), int(end), 60)
+    ]
+    assert_lamp_power(ditl, plain)
+    data = 3.0 * taken / (3 * HOUR)
+    assert stored_gb(ditl) == pytest.approx(stored_gb(plain) + data)
+
+
+def replan_inside(ditl: DITL) -> float:
+    """Seconds after the start of a simulation step strictly inside the
+    last stretch of the plan that holds one."""
+    inside = [step_at(b) + 60 for b, e in planned(ditl) if step_at(b) + 60 < e]
+    assert inside
+    return inside[-1] - T0
+
+
+def assert_replanned_inside(ditl: DITL) -> None:
+    assert any(b < r.utime < e for r in ditl.replans for b, e in planned(ditl))  # type: ignore[attr-defined]
+
+
+DUMP = ScheduledActivity(
+    name="Dump", begin=T0 + 2 * HOUR, duration_seconds=10 * MIN, desaturation=True
+)
+
+
+@pytest.mark.parametrize("mode", MODE_PARAMS)
+@pytest.mark.parametrize("kind", KIND_PARAMS)
+class TestParallelDuring:
+    @pytest.mark.parametrize("phase", ["slew", "settle", "setup", "dump"])
+    def test_each_phase_alone_with_a_replan_inside_a_stretch(
+        self, kind: SchedulerKind, mode: SchedulerMode, phase: str
+    ) -> None:
+        """In the setup case the spectrograph idles through a six-minute
+        acquisition and observes for the four-minute step after it, so only
+        the six minutes count."""
+        setup_steps = (ACQUIRE, FOCUS) if phase == "setup" else ()
+        others = (DUMP,) if phase == "dump" else ()
+        replan = None
+        if mode is SchedulerMode.ROLLING:
+            replan = replan_inside(
+                during(kind, mode, phase, setup_steps=setup_steps, others=others)
+            )
+        plain = during(
+            kind, mode, setup_steps=setup_steps, others=others, replan_seconds=replan
+        )
+        ditl = during(
+            kind,
+            mode,
+            phase,
+            setup_steps=setup_steps,
+            others=others,
+            replan_seconds=replan,
+        )
+        assert_taken_once(ditl, plain, phase)
+        if mode is SchedulerMode.ROLLING:
+            assert_replanned_inside(ditl)
+
+    def test_a_phase_not_named_is_not_used(
+        self, kind: SchedulerKind, mode: SchedulerMode
+    ) -> None:
+        ditl = during(kind, mode, "settle", setup_steps=(ACQUIRE,), others=(DUMP,))
+        assert planned(ditl) == phase_spans(ditl, "settle")

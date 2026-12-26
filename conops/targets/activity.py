@@ -287,9 +287,7 @@ class ScheduledActivity(BaseModel):
             "wait until collection begins. 'dump': while a thruster dump "
             "activity fires. for_instrument is put in the activity's mode "
             "for the time taken, in place of its mode for the slew, the "
-            "setup step or the dump. Dispatch applies "
-            "it; planned and rolling runs take the activity only beside "
-            "collecting observations. Empty: only beside a collecting "
+            "setup step or the dump. Empty: only beside a collecting "
             "observation"
         ),
     )
