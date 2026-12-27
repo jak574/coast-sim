@@ -842,6 +842,10 @@ class PriorityScheduler:
         ) = None
         """The battery peaks of the energy last asked about, with the ledger
         that gave them (see :meth:`_energy_peaks`)."""
+        self._flown: list[_Block] = []
+        """The blocks the entries of the last finished plan were written
+        from (see :meth:`_finish`): the timeline's, with the dumps taken
+        before slews and the observations written with a direct slew."""
         self.start_momentum_eci_n_m_s = (
             tuple(float(v) for v in start_momentum_eci_n_m_s)
             if start_momentum_eci_n_m_s is not None
@@ -1574,12 +1578,14 @@ class PriorityScheduler:
         the block, and each stretch accepted is counted when the later ones
         are checked.
 
-        The battery forecast is the timeline's, so the battery is checked
-        only where the plan's entries are the timeline's, apart from dumps
-        taken during slews. Where that forecast already goes below the
-        level, no stretch that draws more power is taken from that time on,
-        and none is taken earlier that would make the forecast reach the
-        level sooner.
+        The battery forecast is made from the blocks the plan's entries
+        were written from (see :meth:`_finish`), which include the dumps
+        taken before slews and the observations written with a direct slew.
+        Where that forecast already goes below the level, no stretch that
+        draws more power is taken from that time on, and none is taken
+        earlier that would make the forecast reach the level sooner. Where
+        ``entries`` are not the entries of those blocks, there is no
+        forecast of them, and no stretch that draws more power is taken.
         """
         step = float(self.ctx.step_size)
         recorder = self._recorder_ledger(
@@ -1595,12 +1601,10 @@ class PriorityScheduler:
             ):
                 blocks.setdefault(int(entry.obsid), entry)
         battery = self._battery
-        own = {id(e) for block in self.timeline for e in (block.steps or [block.entry])}
+        own = {id(e) for block in self._flown for e in (block.steps or [block.entry])}
         energy = (
-            self._timeline_energy(self.timeline)
-            if battery.active
-            and own <= {id(e) for e in entries}
-            and all(e.desaturation for e in entries if id(e) not in own)
+            self._timeline_energy(self._flown)
+            if battery.active and own == {id(e) for e in entries}
             else None
         )
         over = battery.first_over_limit(energy) if energy is not None else None
@@ -1640,8 +1644,10 @@ class PriorityScheduler:
             if additions and not recorder.fits_all(volumes, additions):
                 return False
             raised = [utime for utime, wh in more.items() if wh > 0.0]
-            if energy is None or not raised:
+            if not raised:
                 return True
+            if energy is None:
+                return False
             # Nothing more is drawn from the time the plan's own forecast
             # goes below the level, and that time does not come earlier.
             if over is not None and max(raised) >= over:
@@ -1663,7 +1669,7 @@ class PriorityScheduler:
                 return (
                     data(activity, at, end) if stores else [],
                     battery.beside_draw(entry, activity.parallel_mode, at, end)
-                    if energy is not None
+                    if battery.active
                     else {},
                 )
 
@@ -3422,11 +3428,10 @@ class PriorityScheduler:
             for step in block.steps:
                 step.visit_begin = float(block.entry.begin)
         self.timeline = timeline
+        self._flown = self._with_slew_dumps(timeline)
         self.plan = Plan(
             entries=[
-                step
-                for block in self._with_slew_dumps(timeline)
-                for step in (block.steps or [block.entry])
+                step for block in self._flown for step in (block.steps or [block.entry])
             ],
             ground_contacts=(
                 [

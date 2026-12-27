@@ -806,7 +806,9 @@ against the recorder's planning limit (``OnboardRecorder.planning_limit``) and t
 battery's planning level (``Battery.planning_level``). Its data is added to the
 plan's recorder forecast at the simulation steps it is stored on, and the power of
 the activity's mode, in place of the mode its instrument would otherwise be in, is
-added to the plan's battery forecast. A stretch that would take the recorder to its
+added to the plan's battery forecast. That forecast is made from the entries the
+plan carries, which include the thruster dumps taken before slews
+(``thruster_dump.before_every_slew``) and the slews those dumps change. A stretch that would take the recorder to its
 limit or the battery below its level is cut to the whole simulation steps that fit,
 and is left out where its first step does not fit. Data that a stretch takes from a
 block in the plan is counted once. In a rolling run the recorder volume and the battery charge
