@@ -209,7 +209,13 @@ class DITLMixin:
             ppt = getattr(self, "ppt", None)
             if getattr(ppt, "obstype", None) == ObsType.ACTIVITY:
                 modes = getattr(ppt, "instrument_modes", None)
-                return dict(modes) if isinstance(modes, dict) else None
+                if not isinstance(modes, dict):
+                    return None
+                # A parallel activity a plan takes during a dump has its
+                # instrument in its own mode.
+                beside = getattr(ppt, "parallel_modes_at", None)
+                extra = beside(utime) if utime is not None and callable(beside) else {}
+                return {**modes, **extra} if isinstance(extra, dict) else dict(modes)
             return None
         ppt = getattr(self, "ppt", None)
         if acs_mode is ACSMode.SLEWING:
@@ -1370,13 +1376,16 @@ class DITLMixin:
         """How long an observation of ``target`` that begins collecting at
         ``begin`` takes to collect ``seconds``, with its pauses for antenna
         repoints before ``limit``: ``seconds`` itself without any."""
-        cursor, left = begin, seconds
-        for start, stop in self._repoint_pauses(target, begin, limit):
-            if start - cursor >= left:
-                break
-            left -= start - cursor
-            cursor = stop
-        return cursor + left - begin
+        if self.coverage is None or self._antenna_repoints(target) != "pauses":
+            return begin + seconds - begin
+        return self.coverage.paused_span(
+            begin,
+            seconds,
+            limit,
+            self.config.observation_categories.repoint_reacquisition_seconds(
+                int(target.obsid)
+            ),
+        )
 
     def _repoint_pauses(
         self, target: PlanEntry, begin: float, end: float
@@ -1390,16 +1399,7 @@ class DITLMixin:
         wait = self.config.observation_categories.repoint_reacquisition_seconds(
             int(target.obsid)
         )
-        pauses: list[tuple[float, float]] = []
-        for start, stop in self.coverage.repoint_cuts(begin - wait, end):
-            start, stop = max(begin, start), min(end, stop + wait)
-            if stop <= start:
-                continue
-            if pauses and start <= pauses[-1][1]:
-                pauses[-1] = (pauses[-1][0], max(pauses[-1][1], stop))
-            else:
-                pauses.append((start, stop))
-        return pauses
+        return self.coverage.collection_pauses(begin, end, wait)
 
     def _add_activity_data(self, data_gb: float, entry: object | None = None) -> None:
         """Store an activity's fixed data now and report it on the next step."""

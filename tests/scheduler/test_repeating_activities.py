@@ -365,17 +365,22 @@ class TestThePlanners:
         ],
         ids=["repeat_interval_seconds", "exclusions"],
     )
-    def test_a_planned_run_refuses_the_settings(
+    def test_a_planned_run_takes_the_settings(
         self, mode: SchedulerMode, setting: dict[str, object]
     ) -> None:
+        """Planned and rolling runs hold the activity and fly their plan.
+        ``test_repeating_activities_planners`` checks the rules for every
+        planner kind."""
         config = _config()
         config.scheduler = SchedulerConfig(mode=mode, kind=SchedulerKind.PRIORITY)
-        (name,) = setting
-        with pytest.raises(ValueError, match=name):
-            create_ditl(
-                config,
-                _science(config, 3),
-                BEGIN,
-                BEGIN + timedelta(hours=4),
-                activities=[_block(**setting)],
-            )
+        ditl = create_ditl(
+            config,
+            _science(config, 3),
+            BEGIN,
+            BEGIN + timedelta(hours=4),
+            activities=[_block(**setting)],
+        )
+        assert ditl.calc()
+        assert ditl.validate_plan_matches_execution() == []
+        held = [e for e in ditl.plan if e.name == NAME]
+        assert len(held) == (2 if "repeat_interval_seconds" in setting else 1)

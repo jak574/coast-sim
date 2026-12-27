@@ -110,9 +110,20 @@ class TargetQueue:
         ) = None
         """Estimates the seconds of the slew from the attitude of one target
         to another, begun near a given time; None where it has no estimate.
-        Dispatch sets it, and the time kept before a request that collects
-        at its opening is then the slew from the candidate's own attitude
+        Dispatch and the offline queue scheduler set it, and the time kept
+        before a request that collects at its opening is then the slew from
+        the candidate's own attitude
         (see :meth:`request_cut`)."""
+        self.estimate_every_slew = False
+        """Whether :meth:`get` times every candidate's slew with the
+        estimator it is given. Dispatch times the slew again when it flies
+        it and leaves this False; the offline queue scheduler plans from
+        the estimate alone and sets it."""
+        self.plan_end: float | None = None
+        """The time a selection made by :meth:`get` has to end by, cleanup
+        included; None for no limit. The offline queue scheduler sets it to
+        the end of its plan. Dispatch leaves it None, because a run ends the
+        observation under way when it ends."""
         self._due_requests: list[Pointing] = []
         self._held_outside_group: frozenset[int] = frozenset()
         self.passed_over: set[int] = set()
@@ -454,6 +465,10 @@ class TargetQueue:
             end = min(end, float(deadline))
         collection_start, collection_end = self._timing(target).collection_window(
             utime, float(target.slewtime if slewtime is None else slewtime), end
+        )
+        collection_start = min(
+            collection_end,
+            collection_start + self._opening_wait(target, utime, slewtime),
         )
         window_seconds = max(0.0, collection_end - collection_start)
         max_snapshot = float(target.ss_max)
@@ -801,6 +816,23 @@ class TargetQueue:
         if not self._collects_at_opening(target):
             return None
         return self._bounds(target, utime)[0]
+
+    def _opening_wait(
+        self, target: Pointing, utime: float, slewtime: float | None = None
+    ) -> float:
+        """Seconds an observation of ``target`` selected at ``utime`` waits
+        for its opening after its slew and setup, in a plan built from the
+        queue (:attr:`plan_end` is set). Zero in dispatch, which holds the
+        collection to the opening itself and checks the snapshot again from
+        there when it flies the slew."""
+        if self.plan_end is None:
+            return 0.0
+        opening = self.collection_opening(target, utime)
+        if opening is None:
+            return 0.0
+        slew = float(target.slewtime if slewtime is None else slewtime)
+        ready = utime + max(0.0, slew) + self._timing(target).setup_seconds
+        return max(0.0, opening - ready)
 
     def _finished(self, target: Pointing) -> bool:
         """Whether ``target`` takes no more science: done, or with less
@@ -1672,6 +1704,7 @@ class TargetQueue:
                 # fly: the attitude-aware estimate, where one is given.
                 slew_estimator
                 if score_candidates
+                or self.estimate_every_slew
                 or target.uses_mounted_attitude() is True
                 or recorder_room_gb is not None
                 else None,
@@ -1734,6 +1767,13 @@ class TargetQueue:
             # target's last chance to observe. Score its physical visibility
             # window so identical dispatch and planned visits have one value.
             merit_window = visibility_window if visibility_window else None
+            if visibility_window and self.plan_end is not None:
+                # The snapshot ends by the end of the plan; one whose
+                # minimum does not fit before it is passed over below.
+                visibility_window = [
+                    float(visibility_window[0]),
+                    min(float(visibility_window[1]), self.plan_end),
+                ]
             if visibility_window and self._repoints_forbidden(target):
                 # Not during a repoint, and the minimum snapshot before the
                 # next one; the window then ends where the repoint begins.
@@ -1805,6 +1845,7 @@ class TargetQueue:
                     float(visibility_window[1]),
                     utime
                     + target.slewtime
+                    + self._opening_wait(target, utime)
                     + collection
                     + timing.total_seconds
                     + self._visit_overhead(target),

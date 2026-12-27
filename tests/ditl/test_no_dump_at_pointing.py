@@ -11,7 +11,6 @@ from conops.config import (
     ObservationCategory,
     ObservationGroup,
     ObservationGroups,
-    SchedulerMode,
     StoredMomentumConfig,
     Telescope,
     ThrusterDumpConfig,
@@ -297,21 +296,6 @@ def test_a_dump_with_a_fixed_firing_attitude_is_taken_as_without_the_setting() -
     # The dump follows the observation, after a slew to the firing attitude.
     assert first[1] == THIRD
     assert spans[QUIET][1] <= first[0] < spans[2][0]
-
-
-@pytest.mark.parametrize("mode", [SchedulerMode.PLANNED, SchedulerMode.ROLLING])
-def test_a_planned_run_refuses_the_setting(mode: SchedulerMode) -> None:
-    config = _config()
-    config.observation_categories = ObservationCategories(
-        categories=[
-            ObservationCategory(
-                name="Quiet", obsid_min=1, obsid_max=2, thruster_dumps_at_pointing=False
-            )
-        ]
-    )
-    config.scheduler.mode = mode
-    with pytest.raises(ValueError, match="dispatch setting"):
-        create_ditl(config, [], BEGIN, END)
 
 
 def test_the_pointing_is_found_for_an_instrument_mounted_off_the_boresight() -> None:

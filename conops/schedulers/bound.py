@@ -559,6 +559,9 @@ class TimeNetwork:
             )
             # A slew starts on the first step after the cleanup before it.
             tidy = np.ceil(cleanup / step) * step
+            # A stay that pauses for antenna repoints lasts longer than its
+            # science: the paused time is counted before the slew away.
+            tidy = tidy + np.array([_paused_seconds(planner, task) for task in tasks])
             slews[:count] += tidy[:, None] + setup[None, :]
             slews[count:] += setup[None, :]
             reach += tidy[None, :]
@@ -1399,6 +1402,35 @@ def _placed_science(planner: PriorityScheduler) -> float:
     )
 
 
+def _groups_past_start(
+    planner: PriorityScheduler, requests: Sequence[_Request]
+) -> set[str]:
+    """Names of the groups no plan can observe: each has a
+    ``start_deadline``, has not begun (its first member has no snapshot
+    placed and no science collected or scheduled before the plan), and its
+    first member is not visible between its earliest start and the
+    deadline. The planner places no member of such a group, so none of them
+    is a task."""
+    closed: set[str] = set()
+    for request in requests:
+        target, group = request.target, request.group
+        obsid = int(target.obsid)
+        if (
+            group is None
+            or group.start_deadline is None
+            or obsid != group.members[0]
+            or request.placed_before
+            or target.collected_seconds > 0.0
+            or planner.reserved_seconds.get(obsid, 0.0) > 0.0
+        ):
+            continue
+        opens = max(planner.ctx.ustart, request.earliest_start or planner.ctx.ustart)
+        windows = request.windows or planner.ctx.visibility_windows(target)
+        if not group.can_begin(opens, windows):
+            closed.add(group.name)
+    return closed
+
+
 def _tasks(
     planner: PriorityScheduler,
     requests: Sequence[_Request],
@@ -1415,8 +1447,11 @@ def _tasks(
     as some first visit would open it: any plan's visits are within those."""
     ctx = planner.ctx
     tasks: list[_Task] = []
+    closed = _groups_past_start(planner, requests)
     for request in requests:
         target, group = request.target, request.group
+        if group is not None and group.name in closed:
+            continue
         left = (
             float(request.remaining)
             if remaining is None
@@ -1490,6 +1525,21 @@ def _tasks(
                 )
             )
     return tasks
+
+
+def _paused_seconds(planner: PriorityScheduler, task: _Task) -> float:
+    """Seconds of antenna-repoint pauses in a stay at ``task`` that begins
+    collecting at the task's opening and collects all the task may: zero
+    for a task with no opening, whose stay can begin anywhere, and for a
+    sequence, whose steps keep their length through a pause. The decoder
+    places the pauses a stay has where it is put."""
+    if task.opens is None or task.request.target.sequence is not None:
+        return 0.0
+    seconds = min(float(task.limit), float(task.request.target.ss_max))
+    span = planner.ctx.paused_span(
+        int(task.request.target.obsid), float(task.opens), seconds, float("inf")
+    )
+    return span - seconds
 
 
 def _planned_slews(

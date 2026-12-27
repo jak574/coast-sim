@@ -324,17 +324,23 @@ class TestDispatch:
 
 class TestThePlanners:
     @pytest.mark.parametrize("mode", [SchedulerMode.PLANNED, SchedulerMode.ROLLING])
-    def test_a_planned_run_refuses_it(self, mode: SchedulerMode) -> None:
+    def test_a_planned_run_takes_it_in_the_slews_of_its_plan(
+        self, mode: SchedulerMode
+    ) -> None:
         config = _config()
         config.scheduler = SchedulerConfig(mode=mode, kind=SchedulerKind.PRIORITY)
-        with pytest.raises(ValueError, match="during_slew"):
-            create_ditl(
-                config,
-                _targets(config),
-                BEGIN,
-                BEGIN + timedelta(hours=4),
-                activities=[_darks()],
-            )
+        ditl = create_ditl(
+            config,
+            _targets(config),
+            BEGIN,
+            BEGIN + timedelta(hours=4),
+            activities=[_darks()],
+        )
+        assert ditl.calc()
+        hosts = [e.name for e in ditl.plan if e.parallel_activities]
+        assert hosts and set(hosts) <= {"Deep field", "Faint two"}
+        assert [r["host_name"] for r in ditl.parallel_activities] == hosts  # type: ignore[attr-defined]
+        assert ditl.validate_plan_matches_execution() == []  # type: ignore[attr-defined]
 
 
 def test_an_activity_leaving_a_pointing_is_taken_in_the_dump_that_flies_the_slew() -> (

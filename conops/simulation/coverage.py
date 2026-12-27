@@ -731,6 +731,37 @@ class StationCoverage:
             else None
         )
 
+    def collection_pauses(
+        self, begin: float, end: float, wait: float
+    ) -> list[tuple[float, float]]:
+        """When an observation collecting over ``[begin, end)`` is paused by
+        the repoints: from each repoint's start until ``wait`` seconds after
+        the antenna stops, merged and clipped to the interval."""
+        pauses: list[tuple[float, float]] = []
+        for start, stop in self.repoint_cuts(begin - wait, end):
+            start, stop = max(begin, start), min(end, stop + wait)
+            if stop <= start:
+                continue
+            if pauses and start <= pauses[-1][1]:
+                pauses[-1] = (pauses[-1][0], max(pauses[-1][1], stop))
+            else:
+                pauses.append((start, stop))
+        return pauses
+
+    def paused_span(
+        self, begin: float, seconds: float, limit: float, wait: float
+    ) -> float:
+        """How long an observation that begins collecting at ``begin`` takes
+        to collect ``seconds`` with its pauses before ``limit`` (see
+        :meth:`collection_pauses`)."""
+        cursor, left = begin, seconds
+        for start, stop in self.collection_pauses(begin, limit, wait):
+            if start - cursor >= left:
+                break
+            left -= start - cursor
+            cursor = stop
+        return cursor + left - begin
+
     def fraction(self, begin: float, end: float) -> float:
         """The fraction of ``[begin, end)`` in contact."""
         covered = sum(span.end - span.begin for span in self.spans(begin, end))

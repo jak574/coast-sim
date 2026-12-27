@@ -743,6 +743,15 @@ class LongRangeAllocator:
             for target in targets
             if (demand := self._demand(target, start, reserved, shares)) is not None
         ]
+        closed = self._groups_past_start(targets, start, reserved)
+        if closed:
+            # Nothing is allocated to a group that can no longer begin.
+            demands = [
+                demand.model_copy(update={"visible": {}})
+                if demand.obsid in closed
+                else demand
+                for demand in demands
+            ]
         budget = self._budget(start, demands, start_volume_gb)
         caps = self._category_caps(targets, reserved)
         unplanned_set = set(unplanned)
@@ -1205,6 +1214,46 @@ class LongRangeAllocator:
                 caps[key] = group.time_budget_seconds
                 used[key] = used.get(key, 0.0) + seconds
         return {key: max(0.0, cap - used.get(key, 0.0)) for key, cap in caps.items()}
+
+    def _groups_past_start(
+        self,
+        targets: Sequence[Pointing],
+        start: float,
+        reserved: Mapping[int, float],
+    ) -> set[int]:
+        """Obsids of the members of each group that can no longer begin.
+
+        A group with a ``start_deadline`` has to begin collecting on its
+        first member by then. It has begun once that member has collected
+        science, or has science already scheduled (``reserved``). A group
+        that has not begun, whose first member is not visible between
+        ``start`` (or its own earliest start, or the group's window start)
+        and the deadline, is observed by no plan.
+        """
+        by_obsid = {int(target.obsid): target for target in targets}
+        closed: set[int] = set()
+        for group in self.merit_model.groups.groups:
+            first = by_obsid.get(group.members[0])
+            if group.start_deadline is None or first is None:
+                continue
+            obsid = int(first.obsid)
+            if (
+                first.done
+                or first.collected_seconds > 0.0
+                or reserved.get(obsid, 0.0) > 0.0
+            ):
+                continue
+            windows = self._windows.get(obsid)
+            if windows is None:
+                windows = self._windows[obsid] = self.ctx.visibility_windows(first)
+            opens = max(
+                start,
+                first.earliest_start if first.earliest_start is not None else start,
+                group.window_start if group.window_start is not None else start,
+            )
+            if not group.can_begin(opens, windows):
+                closed.update(group.members)
+        return closed
 
     def _demand(
         self,

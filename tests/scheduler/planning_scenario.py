@@ -14,6 +14,9 @@ from conops.config import (
     GroundStationRegistry,
     MissionConfig,
     RadiatorConfiguration,
+    SchedulerConfig,
+    SchedulerKind,
+    SchedulerMode,
     SolarPanelSet,
     SpacecraftBus,
     StarTrackerConfiguration,
@@ -23,8 +26,10 @@ from conops.config.observation_categories import (
     ObservationCategories,
     ObservationCategory,
 )
+from conops.config.scheduler import AllocationSettings, ReplanSettings
+from conops.ditl import RollingHorizonDITL, create_ditl
 from conops.schedulers import CpSatScheduler, LocalSearchScheduler, PriorityScheduler
-from conops.targets import Plan, Pointing
+from conops.targets import Plan, Pointing, ScheduledActivity
 
 BEGIN = datetime(2025, 11, 1, tzinfo=timezone.utc)
 T0 = BEGIN.timestamp()
@@ -169,3 +174,182 @@ def replay(config, plan, begin=BEGIN, end=None, *, step=60, pose=None) -> DITL:
     assert run.calc()
     assert run.validate_plan_matches_execution() == []
     return run
+
+
+# Every registered planner kind, with scheduler settings that keep a small
+# scenario fast and repeatable. Each kind lists only settings it reads: the
+# scheduler configuration rejects the others.
+_SEARCH = {"time_limit": 5.0, "max_iterations": 30}
+_ONE_MODEL = {"solver_time_limit": 5.0, "workers": 1}
+KIND_OPTIONS: dict[SchedulerKind, dict[str, object]] = {
+    SchedulerKind.PRIORITY: {},
+    SchedulerKind.LOCAL_SEARCH: _SEARCH,
+    SchedulerKind.CP_SAT: {
+        "time_limit": 0.0,
+        "solver_time_limit": 2.0,
+        "solver_deterministic_time": 0.05,
+        "workers": 1,
+    },
+    SchedulerKind.CONSTRAINED_FIRST: {},
+    SchedulerKind.PRICE_BASED: {},
+    SchedulerKind.TIME_NETWORK: _SEARCH,
+    SchedulerKind.SKELETON_SEARCH: {},
+    SchedulerKind.MIP: {**_SEARCH, **_ONE_MODEL},
+    SchedulerKind.MIP_ONLY: _ONE_MODEL,
+    SchedulerKind.CP_SAT_ONLY: {**_ONE_MODEL, "cp_sat_backend": "ortools"},
+}
+# The kinds whose solver comes with OR-Tools, an optional dependency.
+SOLVER_KINDS = frozenset(
+    {
+        SchedulerKind.CP_SAT,
+        SchedulerKind.MIP,
+        SchedulerKind.MIP_ONLY,
+        SchedulerKind.CP_SAT_ONLY,
+    }
+)
+PLAN_MODES = (SchedulerMode.PLANNED, SchedulerMode.ROLLING)
+
+# Parameter lists for tests of every planner kind, and of both planning modes:
+#     @pytest.mark.parametrize("mode", MODE_PARAMS)
+#     @pytest.mark.parametrize("kind", KIND_PARAMS)
+KIND_PARAMS = [pytest.param(kind, id=kind.value) for kind in KIND_OPTIONS]
+MODE_PARAMS = [pytest.param(mode, id=mode.value) for mode in PLAN_MODES]
+
+
+def use_kind(
+    config: MissionConfig,
+    kind: SchedulerKind,
+    mode: SchedulerMode,
+    *,
+    replan_seconds: float | None = None,
+    horizon_seconds: float | None = None,
+    allocation: AllocationSettings | None = None,
+) -> None:
+    """Set ``config.scheduler`` to ``kind`` in ``mode`` with its fast options.
+
+    Skips the test when the kind's solver is not installed. In rolling mode
+    one plan reaches ``horizon_seconds`` ahead (the whole run if None), and a
+    scheduled replan runs every ``replan_seconds`` after the start (never if
+    None), so ``replan_seconds=1800`` replans half an hour into the run.
+    ``allocation`` gives a rolling run a long-range allocator.
+    """
+    if kind in SOLVER_KINDS:
+        pytest.importorskip("ortools")
+    ephem = config.constraint.ephem
+    span = float(ephem.timestamp[-1].timestamp() - ephem.timestamp[0].timestamp())
+    config.scheduler = SchedulerConfig(
+        mode=mode,
+        kind=kind,
+        replanning=ReplanSettings(
+            horizon_seconds=horizon_seconds or span,
+            replan_interval_seconds=replan_seconds or 2 * span,
+        ),
+        allocation=allocation,
+        **KIND_OPTIONS[kind],
+    )
+
+
+def assert_flew_as_planned(run: DITL) -> None:
+    """Check the finished run executed its plan with no discrepancy."""
+    assert run.validate_plan_matches_execution() == []
+
+
+def run_kind(
+    config: MissionConfig,
+    kind: SchedulerKind,
+    mode: SchedulerMode,
+    targets: list[Pointing],
+    activities: list[ScheduledActivity] | tuple[()] = (),
+    *,
+    begin: datetime = BEGIN,
+    end: datetime | None = None,
+    replan_seconds: float | None = None,
+    horizon_seconds: float | None = None,
+    allocation: AllocationSettings | None = None,
+    check: bool = True,
+) -> DITL:
+    """Plan ``targets`` with ``kind`` in ``mode`` and return the finished run.
+
+    Planned mode builds one plan and replays it; rolling mode plans and
+    executes with :class:`~conops.ditl.RollingHorizonDITL`, replanning as
+    :func:`use_kind` describes. With ``check`` the run must match its plan.
+    """
+    use_kind(
+        config,
+        kind,
+        mode,
+        replan_seconds=replan_seconds,
+        horizon_seconds=horizon_seconds,
+        allocation=allocation,
+    )
+    run = create_ditl(config, targets, begin, end, activities=activities)
+    assert isinstance(run, DITL)
+    assert run.calc()
+    if check:
+        assert_flew_as_planned(run)
+    return run
+
+
+def planned_run(
+    config: MissionConfig,
+    kind: SchedulerKind,
+    targets: list[Pointing],
+    activities: list[ScheduledActivity] | tuple[()] = (),
+    *,
+    begin: datetime = BEGIN,
+    end: datetime | None = None,
+    check: bool = True,
+) -> DITL:
+    """Build one plan of ``targets`` with ``kind`` and replay it."""
+    return run_kind(
+        config,
+        kind,
+        SchedulerMode.PLANNED,
+        targets,
+        activities,
+        begin=begin,
+        end=end,
+        check=check,
+    )
+
+
+def rolling_run(
+    config: MissionConfig,
+    kind: SchedulerKind,
+    targets: list[Pointing],
+    activities: list[ScheduledActivity] | tuple[()] = (),
+    *,
+    begin: datetime = BEGIN,
+    end: datetime | None = None,
+    replan_seconds: float | None = None,
+    horizon_seconds: float | None = None,
+    allocation: AllocationSettings | None = None,
+    check: bool = True,
+) -> RollingHorizonDITL:
+    """Plan and execute ``targets`` with ``kind``, replanning while running."""
+    run = run_kind(
+        config,
+        kind,
+        SchedulerMode.ROLLING,
+        targets,
+        activities,
+        begin=begin,
+        end=end,
+        replan_seconds=replan_seconds,
+        horizon_seconds=horizon_seconds,
+        allocation=allocation,
+        check=check,
+    )
+    assert isinstance(run, RollingHorizonDITL)
+    return run
+
+
+def collection_spans(run: DITL, obsid: int) -> list[tuple[float, float]]:
+    """Each stretch of collection on ``obsid`` the run executed, as seconds
+    after the run's start."""
+    start = run.ustart
+    return [
+        (float(e.collection_begin) - start, float(e.collection_end) - start)
+        for e in run.plan
+        if e.obsid == obsid and e.collection_begin is not None
+    ]

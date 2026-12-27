@@ -29,9 +29,11 @@ from pydantic import BaseModel, ConfigDict
 from ..common import ObsType
 from ..common.numerics import TIME_TOLERANCE_S
 from ..config import MissionConfig
+from ..config.activity_attitude import ActivityAttitude
 from ..ditl.ditl_log import DITLLog
 from ..ditl.plan_validator import PLAN_SCIENCE_OBSTYPES, entry_obstype
 from ..targets import Plan, PlanEntry, Pointing, ScheduledActivity
+from ..targets.activity import DUMP_WAIT_OBSID, SLEW_DUMP_OBSID
 from ..targets.merit import MeritBreakdown
 from ..targets.plan_entry import is_rounding_remainder, snapshot_min_seconds
 from .battery import Additions
@@ -388,6 +390,7 @@ class LocalSearchScheduler(PriorityScheduler):
         self.incumbent_retained = True
         self.score = incumbent.score
         self.timeline, self.plan = incumbent.timeline, incumbent.plan
+        self._flown = incumbent._flown
         self.dumps, self.unplaced = incumbent.dumps, incumbent.unplaced
         self.ctx = incumbent.ctx
         self._ledger, self._battery = incumbent._ledger, incumbent._battery
@@ -514,6 +517,24 @@ class LocalSearchScheduler(PriorityScheduler):
         )
         occupied = {activity.obsid for activity in self.activities}
         occupied.update(int(target.obsid) for target in self.targets)
+        quiet = bool(self._quiet_targets())
+        grouped = {
+            int(member)
+            for group in self.config.observation_groups.consecutive
+            for member in group.members
+        }
+        leading: set[int] = set()
+        """The seed's entries that come last before an observation of a
+        consecutive group."""
+        before: PlanEntry | None = None
+        for entry in sorted(seed, key=lambda e: float(e.begin)):
+            if (
+                before is not None
+                and entry_obstype(entry) in PLAN_SCIENCE_OBSTYPES
+                and int(entry.obsid) in grouped
+            ):
+                leading.add(id(before))
+            before = entry
         dumps = []
         for entry in seed:
             start, end = entry.activity_hold_begin, entry.activity_hold_end
@@ -521,6 +542,8 @@ class LocalSearchScheduler(PriorityScheduler):
                 entry_obstype(entry) != ObsType.ACTIVITY
                 or not entry.desaturation
                 or entry.obsid in occupied
+                # A dump before a slew follows from the plan's observations.
+                or SLEW_DUMP_OBSID <= int(entry.obsid) < DUMP_WAIT_OBSID
                 or start is None
                 or end is None
                 or start < begin
@@ -528,12 +551,30 @@ class LocalSearchScheduler(PriorityScheduler):
                 or abs(end - start - firing.duration_seconds) > TIME_TOLERANCE_S
             ):
                 continue
+            attitude = firing.attitude
+            held = (float(entry.ra), float(entry.dec), float(entry.roll))
+            if (quiet and self._quiet_pointing(None, held) is None) or (
+                id(entry) in leading and firing.attitude.fixed_pointing is None
+            ):
+                # The seed's dump fires where the seed's plan put it, away
+                # from the pointings that take no dump, whatever this plan
+                # places before it. So does a dump the seed took last before
+                # an observation of a consecutive group. The group is placed
+                # before any other science, when a dump that holds the
+                # attitude it finds would still hold the attitude the plan
+                # starts from, and the group's block then keeps the arrival
+                # time of the slew from there. The seed's science before the
+                # dump could not be placed again if its slew to the group is
+                # longer than that one.
+                attitude = ActivityAttitude(
+                    kind="fixed", ra_deg=held[0], dec_deg=held[1], roll_deg=held[2]
+                )
             dumps.append(
                 ScheduledActivity(
                     name=entry.name or "Desaturation",
                     begin=start,
                     duration_seconds=firing.duration_seconds,
-                    attitude=firing.attitude,
+                    attitude=attitude,
                     desaturation=True,
                     obsid=int(entry.obsid),
                 )
@@ -918,6 +959,7 @@ class LocalSearchScheduler(PriorityScheduler):
             return plan
         self.score = trial.score
         self.timeline, self.plan = trial.timeline, filled
+        self._flown = trial._flown
         self.unplaced = trial.unplaced
         self._kept_priority_plan = True
         self.log.add_events(trial.log.events)
@@ -1081,8 +1123,8 @@ class LocalSearchScheduler(PriorityScheduler):
                     for v in request.visit_candidates
                     if v not in selected_visits[int(request.target.obsid)]
                 ]
-                request.remaining = request.target.per_visit_seconds * len(
-                    request.visit_candidates
+                request.remaining = request.visits_seconds(
+                    bool(selected_visits[int(request.target.obsid)])
                 )
         shares = program_shares(trial._delivered)
         positive = [r for r in requests if r.wants_more and trial._value(r, shares) > 0]
@@ -1146,6 +1188,7 @@ class LocalSearchScheduler(PriorityScheduler):
         )
         self._log(self.ctx.ustart, message)
         self.timeline, self.plan = trial.timeline, trial.plan
+        self._flown = trial._flown
         return self.plan
 
     # ── Objective ────────────────────────────────────────────────────────
@@ -1320,6 +1363,11 @@ class LocalSearchScheduler(PriorityScheduler):
         # blocks must use their own window, not whichever visit was tried last.
         if request.timed and request.visit != entry.visit:
             request = request.model_copy(update={"visit": entry.visit})
+        cost = self._sun_change_cost(block)
+        if cost:
+            # The price never exceeds the value, so that no snapshot counts
+            # against the plan that holds it.
+            value = max(0.0, value - cost)
         worth = value * _collection_seconds(block)
         deadline = request.deadline
         if deadline is None or self.earliness_weight == 0.0:
@@ -1364,16 +1412,52 @@ class LocalSearchScheduler(PriorityScheduler):
 
     def _decode(self, sequence: list[_Snapshot]) -> _Decoded:
         """Decode a whole sequence from the start."""
+        if self._follows:
+            sequence = self._after_followed(sequence)
         states = [self._initial_state()]
         for snapshot in sequence:
             states.append(self._step(states[-1], snapshot))
         return _Decoded.model_construct(sequence=sequence, states=states)
+
+    def _after_followed(self, sequence: list[_Snapshot]) -> list[_Snapshot]:
+        """``sequence`` with each snapshot of a request that follows others
+        (``Pointing.observe_after``) moved to just after the last snapshot
+        of the requests it follows, where it came before that. The decoder
+        places a snapshot after those before it in the sequence, so a
+        request sequenced before one it follows would be left out. The
+        snapshots it is moved past lose their release times, which left
+        room for it before them."""
+        last = {snapshot.obsid: k for k, snapshot in enumerate(sequence)}
+        keyed = []
+        passed: set[int] = set()
+        for k, snapshot in enumerate(sequence):
+            first = self._follows.get(snapshot.obsid, ())
+            at = max([k, *(last[obsid] for obsid in first if obsid in last)])
+            keyed.append((at, at > k, k, snapshot))
+            passed.update(range(k + 1, at + 1))
+        return [
+            item[3].model_copy(update={"release": None})
+            if item[2] in passed and not item[1]
+            else item[3]
+            for item in sorted(keyed, key=lambda item: item[:3])
+        ]
 
     def _step(self, state: _State, snapshot: _Snapshot) -> _State:
         """Place the next snapshot at its earliest fit after the cursor.
 
         Returns ``state`` unchanged if the snapshot does not fit.
         """
+        if not (self._follows or self._waits):
+            return self._step_on(state, snapshot)
+        # The rules on the order of requests read the timeline being decoded.
+        self._rule_timeline = state.timeline
+        try:
+            return self._step_on(state, snapshot)
+        finally:
+            self._rule_timeline = None
+
+    def _step_on(self, state: _State, snapshot: _Snapshot) -> _State:
+        """Place ``snapshot`` on the timeline of ``state`` (see :meth:`_step`)."""
         obsid = snapshot.obsid
         request = self._by_obsid[obsid]
         fragment = (
@@ -1567,6 +1651,12 @@ class LocalSearchScheduler(PriorityScheduler):
         ):
             return False
         if self._battery.active and a.energy != b.energy:
+            return False
+        if self._waits and self._last_ended(a.timeline[: a.cursor]) != self._last_ended(
+            b.timeline[: b.cursor]
+        ):
+            # A request that waits after something (``Pointing.wait_after``)
+            # is released by when that last ended.
             return False
         if a.cursor == 0 or b.cursor == 0:
             return a.cursor == b.cursor

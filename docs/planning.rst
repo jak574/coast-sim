@@ -197,9 +197,21 @@ such a target that would close while the group runs, as it does for the windows 
 any target with visit windows. ``visit_table`` reports the windows of such a target
 as ``missed`` only when no window has a whole visit.
 
-The setting cannot be combined with ``visit_series``. It is honored by dispatch
-only. A planning scheduler raises an error when it is given a target that sets it,
-in a planned run and in rolling replanning alike. The setting is a field of
+``PriorityScheduler`` and the schedulers derived from it plan the windows as
+alternative placements for the one visit, so planned and rolling runs of every
+scheduler kind apply the setting. The priority-first placement tries the earliest
+window that is still open and moves to the next window when no placement meets it.
+The kinds that search or solve for a selection may place the visit in any open
+window: the time network holds one task for each window, the tasks share the science
+of one visit, and the decoder places the visit only in a window that is still open
+and only while the plan holds no visit of the target. Once a plan holds the visit,
+the target's other windows are dropped from that plan. In rolling replanning a whole
+visit that has been collected, or that is committed and still to be collected,
+leaves no window for the next plan. A visit that a Target of Opportunity cuts short
+leaves its own window, while that window is open, and the later windows for a whole
+visit.
+
+The setting cannot be combined with ``visit_series``. The setting is a field of
 :class:`~conops.targets.Pointing`, so the request is built as a ``Pointing`` and
 given to ``create_ditl`` or to ``queue.add_request``; ``queue.add`` has no argument
 for it.
@@ -770,13 +782,38 @@ goes on the recorder. ``parallel_activities`` on the run lists the stretches.
 What is not taken this way is held as a block, shortened by what was taken, and
 no block is held for an activity taken whole.
 
-Dispatch decides at every step. A rolling planned run plans the block as any
-other, takes the activity beside the observations of its plan while the block is
-still ahead, and, once the whole activity is taken, plans again at once (where
-rapid replans are on) so that the block's time goes to science; a block a plan
-had already committed is then not commanded. A block planned before part of the
-activity was taken runs at its planned length. A run that follows one plan built
-ahead holds the block.
+Dispatch decides at every step. A planner knows the timing of every entry of its
+plan before the run, so it derives the stretches from those timings once the plan
+is finished: each stretch begins on a simulation step inside the time of the host
+entry that the activity may use, as it would in dispatch, and is written on that
+entry. The block is shortened by what the stretches before it take, and a block
+taken whole in stretches is left out of the plan: a 20-minute activity with 12
+minutes of stretches beside science before its start holds a block of 8 minutes.
+Where stretches take part of a block, the planner builds the plan a second time
+with the block at its shortened length, so that the time the block no longer
+holds is planned like any other, and takes the same seconds in stretches before
+the block of that plan. If the second plan has less room for the stretches than
+the first, the planner builds the plan a third time with the whole block and
+shortens the block's entry, which leaves the rest of the block's time unused. The run that flies the plan puts
+the instrument in the activity's mode over each stretch, stores the stretch's
+share of the data and counts its seconds, a simulation step at a time. A rolling
+planned run passes what has been flown and what its committed entries still hold
+to the next plan, so a replan inside a stretch does not take any of it twice.
+
+The stretches are derived after the plan is built, for every planner kind, so the
+placement of science does not count them. Each stretch is checked as it is derived
+against the recorder's planning limit (``OnboardRecorder.planning_limit``) and the
+battery's planning level (``Battery.planning_level``). Its data is added to the
+plan's recorder forecast at the simulation steps it is stored on, and the power of
+the activity's mode, in place of the mode its instrument would otherwise be in, is
+added to the plan's battery forecast. That forecast is made from the entries the
+plan carries, which include the thruster dumps taken before slews
+(``thruster_dump.before_every_slew``) and the slews those dumps change. A stretch that would take the recorder to its
+limit or the battery below its level is cut to the whole simulation steps that fit,
+and is left out where its first step does not fit. Data that a stretch takes from a
+block in the plan is counted once. In a rolling run the recorder volume and the battery charge
+a new plan starts from include the stretches still to be flown beside the
+committed entries.
 
 Until the block begins, its time still limits the science before it: dispatch
 starts no observation whose collection would run into it. An observation that is
@@ -802,11 +839,10 @@ start plus ``slide_seconds`` plus its duration. A stretch under way at that
 time ends there, even inside a simulation step. The part not taken by then is
 left undone and puts no data on the recorder; ``untaken_activities`` on a
 dispatch run lists what was left of each such activity, and the log has an entry
-for it. A rolling planned run takes a parallel-only activity beside the
-observations of its plans in the same interval and plans no block for it. A
-scheduler that builds one plan ahead of the run raises ``ValueError`` when given
-a parallel-only activity, because the run that follows such a plan takes nothing
-beside its observations.
+for it. A planned or rolling run reserves no block
+for a parallel-only activity and shortens no science for it: the plan carries the
+stretches that fit on its entries, the last one ending at that time, and where no
+entry can host the activity nothing is taken.
 
 A parallel activity is taken only while an observation collects, so the time the
 spacecraft spends slewing, waiting to settle, setting up an observation and firing
@@ -863,10 +899,14 @@ A thruster dump that is a step of an observation sequence (``momentum_dump``) is
 step of the observation, so a parallel activity is taken beside it without
 ``parallel_during``.
 
-``parallel_during`` is applied by dispatch only. A rolling planned run takes the
-activity beside collecting observations as before. The power of a stretch is drawn
-when the stretch is taken, and the battery ledger the planners keep does not count
-it, as it does not count a stretch taken beside an observation.
+Planned and rolling runs apply ``parallel_during`` as well. The planner reads the
+slew, the settling wait, the setup steps and the collection of each observation
+entry, and the firing time of each thruster dump entry, from the finished plan,
+and writes the stretches that fit in the named times on those entries under the
+conditions above. The run that flies the plan counts each stretch once, also
+where a rolling replan falls inside it. A stretch in a slew shorter than a
+simulation step is not planned unless the slew begins on a step. The battery
+ledger the planners keep does not count the power of a stretch.
 
 Activities tied to a slew
 ^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -936,8 +976,15 @@ Where ``begin`` is given, slews that begin before it are not used. An activity w
 ``skip_if_unused_seconds`` or ``settled_seconds``, and ``"settle"`` is the only
 time ``parallel_during`` can add to the slew.
 
-``during_slew`` is applied by dispatch. The planners and a rolling planned run
-raise ``ValueError`` when given an activity that sets it.
+Planned and rolling runs apply ``during_slew`` to the order of observations the
+finished plan has, so a planner that moves an observation changes which slews
+host the activity. The planner writes each stretch on the entry whose slew it is
+taken in, and skips the slew between two entries of one request, such as the
+steps of a sequence visit. A rolling replan keeps the stretch on an entry it has
+committed and tells the next plan which request was observed last, for the
+activities tied to the slew that leaves an observation. A planner does not take
+an activity in a thruster dump that flies the slew away from an observation,
+which dispatch does where the dump fires at the next observation's attitude.
 
 Sliding and fixed activities
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -1011,6 +1058,30 @@ because it was skipped (``skip_if_unused_seconds``) or left undone
 A ``fixed`` activity can repeat only with the shortest and longest interval
 equal, and a thruster dump or a safe hold cannot repeat.
 
+A planner builds its plan before any repeat has begun, so it cannot count a
+repeat's window from the time the one before it began. It gives each repeat a
+window chosen so that any start in it is between the shortest and the longest
+interval after any start in the window of the repeat before it. The window of a
+repeat opens the shortest interval after the window before it closes, and it is
+half as long as the difference between the two intervals, or shorter where the
+window before it is longer than that. With a range of 10 to 14 hours and a first
+activity that does not slide, the second repeat may begin from 10 to 12 hours
+after the first activity's start, and the third from 10 to 12 hours after the
+second window closes. The first activity keeps its ``begin``. The time it may
+slide, together with the time before ``begin`` in which it may be taken beside
+observations, is limited to the difference between the two intervals. A part of
+a later repeat is taken beside observations from the time its window opens, and
+the first part of a repeat that is never a block (``parallel_only``) is taken no
+later than the time its window closes. Each repeat has its own obsid, counted on
+from the highest obsid of the activities given.
+
+A rolling run gives the planner these windows at every replan. Once a repeat has
+begun in the part of the plan that is flown or committed, as a block or as a
+stretch beside an observation, the window of the next repeat is the shortest to
+the longest interval after that time, as in dispatch. The obsid of a repeat is
+the same in every plan of the run, so a repeat that was held is not planned
+again.
+
 Keeping an activity clear of requests
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
@@ -1058,9 +1129,21 @@ last ended (see `A wait after an activity or another observation`_).
 
 A ``fixed`` activity cannot have exclusions.
 
-``repeat_interval_seconds`` and ``exclusions`` are applied by dispatch. The
-planners and a rolling planned run raise ``ValueError`` when given an activity
-that sets either.
+Planned and rolling runs move a block clear of each ``earliest_start`` in the
+same way, before they place science. A plan also has the time at which each
+observation begins to collect, so the planners apply ``before_seconds`` to those
+times as well, for requests with and without an ``earliest_start``. The block is
+reserved before science is placed, and an observation of a named request that
+comes after the block begins to collect no sooner than ``before_seconds`` after
+the block's latest end, which is the rule ``wait_after`` gives a request. The
+stretches of a parallel activity are derived from the finished plan. No
+simulation step of a stretch falls within ``before_seconds`` before the time an
+observation of a named request begins to collect, or before its
+``earliest_start``, and with ``inside=True`` no stretch is taken beside such an
+observation or in the slew into it. Every observation of the request is counted,
+so a request that is observed in several parts keeps the activity clear of the
+start of each part. The wait after a block is recorded under the activity's
+name, so it also applies after another activity that has the same name.
 
 Scheduled activities in dispatch
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -1349,17 +1432,17 @@ dump cannot be placed inside a sequence visit, but it can be placed between two
 members of a consecutive group.
 
 A consecutive group with ``momentum_dumps_inside`` set to false takes no thruster
-dump that dispatch calls for at the momentum planning level between its first
-observation and its last. The dump goes before the group or after it (see
-:doc:`momentum`, Dispatch). The setting is rejected on a group that is not
-consecutive, and ``create_ditl`` raises an error for a planned or rolling run with
-such a group, because the planners do not read it.
+dump called for at the momentum planning level between its first observation and
+its last. The dump goes before the group or after it, in dispatch and in the
+planners (see :doc:`momentum`, Dispatch and Planners). A member that would reach
+the wheels' capacity without a dump still gets one before it. The setting is
+rejected on a group that is not consecutive.
 
 A member whose observation category has ``thruster_dumps_at_pointing`` set to
 false takes no dump at its pointing, including a dump at the capacity that an
-earlier dump can prevent. Dispatch then takes that dump before the slew to the
-pointing, where necessary before an earlier member of the group at the same
-pointing (see :doc:`momentum`, Dispatch).
+earlier dump can prevent. Dispatch and the planners then take that dump before
+the slew to the pointing, where necessary before an earlier member of the group
+at the same pointing (see :doc:`momentum`, Dispatch and Planners).
 
 The group ends early at a member that can no longer be observed. The members after
 it are then not observed, because they follow it in the order. Members that are not
@@ -1402,9 +1485,19 @@ it has been placed). It does not bound the first member's later snapshots or any
 other member. Dispatch keeps time for the first member's start as it does for any
 request with a deadline, and once the first member has collected, no other science
 is selected until the group has finished. ``start_deadline`` is accepted for a
-consecutive group only, and it must not be before the group's ``window_start``. The
-long-range allocator and the upper bound of :mod:`conops.schedulers.bound` do not
-read ``start_deadline``; they apply ``window_start`` and ``window_deadline`` only.
+consecutive group only, and it must not be before the group's ``window_start``.
+
+A group that has not begun cannot be observed once its first member can no longer
+begin collecting by ``start_deadline``, for example because the member is not
+visible until after it. The long-range allocator allocates no time to the members
+of such a group, and the time network of :mod:`conops.schedulers.bound`, which the
+solver-based schedulers build their models from, has no task for them. A group
+whose first member has collected science, or has science already scheduled when
+the allocation or the plan is made, is not tested this way, so the first member's
+remaining exposure and the other members keep their allocation and their tasks.
+``SequentialScheduler`` takes the first member only where it would begin
+collecting by ``start_deadline``, and takes no other member before the first
+member has been observed. It does not otherwise order the members of a group.
 
 Dispatch applies the rule when it selects a target:
 
@@ -1498,8 +1591,17 @@ whose window would close while the group runs, does not wait for a held follower
 follower's own ``earliest_start``, ``deadline`` and visit windows apply as usual, so
 a follower whose deadline passes while it waits is not observed.
 
-``observe_after`` is honored by dispatch only. A planning scheduler raises an error
-when it is given a target that sets it, in a planned run and in rolling replanning.
+The planning schedulers apply ``observe_after`` in a planned run and in rolling
+replanning. A planner places a snapshot of the follower only after the snapshots
+that use the exposure of every request it lists, counting the exposure those
+requests had collected before the plan began, so in a rolling run a request that was
+observed before a replan releases its followers in the new plan. A follower of a
+request that the plan does not observe in full, or that is not among the planner's
+targets, is left out of that plan and reported as unplaced. A planner ranks the
+follower by its own merit and does not raise the rank of the requests it follows.
+The MIP-only and CP-SAT-only planners (``mip_only`` and ``cp_sat_only``) solve a
+model that does not contain the order, so they solve it again without a follower
+that the first solution could not place after the requests it follows.
 
 A member of a consecutive group that names a request outside its group can stop
 dispatch from selecting any target: once the group is under way it holds back the
@@ -1573,8 +1675,28 @@ start is held as a block unless the activity is ``parallel_only``, and a block i
 held at its time whatever waits after it, so a block inside that time delays the
 request as described above.
 
-``wait_after`` is honored by dispatch only. A planning scheduler raises an error
-when it is given a target that sets it, in a planned run and in rolling replanning.
+The planning schedulers apply ``wait_after`` in a planned run and in rolling
+replanning. A planner begins the request's collection no sooner than each wait after
+the last end, earlier in the plan, of what the wait names: the end of an
+observation's collection for a request or a category, and the end of the block for
+an activity. In a rolling run the ends that were executed or committed before a
+replan are passed to the new plan, including the stretches of a parallel activity
+taken beside observations, so a wait that began before the replan or that runs past
+the horizon of one plan holds in the next. A planner also does not place an
+observation of a named request or category where it would end less than the wait
+before an observation, later in the plan, of the request that waits. The wait
+applies to the start of collection for every request, so a planned request can slew
+and set up during the wait, which dispatch allows only with ``collect_at_opening``.
+The stretches of a parallel activity are derived once the plan is finished, in a
+planned run and at each replan of a rolling run. No stretch is taken beside an
+observation of a request that waits after the activity, or in the slew into one, and
+no step of a stretch ends less than the wait before an observation of such a request
+begins collecting later in the plan. The solver models of the
+MIP and CP-SAT planners do not contain the wait: the observations a model selects
+are placed in its order under the wait, which can leave idle time before a request
+that waits. Where that order leaves a waiting request out, the ``mip_only`` and
+``cp_sat_only`` planners also try it before the first observation of what it waits
+after, and keep the plan that scores higher.
 
 Time budgets
 ^^^^^^^^^^^^
@@ -1745,12 +1867,13 @@ such an observation only when its minimum snapshot fits before the next repoint,
 ends the observation at that repoint.
 
 A target whose category sets ``antenna_repoints: pauses`` is observed through the
-repoints in dispatch mode. Each repoint that overlaps the observation's collection
+repoints. Each repoint that overlaps the observation's collection
 window pauses it from the repoint's start until the category's
 ``repoint_reacquisition_seconds`` after the antenna stops. When dispatch admits the
-observation it adds the paused time to the observation's length, so the observation
-still collects the exposure asked of it where its deadline, its visibility and the
-next required activity leave room, and collects less where they do not. The pauses
+observation, or a planner places it, the paused time is added to the observation's
+length, so the observation still collects the exposure asked of it where its deadline,
+its visibility and whatever follows it leave room, and collects less where they do
+not. The pauses
 are written to the plan entry as ``collection_pauses``, a list of ``(begin, end)``
 Unix times, and the entry's ``exposure`` leaves them out. No exposure is credited,
 no science data is generated and the housekeeping record's ``collection_seconds`` is
@@ -1762,9 +1885,21 @@ taken from what the step collects, and the visit goes on to its next step. A pla
 entry that carries ``collection_pauses`` executes with the same pauses when the plan
 is run by :class:`~conops.ditl.DITL`.
 
-``PriorityScheduler`` and the schedulers derived from it raise a ``ValueError`` for a
-configuration with a category that sets ``pauses``, because they do not place the
-pauses in the observations they plan.
+``PriorityScheduler`` and the schedulers derived from it place the pauses when they
+fit a snapshot into a gap, so planned and rolling runs of every scheduler kind apply
+the setting. The plan's exposure, budget and recorder accounts count the seconds a
+snapshot collects and leave the pauses out. A rolling replan keeps an observation that
+is under way with the pauses it was planned with, and reserves only the collection
+that remains after them. The time network that ``time_network``, ``mip``,
+``mip_only`` and ``cp_sat_only`` select from does not place pauses. For a request
+with an earliest start it adds the pauses of a stay that begins there to the time
+before the next slew, and the decoder then places each observation with the pauses it
+has where it is put.
+Where a target with a deadline follows a paused exposure, the selection program of
+``mip`` and ``mip_only`` offers the exposure at a shorter length that ends before the
+slot in which the slew to that target starts, so it can select both. ``mip_only``
+then decodes the exposure lengthened to the step on which the program starts that
+slew, with the pause counted.
 
 The recorder in dispatch
 ^^^^^^^^^^^^^^^^^^^^^^^^
@@ -2101,6 +2236,31 @@ where that is later. Dispatch then does the following:
 
 A request with ``collect_at_opening`` can set its ``deadline`` equal to its opening.
 
+The planning schedulers reserve the opening of a request with ``collect_at_opening``
+before they place other science, in a planned run and at each replan of a rolling
+run. The planner places one snapshot of the request so that its collection begins at
+its ``earliest_start``, or as soon after it as the activities and contacts already
+reserved allow, and every planner kind then plans the other science around that
+snapshot. An observation placed before it ends on the last step from which the slew
+from its own attitude and the request's setup still finish by the opening, so a
+shorter slew to the request leaves more time for the observation before it. The rest
+of the request's exposure is placed with the other science by merit. The opening is
+reserved for a request whose ``earliest_start`` lies after the start of the plan and
+that has not collected yet. For a request with visit windows the planner reserves one
+visit in each window that opens after the start of the plan and has no visit yet, in
+the order of the windows, and each of those visits begins collecting when its window
+opens. A visit whose window was already open when the plan began, or that could not
+be placed in this step, is placed with the other science, anywhere in its window.
+Where the request is in an observation group whose ``window_start`` is later than
+the request's own ``earliest_start`` or the start of its visit window, or the request
+has no earliest start of its own, the opening the planner reserves is the group's
+``window_start``, as in dispatch. A request in a consecutive group
+is placed as it is without the setting, and a request without the setting is placed
+by merit, which can put it after an observation of higher merit that covers its
+opening. The ``mip_only`` planner selects each observation in whole slots
+(``slot_seconds``) and then decodes it lengthened to the step on which the slew to
+the request has to start.
+
 Where dispatch may take a thruster dump before an observation
 (``thruster_dump.before_observation`` or ``before_every_slew``, see :doc:`momentum`),
 the time kept before the opening also covers one dump and the two steps on which the
@@ -2203,6 +2363,51 @@ through the same check. :class:`~conops.ditl.RollingHorizonDITL` starts each pla
 from the battery the committed activities, charges included, leave by the time the
 plan takes over. CP-SAT has the battery in its model (see `Optimizing plans with
 CP-SAT`_).
+
+The queue and sequential schedulers
+-----------------------------------
+
+:class:`~conops.schedulers.QueueScheduler` builds a plan by asking a target queue
+(:class:`~conops.targets.TargetQueue`) for one target after another without
+simulating the spacecraft, and :class:`~conops.schedulers.SequentialScheduler` takes
+the first target in list order that fits at each time. Neither can be selected in the
+``scheduler`` section of a configuration, so both are constructed directly.
+
+Both time each slew with the slew model the planners use
+(:class:`~conops.schedulers.context.SchedulingContext`), from the attitude of the
+previous entry and at the time the slew begins. The planned time is therefore the
+time of the slew that :class:`~conops.ditl.ditl.DITL` flies. It includes both legs of
+a ``SUN_LINE_TWO_LEG`` slew, the blend at the waypoint when
+``stop_at_slew_waypoint`` is False, a change of roll with no change of pointing, and
+the settle. The first slew of a ``SequentialScheduler`` plan is still a fixed 180 s,
+because that plan has no starting attitude, and a ``QueueScheduler`` plan starts from
+the attitude (0, 0, 0).
+
+Several of the queue's rules depend on what has been observed and when, which
+dispatch reports to the queue during a run. ``QueueScheduler`` keeps the same record
+while it builds the plan:
+
+* It subtracts the collection of each entry from the target's exposure. A target with
+  at least its minimum snapshot left is offered again, so a long request is planned as
+  several snapshots, and a request with ``observe_after`` is planned once the requests
+  it follows have used their exposure.
+* It gives the queue the end of the plan (``TargetQueue.plan_end``). The queue ends
+  each selection by then, cleanup included, so the exposure charged is the collection
+  that is in the plan, and it passes over a target whose minimum snapshot does not
+  fit before the end of the plan.
+* It reports the end of each entry's collection to the queue, so a request with
+  ``wait_after`` on a request or a category is held until the wait has passed. This
+  scheduler places no scheduled activities, so a wait after an activity never applies.
+* When the queue selects nothing, it moves to the next dispatch step and asks again
+  for as long as a target with exposure left can still be selected. A request whose
+  window opens later, or whose wait has not passed, is planned when it can be
+  selected.
+* A request with ``collect_at_opening`` is selected on the last step from which its
+  slew and setup end by the opening, and the ``collection_begin`` of its entry is the
+  opening. The queue counts its minimum snapshot from the opening, so the request is
+  passed over when less than the minimum is left between the opening and the end of
+  the plan. The observation before it ends when the slew from its own attitude to the
+  request has to begin (see `Timed requests in dispatch`_).
 
 Limitations
 -----------
@@ -2959,8 +3164,16 @@ request, or each visit of a request whose visits have windows, and each time a s
 at it could begin, the program has one binary variable for each length the stay may
 have. A stay may begin at the start of any slot, at the first step it can be reached
 in each stretch the target is visible for, and at the last step from which it still
-fits that stretch. The program maximizes the planner's value of the science selected.
-Its constraints are:
+fits that stretch. The lengths are all the request has left, one longest snapshot,
+and what is left over after whole longest snapshots. A stay that would outlast the
+stretch is offered at the whole slots the stretch still has and at the exact time it
+still has. A request that may be observed in parts is also offered, at the first
+start of a stretch, the exposure still missing once the stretches before it are
+filled, so that an observation cut by a reserved block can be completed after the
+block. Such a request is offered a shorter stay as well, which ends before the slot
+in which the slew to another request has to start for that request to meet its
+deadline. The program maximizes the planner's value of the science selected. Its
+constraints are:
 
 * one stay in a slot, where a stay takes the slots of its science and of the slew
   before it;
@@ -3065,6 +3278,18 @@ and is the figure for the plan itself, since the plan is what the exact rules
 place of the selection. The program holds each start to a slot and allows one slew
 time before each stay, so its optimum is that of the slotted problem; the shorter
 the slot, the closer that is to the real one.
+
+The program takes each stay to fill whole slots, so a selected stay can end before the
+target stops being visible or before the next slew has to start, and two stays of one
+target can overlap. ``MipOnlyScheduler`` therefore decodes each selection a second time
+with every stay lengthened to whichever comes first: the end of the stretch the target
+is visible for, the start of the slew to the next reserved block, or the start of the
+slew to the next stay of another target at the time the program gave that stay. Stays of
+one target that follow one another within one stretch are decoded as one stay. A
+lengthened stay collects no more than its request and the request's time budgets have
+left. The last stay of a request may also collect what the decoder could not place of
+the request's earlier stays. The decoded plan with the highest score is kept, so a
+lengthening that makes a later observation miss its window is not used.
 
 In a configuration it is ``kind: mip_only``, with ``mip_solver``, ``mip_gap``,
 ``slot_seconds``, ``slew_share``, ``downlink_weight``, ``solver_time_limit`` and

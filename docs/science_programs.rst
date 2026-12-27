@@ -171,8 +171,8 @@ minimum interval without fixing when they happen. Use visit windows when the tim
 themselves matter, and a category cadence when only the spacing does.
 
 A request that needs one visit and can take it in any one of its windows also sets
-``any_visit_window=True``. Dispatch then visits the target once and drops its other
-windows, and the planning schedulers refuse the request (see :doc:`planning`).
+``any_visit_window=True``. Dispatch and the planning schedulers then visit the
+target once and drop its other windows (see :doc:`planning`).
 
 Where the spacing matters but the first visit may be taken whenever it fits, give
 the target a :class:`~conops.targets.VisitSeries` in place of visit windows. The
@@ -311,10 +311,11 @@ observation IDs and gives them something in common:
 Where one request only has to come after another, with other science allowed between
 them, the later request lists the earlier one's observation ID in ``observe_after``.
 Dispatch then selects the later request only once the earlier one has used its
-exposure, and the planning schedulers refuse the request (see :doc:`planning`).
+exposure, and the planning schedulers place it after the observations that use that
+exposure (see :doc:`planning`).
 A request that must not come soon after a scheduled activity, another request or a
-category of requests gives the time to wait in ``wait_after``, which dispatch applies
-in the same way and the planning schedulers also refuse.
+category of requests gives the time to wait in ``wait_after``, which dispatch and
+the planning schedulers apply before the request is observed.
 
 Use a group for requests that only make sense together, such as the tiles of a
 mosaic or the targets of one redshift bin. Groups are stored in the program, not in

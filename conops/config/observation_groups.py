@@ -101,14 +101,14 @@ class ObservationGroup(ConfigModel):
     momentum_dumps_inside: bool = Field(
         default=True,
         description=(
-            "Whether a thruster dump that dispatch calls for at the momentum "
-            "planning level may be taken between the group's first observation "
-            "and its last. False is for a consecutive group only: a dump the "
-            "forecast calls for during the group is taken before the group's "
-            "first observation where the group then stays under the level, and "
-            "a dump called for once the group is under way waits for its last "
-            "observation to end. A dump at the wheels' capacity is taken where "
-            "it falls. A dispatch setting: a planned or rolling run refuses it"
+            "Whether a thruster dump called for at the momentum planning "
+            "level may be taken between the group's first observation and its "
+            "last. False is for a consecutive group only: a dump the forecast "
+            "calls for during the group is taken before the group's first "
+            "observation where the group then stays under the level, and a "
+            "dump called for once the group is under way waits for its last "
+            "observation to end. A dump that the wheels' capacity requires is "
+            "still taken inside the group"
         ),
     )
 
@@ -183,6 +183,18 @@ class ObservationGroup(ConfigModel):
         if self.window_deadline is None:
             return self.start_deadline
         return min(self.window_deadline, self.start_deadline)
+
+    def can_begin(self, opens: float, windows: Iterable[tuple[float, float]]) -> bool:
+        """Whether collection on the first member can still begin by the
+        start deadline, given the time it ``opens`` (the later of now and
+        its earliest start) and the ``windows`` it is visible in. True for
+        a group with no start deadline."""
+        if self.start_deadline is None:
+            return True
+        return any(
+            max(start, opens) <= self.start_deadline and max(start, opens) < end
+            for start, end in windows
+        )
 
 
 def group_start_wait(

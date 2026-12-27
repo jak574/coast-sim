@@ -14,7 +14,6 @@ from conops.config import (
     ObservationGroup,
     ObservationGroups,
     ObservationTiming,
-    SchedulerMode,
     StoredMomentumConfig,
     ThrusterDumpConfig,
 )
@@ -237,24 +236,6 @@ def test_a_snapshot_is_held_out_where_a_dump_inside_it_would_fire_too_late() -> 
     assert _norm(ditl).max() < CAPACITY
 
 
-@pytest.mark.parametrize("mode", [SchedulerMode.PLANNED, SchedulerMode.ROLLING])
-@pytest.mark.parametrize(
-    "setting", ["before_observation", "inside_interruptible", "before_every_slew"]
-)
-def test_a_planned_run_refuses_the_dispatch_settings(
-    mode: SchedulerMode, setting: str
-) -> None:
-    config = _config()
-    config.spacecraft_bus.attitude_control.stored_momentum = StoredMomentumConfig(
-        linear_buildup_rate_n_m=1e-4,
-        capacity_n_m_s=CAPACITY,
-        thruster_dump=ThrusterDumpConfig(**{setting: True}),
-    )
-    config.scheduler.mode = mode
-    with pytest.raises(ValueError, match="dispatch settings"):
-        create_ditl(config, [], BEGIN, END)
-
-
 def _group(members: list[int], **settings: bool) -> ObservationGroup:
     return ObservationGroup(
         name="campaign", members=members, consecutive=True, **settings
@@ -299,17 +280,6 @@ def test_a_dump_goes_before_a_group_that_takes_none_inside() -> None:
 def test_only_a_consecutive_group_can_refuse_dumps() -> None:
     with pytest.raises(ValueError, match="needs consecutive"):
         ObservationGroup(name="field", members=[1, 2], momentum_dumps_inside=False)
-
-
-@pytest.mark.parametrize("mode", [SchedulerMode.PLANNED, SchedulerMode.ROLLING])
-def test_a_planned_run_refuses_a_group_that_takes_no_dump(mode: SchedulerMode) -> None:
-    config = _config()
-    config.observation_groups = ObservationGroups(
-        groups=[_group([1, 2], momentum_dumps_inside=False)]
-    )
-    config.scheduler.mode = mode
-    with pytest.raises(ValueError, match="dispatch setting"):
-        create_ditl(config, [], BEGIN, END)
 
 
 def test_a_dump_goes_before_every_slew_to_a_new_target() -> None:

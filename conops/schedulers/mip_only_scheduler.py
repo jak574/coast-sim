@@ -4,8 +4,10 @@
 (:class:`~conops.schedulers.bound.TimeNetwork`), solves the time-indexed
 selection program over it
 (:class:`~conops.schedulers.mip_scheduler.SelectionProgram`) and decodes what
-the solver selected with the planner's exact placement rules. The decoded
-plan is the plan.
+the solver selected with the planner's exact placement rules: as the program
+timed it, and with each stay lengthened to the time its place allows
+(``SelectionProgram.lengthened``). The decoded plan that scores highest is
+the plan.
 
 A consecutive group with no window of its own is first given a start by a
 program of the horizon that holds the group as one run it may place from any
@@ -323,7 +325,7 @@ class MipOnlyScheduler(GroupChoices, LocalSearchScheduler):
         self._greedy_timeline = list(self.timeline)
         self.initial_score = self.start_score = 0.0
         self._kept_priority_plan = False
-        best = self._decoded_from_program()
+        best = self._decoded_in_order()
         if best is None:
             # Nothing selected: the fixed activities alone.
             self.score = 0.0
@@ -333,6 +335,79 @@ class MipOnlyScheduler(GroupChoices, LocalSearchScheduler):
         self.score = self._objective(best.final)
         self._set_unplaced(best.final.remaining)
         return self._finish(best.final.timeline)
+
+    def _decoded_in_order(self) -> _Decoded | None:
+        """The plan decoded from the program (see
+        :meth:`_decoded_from_program`), solved again without each request
+        that follows others (``Pointing.observe_after``) and that the
+        decoder left out. The program does not know the order: it can give
+        such a request time that the decoder then leaves empty, because the
+        requests it follows are not observed before it."""
+        requests = self._by_obsid
+        best = self._decoded_from_program()
+        while best is not None:
+            left_out = {
+                obsid
+                for obsid in self._follows
+                if obsid in self._by_obsid
+                and 0.0 < self._initial_remaining[obsid] <= best.final.remaining[obsid]
+            }
+            if not left_out:
+                break
+            self._by_obsid = {
+                obsid: request
+                for obsid, request in self._by_obsid.items()
+                if obsid not in left_out
+            }
+            best = self._decoded_from_program()
+        self._by_obsid = requests
+        return self._decoded_before_sources(best)
+
+    def _decoded_before_sources(self, best: _Decoded | None) -> _Decoded | None:
+        """``best``, or the plan decoded from its sequence with each request
+        that waits (``Pointing.wait_after``) and was left out moved before
+        the first snapshot of what it waits after, where that scores higher.
+        The program does not know the wait: it can order a request less than
+        its wait after another, where the decoder then leaves it out."""
+        if best is None:
+            return None
+        left_out = {
+            obsid
+            for obsid in self._waits
+            if obsid in self._by_obsid
+            and 0.0 < self._initial_remaining[obsid] <= best.final.remaining[obsid]
+        }
+        if not left_out:
+            return best
+        categories = self.config.observation_categories
+        sequence = list(best.sequence)
+        for obsid in sorted(left_out):
+            keys = {wait.key for wait in self._waits[obsid]}
+            first = next(
+                (
+                    k
+                    for k, snapshot in enumerate(sequence)
+                    if ("request", snapshot.obsid) in keys
+                    or ("category", categories.get_category(snapshot.obsid).name)
+                    in keys
+                ),
+                None,
+            )
+            if first is None:
+                continue
+            # Released from the times the program gave them after the source.
+            own = [
+                s.model_copy(update={"release": None})
+                for s in sequence[first:]
+                if s.obsid == obsid
+            ]
+            rest = [s for s in sequence[first:] if s.obsid != obsid]
+            sequence = [*sequence[:first], *own, *rest]
+        trial = self._decode(sequence)
+        if self._objective(trial.final) > self._objective(best.final):
+            self.decoded_scores.append(self._objective(trial.final))
+            return trial
+        return best
 
     def _decoded_from_program(self) -> _Decoded | None:
         """The best plan decoded from the program's selections; None where
@@ -372,6 +447,13 @@ class MipOnlyScheduler(GroupChoices, LocalSearchScheduler):
                 # Where the program put each stay, and packed from the start.
                 held = [(stay, stay.begins - stay.lead, stay.begins) for stay in stays]
                 candidates += [(stays, held), (stays, None)]
+                # The same stays, each as long as its place allows.
+                longer = program.lengthened(stays)
+                if longer != stays:
+                    held = [
+                        (stay, stay.begins - stay.lead, stay.begins) for stay in longer
+                    ]
+                    candidates += [(longer, held), (longer, None)]
                 if self.reorder_iterations:
                     shorter = program.reordered(stays, self.reorder_iterations)
                     if shorter != stays:
@@ -392,12 +474,36 @@ class MipOnlyScheduler(GroupChoices, LocalSearchScheduler):
                 for stay in stays
             ]
         best: _Decoded | None = None
+        kept: Sequence[Stay] = ()
         for order, placed in candidates:
             decoded = self._decode(_sequence(network, order, placed))
             score = self._objective(decoded.final)
             self.decoded_scores.append(score)
             if best is None or score > self._objective(best.final):
-                best = decoded
+                best, kept = decoded, order
+        return self._exchanged_for_sun_change(network, best, kept)
+
+    def _exchanged_for_sun_change(
+        self, network: TimeNetwork, best: _Decoded | None, order: Sequence[Stay]
+    ) -> _Decoded | None:
+        """``best``, or the plan decoded from its order with neighboring
+        stays exchanged where the decoder scores that higher.
+
+        The program does not know the price of a slew's Sun-vector change
+        (``sun_vector_change_weight``), which the decoder's score includes,
+        so with the weight set each pair of neighbors is tried the other
+        way round, once, from the first to the last.
+        """
+        if best is None or not self._sun_change_weight:
+            return best
+        order = list(order)
+        for n in range(len(order) - 1):
+            trial = [*order[:n], order[n + 1], order[n], *order[n + 2 :]]
+            decoded = self._decode(_sequence(network, trial, None))
+            score = self._objective(decoded.final)
+            if score > self._objective(best.final):
+                self.decoded_scores.append(score)
+                best, order = decoded, trial
         return best
 
 

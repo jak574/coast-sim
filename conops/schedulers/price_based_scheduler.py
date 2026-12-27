@@ -160,7 +160,7 @@ class PriceBasedScheduler(ConstrainedFirstScheduler):
         return (
             float(id(request) in self._chosen),
             self._paid.get(id(request), 0.0),
-            self._value(request, shares),
+            self._ranking_value(request, shares),
         )
 
     def _cadence_release(self, request: _Request) -> float | None:

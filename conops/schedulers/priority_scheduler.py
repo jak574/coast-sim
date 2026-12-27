@@ -12,14 +12,16 @@ from collections import defaultdict
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from datetime import datetime
 from enum import Enum, auto
+from functools import wraps
 from math import ceil, inf, nextafter
 from typing import NamedTuple
 
 from pydantic import BaseModel, ConfigDict, Field
 
 from ..common import ACSMode, ObsType, unixtime2date
+from ..common.ephemeris import sun_vector_change_deg
 from ..common.numerics import ROLL_TOLERANCE_DEG, TIME_TOLERANCE_S
-from ..common.vector import quaternion_attitude_delta
+from ..common.vector import angular_separation, quaternion_attitude_delta
 from ..config import MissionConfig
 from ..config.acs import scheduled_slew_time
 from ..config.activity_attitude import ActivityAttitude
@@ -28,7 +30,7 @@ from ..config.observation_groups import ObservationGroup, group_start_wait
 from ..config.observation_timing import ObservationTiming
 from ..config.solar_panel import SolarArrayDriveState
 from ..ditl.ditl_log import DITLLog
-from ..ditl.plan_validator import entry_obstype
+from ..ditl.plan_validator import PLAN_SCIENCE_OBSTYPES, entry_obstype
 from ..simulation.coverage import StationCoverage
 from ..simulation.passes import Pass
 from ..simulation.slew import Slew
@@ -38,21 +40,30 @@ from ..targets import (
     PlanEntry,
     Pointing,
     ScheduledActivity,
+    WaitAfter,
     assign_obsids,
 )
-from ..targets.activity import refuse_dispatch_only
 from ..targets.activity import (
     CHARGE_OBSID,
     DUMP_WAIT_OBSID,
     SAFE_HOLD_OBSID,
+    SLEW_DUMP_OBSID,
+    exclusion_starts,
+    exclusion_waits,
     uses_instrument,
+    with_repeats,
 )
 from ..targets.merit import MeritBreakdown, MeritModel
-from ..targets.plan_entry import is_rounding_remainder, snapshot_min_seconds
+from ..targets.plan_entry import (
+    ParallelActivity,
+    is_rounding_remainder,
+    snapshot_min_seconds,
+)
 from .allocator import AllocatedTime
 from .battery import MIN_CHARGE_SECONDS, Addition, Additions, Angles, BatteryLedger
 from .context import Attitude, SchedulingContext
 from .momentum import MomentumForecast, SpanCache
+from .parallel import Owner, collection_begin, parallel_stretches, stretch_data
 from .recorder import RecorderAmount, RecorderLedgers, combine_amounts
 
 """Obsid of the first planned charge; the rest follow."""
@@ -63,6 +74,9 @@ TrackingProfile = list[tuple[float, float, float]]
 _CHARGE_ENERGY_TOLERANCE_WH = 1e-9
 
 _MAX_DUMPS = 50
+_SAME_POINTING_DEG = 1e-3
+"""Two pointings within this many degrees are the same pointing, as in
+dispatch, where a category takes no thruster dump at its pointing."""
 """How many thruster dumps a plan reserves at most."""
 
 
@@ -205,6 +219,47 @@ class StartState(BaseModel):
     instrument_last_used: dict[str, float] = Field(default_factory=dict)
     """When each instrument last observed before ``time``, in Unix seconds,
     by name; an instrument that has not observed in the run is absent."""
+    last_ended: dict[tuple[str, str | int], float] = Field(default_factory=dict)
+    """When each activity, request and observation category last ended before
+    ``time``, in Unix seconds, keyed as :attr:`WaitAfter.key` is, for the
+    requests that wait after it (``Pointing.wait_after``); one that has not
+    ended in the run is absent."""
+    parallel_taken: dict[int, float] = Field(default_factory=dict)
+    """Seconds of each activity that is never held as a block
+    (``ScheduledActivity.parallel_only``) taken before ``time`` or in the
+    entries committed before it, by the activity's obsid."""
+    last_observed: Owner | None = None
+    """The request of the last observation flown or committed before
+    ``time``: its obsid, name and category, for the activities tied to the
+    slew that leaves an observation (``ScheduledActivity.during_slew``)."""
+    parallel_slews: tuple[tuple[float, float], ...] = ()
+    """When each slew flown or committed before ``time`` ends, and the change
+    of the Sun vector in the body frame over it, for the activities that
+    wait for the spacecraft to settle (``settled_seconds``)."""
+    last_slewed_to: int | None = None
+    """The obsid of the request the last observation slew flown or committed
+    before ``time`` went to, for the dump taken before a slew to another
+    request (``thruster_dump.before_every_slew``); None before the first."""
+    dumped_since_slew: bool = False
+    """Whether a thruster dump has ended, or is committed to end, since that
+    slew: the next slew then takes none."""
+    activities_placed: bool = False
+    """Whether the activities given with this state are already expanded
+    into their repeats and moved clear of their exclusions, as a rolling
+    run gives them (see :func:`~conops.targets.activity.with_repeats`)."""
+    exclusion_waits: dict[int, tuple[tuple[str, float], ...]] = Field(
+        default_factory=dict
+    )
+    """The time each request leaves after the activities that keep clear of
+    it, where the activities are placed (see
+    :func:`~conops.targets.activity.exclusion_waits`). A rolling run gives
+    it because its later plans no longer hold the activities that are done."""
+    repeat_from: dict[int, float] = Field(default_factory=dict)
+    """The earliest a part of each repeat may be taken beside an
+    observation, by the repeat's obsid, where the activities are placed."""
+    repeat_begin_by: dict[int, float] = Field(default_factory=dict)
+    """The latest the first part of each repeat may begin, by the repeat's
+    obsid, where the activities are placed."""
 
 
 class _Request(BaseModel):
@@ -315,6 +370,22 @@ class _Request(BaseModel):
     def timed(self) -> bool:
         """Whether the target's visits have windows of their own."""
         return bool(self.target.visit_windows)
+
+    @property
+    def one_visit(self) -> bool:
+        """Whether the target is visited once, in any one of its windows
+        (``any_visit_window``): the windows are then alternative placements
+        for the one visit."""
+        return getattr(self.target, "any_visit_window", False) is True
+
+    def visits_seconds(self, visited: bool = False) -> float:
+        """The science of the visits still to place: one for each window a
+        visit may go in, or one in all for a target visited in any one of
+        its windows, and none once that one is ``visited``."""
+        count = len(self.visit_candidates)
+        if self.one_visit:
+            count = 0 if visited else min(count, 1)
+        return float(self.target.per_visit_seconds) * count
 
     @property
     def earliest_start(self) -> float | None:
@@ -459,6 +530,64 @@ def _long_enough(collection_seconds: float, ss_min: float) -> bool:
     return collection_seconds > 0 and collection_seconds >= ss_min
 
 
+def _attaching_parallel(
+    schedule: Callable[["PriorityScheduler"], Plan],
+) -> Callable[["PriorityScheduler"], Plan]:
+    """``schedule`` followed, where it is the outermost call, by
+    :meth:`PriorityScheduler._attach_parallel_activities`."""
+
+    @wraps(schedule)
+    def attaching(self: "PriorityScheduler") -> Plan:
+        depth = self._schedule_depth
+        self._schedule_depth = depth + 1
+        try:
+            plan = schedule(self)
+            if depth:
+                return plan
+            plan = self._attach_parallel_activities(plan)
+            beside = self._parallel_beside
+            if not beside:
+                return plan
+            # Stretches took part of a block. Build the plan again with the
+            # block shortened by that part, so that science is planned in
+            # the time the block no longer holds.
+            whole = self.activities
+            self._parallel_prior = {
+                a.obsid: (a, beside[a.obsid]) for a in whole if a.obsid in beside
+            }
+            self.activities = [
+                a
+                if a.obsid not in beside
+                else a.model_copy(
+                    update={
+                        "duration_seconds": a.duration_seconds - beside[a.obsid],
+                        "data_gb": a.data_gb
+                        * (1.0 - beside[a.obsid] / a.duration_seconds),
+                    }
+                )
+                for a in whole
+                if a.obsid not in beside
+                or beside[a.obsid] < a.duration_seconds - TIME_TOLERANCE_S
+            ]
+            try:
+                again = self._attach_parallel_activities(schedule(self))
+                met = self._parallel_prior_met
+            except ActivitySchedulingError:
+                met = False
+            finally:
+                self.activities = whole
+                self._parallel_prior = {}
+            if met:
+                return again
+            # The plan built around the shortened block has less room for
+            # the stretches, so keep the whole block and shorten its entry.
+            return self._attach_parallel_activities(schedule(self))
+        finally:
+            self._schedule_depth = depth
+
+    return attaching
+
+
 class PriorityScheduler:
     """Build a plan by placing requests in priority order at their earliest fit.
 
@@ -559,6 +688,17 @@ class PriorityScheduler:
 
     scheduler_name = "priority"
     """Recorded in the plan's metadata."""
+    _schedule_depth = 0
+    """How many ``schedule`` calls of this scheduler are under way."""
+    _parallel_beside: dict[int | None, float] = {}
+    """Seconds the stretches of the last plan take of each activity that
+    has a block, by the activity's obsid."""
+    _parallel_prior: dict[int | None, tuple[ScheduledActivity, float]] = {}
+    """While the plan is built again around shortened blocks: each activity
+    whose block was shortened, as given, and the seconds its stretches took
+    in the plan before, which this plan has to take again."""
+    _parallel_prior_met = True
+    """Whether the plan built around shortened blocks took those seconds."""
 
     def __init__(
         self,
@@ -589,41 +729,33 @@ class PriorityScheduler:
         activities: Sequence[ScheduledActivity] = (),
         start_momentum_eci_n_m_s: Sequence[float] | None = None,
     ) -> None:
-        refuse_dispatch_only(activities)
         # Revalidate reused configurations before building an ephemeris.
         config.recorder_views(refresh=True)
         self.config = config
-        if any(
-            category.antenna_repoints == "pauses"
-            for category in config.observation_categories.categories
-        ):
-            raise ValueError(
-                "antenna_repoints 'pauses' is not planned: the planners do not "
-                "place the pauses in an observation. Run the configuration in "
-                "dispatch mode, or set the category to 'allowed', 'reported' "
-                "or 'forbidden'"
-            )
         self.targets = list(targets)
-        for target in self.targets:
-            if getattr(target, "any_visit_window", False) is True:
-                raise ValueError(
-                    f"target {target.obsid} is visited in any one of its visit "
-                    "windows (any_visit_window), which the planning schedulers "
-                    "do not support; use dispatch"
-                )
         self._targets_by_obsid: dict[int, Pointing] = {
             int(target.obsid): target for target in self.targets
         }
         """The targets by obsid (see :meth:`_target_of`)."""
         self.activities = assign_obsids(activities)
-        """Fixed-time activities to reserve, in time order."""
-        for activity in self.activities:
-            if activity.parallel_only:
-                raise ValueError(
-                    f"activity {activity.name!r} is parallel_only: it is taken "
-                    "beside observations while a run executes, by dispatch or "
-                    "a rolling run, and a plan cannot reserve it"
-                )
+        """Fixed-time activities to reserve, in time order: each repeat of
+        a repeating activity is one of them."""
+        self._repeat_from: dict[int, float] = {}
+        """The earliest a part of each repeat may be taken beside an
+        observation, by obsid."""
+        self._repeat_begin_by: dict[int, float] = {}
+        """The latest the first part of each repeat may begin, by obsid."""
+        if start_state is not None and start_state.activities_placed:
+            self._repeat_from = dict(start_state.repeat_from)
+            self._repeat_begin_by = dict(start_state.repeat_begin_by)
+        else:
+            self.activities, self._repeat_from, self._repeat_begin_by = with_repeats(
+                self.activities,
+                run_begin=(simulation_start or begin).timestamp(),
+                run_end=(simulation_end or end).timestamp(),
+                clear=self._clear_of_requests,
+            )
+        self._check_parallel_modes()
         self.dumps: list[ScheduledActivity] = []
         self.skipped_activities: list[ScheduledActivity] = []
         """Activities the plan does not reserve, the instrument each serves
@@ -638,14 +770,30 @@ class PriorityScheduler:
         it (see :meth:`_park_before_dump`)."""
         """The thruster dumps this scheduler has reserved where its momentum
         forecast reached the level, in time order."""
+        self._firing_away: dict[float, Attitude] = {}
+        """Where a dump called for at the time given fires, in place of the
+        attitude held then, which is a pointing that takes no dump (see
+        :meth:`_dump_away_from_quiet`)."""
+        self._fired_at_quiet: set[float] = set()
+        """When the dumps begin that stay at a pointing that takes no dump,
+        no other place keeping the wheels within their capacity."""
         self._dump_floors: dict[int, float] = {}
         """The earliest each dump the planner called for may be reserved, by
         obsid, once an earlier reservation of it could not be placed (see
         :meth:`_postpone_dump`)."""
+        self._slew_dump_memo: dict[tuple[float, Attitude], _Block | None] = {}
+        """The dump taken before a slew to another request, by when the
+        entry before it ends and the attitude it leaves (see
+        :meth:`_slew_dump`)."""
         self._momentum_rejected: set[int] = set()
         self._placing_groups = False
         """Whether the requests being placed are those of consecutive
         observation groups, which are placed before the others."""
+        self._placing_openings = False
+        """Whether the pass being built places the requests that collect at
+        their opening (see :meth:`_place_at_openings`)."""
+        self._opening_visits: dict[int, set[int]] = {}
+        """The visit windows that pass placed a visit in, by obsid."""
         """Targets whose visit stores more than the wheels' capacity from
         empty, or whose slew asks more of them at the slowest configured
         rate: not planned."""
@@ -694,6 +842,10 @@ class PriorityScheduler:
         ) = None
         """The battery peaks of the energy last asked about, with the ledger
         that gave them (see :meth:`_energy_peaks`)."""
+        self._flown: list[_Block] = []
+        """The blocks the entries of the last finished plan were written
+        from (see :meth:`_finish`): the timeline's, with the dumps taken
+        before slews and the observations written with a direct slew."""
         self.start_momentum_eci_n_m_s = (
             tuple(float(v) for v in start_momentum_eci_n_m_s)
             if start_momentum_eci_n_m_s is not None
@@ -702,19 +854,29 @@ class PriorityScheduler:
         """The stored momentum in inertial coordinates when the horizon
         starts; the configured initial momentum if None."""
         self.held = frozenset(int(obsid) for obsid in held)
+        self._follows: dict[int, tuple[int, ...]] = {}
+        """The requests each request follows (``Pointing.observe_after``), by
+        obsid (see :meth:`_rule_release`)."""
+        self._waits: dict[int, tuple[WaitAfter, ...]] = {}
+        """The waits of each request (``Pointing.wait_after``), by obsid."""
+        self._waiters: dict[tuple[str, str | int], list[tuple[int, float]]] = {}
+        """The requests that wait after each activity, request and category,
+        with the seconds each waits."""
         for target in self.targets:
-            if getattr(target, "observe_after", None):
-                raise ValueError(
-                    f"target {target.obsid} follows other requests "
-                    "(observe_after), which the planning schedulers do not "
-                    "support; use dispatch"
-                )
-            if getattr(target, "wait_after", None):
-                raise ValueError(
-                    f"target {target.obsid} waits after something else "
-                    "(wait_after), which the planning schedulers do not "
-                    "support; use dispatch"
-                )
+            after = getattr(target, "observe_after", None)
+            waits = getattr(target, "wait_after", None)
+            # A test double's target follows nothing and waits for nothing.
+            if isinstance(after, list) and after:
+                self._follows[int(target.obsid)] = tuple(int(o) for o in after)
+            if isinstance(waits, list) and waits:
+                self._waits[int(target.obsid)] = tuple(waits)
+                for wait in waits:
+                    self._waiters.setdefault(wait.key, []).append(
+                        (int(target.obsid), float(wait.seconds))
+                    )
+        self._rule_timeline: Sequence[_Block] | None = None
+        """The timeline a placement is being tried on where that is not
+        :attr:`timeline`: a decoder's (see :meth:`_rule_release`)."""
         self.start_drive_state = start_drive_state
         """Where the solar-array drive is when the horizon starts; its
         configured initial state if None."""
@@ -733,6 +895,7 @@ class PriorityScheduler:
         """Link coverage for passes without spacecraft tracking, where the
         caller has it; built from the configuration otherwise."""
         self.start_state = start_state
+        self._wait_clear_of_activities()
         self.reserved_seconds = dict(reserved_seconds or {})
         self.reserved_visits = dict(reserved_visits or {})
         self.reserved_visit_windows = (
@@ -793,6 +956,16 @@ class PriorityScheduler:
 
     # ── Public API ────────────────────────────────────────────────────────
 
+    def __init_subclass__(cls, **kwargs: object) -> None:
+        # Each planner ends its own ``schedule`` differently, some changing
+        # the plan after ``_finish``, so the stretches of the parallel
+        # activities are attached where the outermost ``schedule`` returns.
+        super().__init_subclass__(**kwargs)
+        own = cls.__dict__.get("schedule")
+        if own is not None:
+            cls.schedule = _attaching_parallel(own)  # type: ignore[method-assign]
+
+    @_attaching_parallel
     def schedule(self) -> Plan:
         """Build and return the plan, within the wheels' momentum where the
         configuration tracks it (see :meth:`_plan_within_momentum`)."""
@@ -889,6 +1062,9 @@ class PriorityScheduler:
         self._momentum_cache: SpanCache = {}
         self._momentum_seed = None
         self._dump_floors = {}
+        self._firing_away = {}
+        self._fired_at_quiet = set()
+        self._slew_dump_memo = {}
         build = self._postponing_dumps(build)
         plan = build()
         forecast = self._momentum
@@ -952,6 +1128,12 @@ class PriorityScheduler:
                         self._momentum_seed = plan
                         plan = build()
                         continue
+            moved = self._move_dump_from_quiet(capacity)
+            if moved is not None:
+                self._keep_before(moved)
+                self._momentum_seed = plan
+                plan = build()
+                continue
             if level is None:
                 self._log_forecast_past_capacity()
                 return plan
@@ -965,7 +1147,9 @@ class PriorityScheduler:
                 crossing = self._next_momentum_crossing(level, waiting=True)
                 if crossing is None:
                     break
-                placement = self._dump_placement(crossing, capacity)
+                placement = self._dump_away_from_quiet(
+                    self._dump_placement(crossing, capacity), capacity
+                )
                 if placement is None:
                     # The visit the crossing falls in is left out: the plan
                     # before it stands, and what followed it is placed again.
@@ -1025,10 +1209,11 @@ class PriorityScheduler:
         horizon, and the dump is left to the next plan."""
         dump = self.config.spacecraft_bus.attitude_control.stored_momentum.thruster_dump
         assert dump is not None
+        away = self._firing_away.get(begin)
         begin = max(begin, self._dump_floors.get(obsid, begin))
         if begin + dump.duration_seconds > self.ctx.uend:
             return None
-        fixed = dump.attitude.fixed_pointing
+        fixed = away or dump.attitude.fixed_pointing
         if fixed is not None:
             before = [b for b in self.timeline if b.end <= begin]
             pred = before[-1] if before else self._origin
@@ -1049,13 +1234,18 @@ class PriorityScheduler:
             if firing is None:
                 return None
             begin = firing
+        attitude = dump.attitude
+        if away is not None:
+            attitude = ActivityAttitude(
+                kind="fixed", ra_deg=away[0], dec_deg=away[1], roll_deg=away[2]
+            )
         return ScheduledActivity(
             name="Desaturation",
             begin=begin,
             duration_seconds=dump.duration_seconds,
             desaturation=True,
             obsid=obsid,
-            attitude=dump.attitude,
+            attitude=attitude,
         )
 
     def _park_tail(self) -> bool:
@@ -1202,6 +1392,18 @@ class PriorityScheduler:
         self.dumps = self.dumps[:index]
         self._dump_waits.pop(dump.obsid, None)
         self._dump_floors[dump.obsid] = dump.begin + self._longest_slew_steps()
+        away = dump.attitude.fixed_pointing
+        configured = (
+            self.config.spacecraft_bus.attitude_control.stored_momentum.thruster_dump
+        )
+        if (
+            away is not None
+            and configured is not None
+            and configured.attitude.fixed_pointing is None
+        ):
+            # Tried later, the dump fires at the attitude it was given away
+            # from a pointing that takes no dump.
+            self._firing_away[dump.begin] = away
         later = self._dump_activity(dump.begin, dump.obsid)
         if later is None:
             self._dump_floors[dump.obsid] = self.ctx.uend
@@ -1227,8 +1429,408 @@ class PriorityScheduler:
         its firing attitude."""
         reserved = {dump.obsid for dump in self.dumps}
         waits = [wait for obsid, wait in self._dump_waits.items() if obsid in reserved]
-        held = [a for a in self.activities if a.obsid not in self._skipped_activity_ids]
+        held = [
+            a
+            for a in self.activities
+            if a.obsid not in self._skipped_activity_ids
+            and not a.parallel_only
+            and a.during_slew is None
+        ]
         return [*held, *self.dumps, *waits]
+
+    def _category_name(self, target: object) -> str:
+        """The name of the observation category of ``target``."""
+        categories = self.config.observation_categories
+        return str(categories.get_category(int(getattr(target, "obsid"))).name)
+
+    def _clear_of_requests(self, activity: ScheduledActivity) -> ScheduledActivity:
+        """``activity`` with its start moved clear of the request starts its
+        exclusions name (``ScheduledActivity.exclusions``), as dispatch
+        moves it: the starts are the ``earliest_start`` of the requests. An
+        activity that is never a block has no start to move."""
+        if not activity.exclusions or activity.parallel_only:
+            return activity
+        return activity.clear_of(
+            exclusion_starts(activity, self.targets, self._category_name)
+        )
+
+    def _wait_clear_of_activities(self) -> None:
+        """Make each request that an activity keeps clear of
+        (``ActivityExclusion.before_seconds``) wait that long after the
+        activity, as a request with ``Pointing.wait_after`` does. A plan
+        knows when each observation begins, so no observation of such a
+        request begins to collect within that time after a block of the
+        activity, whether or not the request has an ``earliest_start``."""
+        state = self.start_state
+        waits = (
+            state.exclusion_waits
+            if state is not None and state.activities_placed
+            else exclusion_waits(self.activities, self.targets, self._category_name)
+        )
+        for obsid, after in waits.items():
+            for name, seconds in after:
+                self._waits[obsid] = (
+                    *self._waits.get(obsid, ()),
+                    WaitAfter(activity=name, seconds=seconds),
+                )
+                self._waiters.setdefault(("activity", name), []).append(
+                    (obsid, seconds)
+                )
+
+    def _stretch_limit(
+        self, entries: Sequence[PlanEntry]
+    ) -> Callable[[ScheduledActivity, PlanEntry, float, float], float]:
+        """How far a stretch of a parallel activity may run beside one of
+        the plan's ``entries``, for
+        :func:`~conops.schedulers.parallel.parallel_stretches`: a function
+        of the activity, the host entry and the time the stretch would run
+        from and to, that gives its start where no part may be taken.
+
+        An activity with exclusions (``ScheduledActivity.exclusions``) is
+        not taken beside an observation of a request it is kept from being
+        taken inside, and no simulation step of it falls in the time it
+        keeps clear before the start of a request: the request's
+        ``earliest_start``, as in dispatch, and the time each observation
+        of the request in the plan begins to collect.
+
+        A request that waits after an activity (``Pointing.wait_after``)
+        was placed from the ends the plan had then, before its stretches
+        were derived. So no stretch of the activity is taken beside an
+        observation of such a request, as in dispatch, and none ends
+        within the wait before such an observation begins to collect."""
+        step = float(self.ctx.step_size)
+        waiting: dict[str, dict[int, float]] = {}
+        for target in self.targets:
+            waits = getattr(target, "wait_after", None)
+            # A test double's target waits for nothing.
+            for wait in waits if isinstance(waits, list) else ():
+                if wait.activity is not None:
+                    seconds = waiting.setdefault(wait.activity, {})
+                    obsid = int(target.obsid)
+                    seconds[obsid] = max(seconds.get(obsid, 0.0), float(wait.seconds))
+        observed = [
+            (collection_begin(entry), self._owner_of(entry))
+            for entry in entries
+            if entry_obstype(entry) in PLAN_SCIENCE_OBSTYPES
+        ]
+        zones: dict[int, list[tuple[float, float]]] = {}
+
+        def zones_of(activity: ScheduledActivity) -> list[tuple[float, float]]:
+            assert activity.obsid is not None
+            if activity.obsid not in zones:
+                zones[activity.obsid] = sorted(
+                    [
+                        *exclusion_starts(activity, self.targets, self._category_name),
+                        *(
+                            (begins, exclusion.before_seconds)
+                            for begins, owner in observed
+                            for exclusion in activity.exclusions
+                            if exclusion.before_seconds
+                            and exclusion.applies_to(owner[1], owner[2])
+                        ),
+                        *(
+                            (begins, waits[owner[0]])
+                            for waits in (waiting.get(activity.name, {}),)
+                            for begins, owner in observed
+                            if owner[0] in waits
+                        ),
+                    ]
+                )
+            return zones[activity.obsid]
+
+        def limit(
+            activity: ScheduledActivity, entry: PlanEntry, at: float, until: float
+        ) -> float:
+            if entry_obstype(entry) in PLAN_SCIENCE_OBSTYPES:
+                obsid, name, category = self._owner_of(entry)
+                if obsid in waiting.get(activity.name, {}) or any(
+                    exclusion.inside and exclusion.applies_to(name, category)
+                    for exclusion in activity.exclusions
+                ):
+                    return at
+            for start, before in zones_of(activity):
+                if start - before < until and at < start:
+                    # Whole steps that end before the time kept clear.
+                    until = at + max(0.0, (start - before - at) // step) * step
+            return until
+
+        return limit
+
+    def _within_resources(
+        self,
+        entries: Sequence[PlanEntry],
+        limit: Callable[[ScheduledActivity, PlanEntry, float, float], float],
+    ) -> Callable[[ScheduledActivity, PlanEntry, float, float], float]:
+        """``limit`` (see :meth:`_stretch_limit`), followed by a check of
+        how far the recorder and the battery let a stretch run beside one
+        of the finished plan's ``entries``.
+
+        The plan was checked against the recorder's planning limit and the
+        battery's planning level before its stretches were derived. A
+        stretch stores its data step by step while it is taken, and its
+        instrument draws the power of the activity's mode instead of the
+        mode it would otherwise be in. Each stretch is therefore added to
+        the plan's recorder ledger at the steps it stores data on, and to
+        the plan's battery forecast, and is cut to the whole steps for
+        which the recorder stays below its limit and the battery above its
+        level. A stretch whose first step does not fit is not taken. Data
+        that a stretch takes from a block in the plan is subtracted from
+        the block, and each stretch accepted is counted when the later ones
+        are checked.
+
+        The battery forecast is made from the blocks the plan's entries
+        were written from (see :meth:`_finish`), which include the dumps
+        taken before slews and the observations written with a direct slew.
+        Where that forecast already goes below the level, no stretch that
+        draws more power is taken from that time on, and none is taken
+        earlier that would make the forecast reach the level sooner. Where
+        ``entries`` are not the entries of those blocks, there is no
+        forecast of them, and no stretch that draws more power is taken.
+        """
+        step = float(self.ctx.step_size)
+        recorder = self._recorder_ledger(
+            [e for e in entries if entry_obstype(e) == ObsType.GSP]
+        )
+        volumes = recorder.initial_volumes(entries)
+        blocks: dict[int, PlanEntry] = {}
+        for entry in entries:
+            if (
+                entry_obstype(entry) == ObsType.ACTIVITY
+                and not entry.desaturation
+                and entry.obsid not in self._parallel_prior
+            ):
+                blocks.setdefault(int(entry.obsid), entry)
+        battery = self._battery
+        own = {id(e) for block in self._flown for e in (block.steps or [block.entry])}
+        energy = (
+            self._timeline_energy(self._flown)
+            if battery.active and own == {id(e) for e in entries}
+            else None
+        )
+        over = battery.first_over_limit(energy) if energy is not None else None
+        drawn: dict[float, float] = {}
+
+        def data(
+            activity: ScheduledActivity, at: float, until: float
+        ) -> list[tuple[int, RecorderAmount]]:
+            seconds = until - at
+            stretch = ParallelActivity(
+                name=activity.name,
+                obsid=activity.obsid,
+                begin=at,
+                end=until,
+                instrument_modes=activity.parallel_mode,
+                data_gb=float(activity.data_gb)
+                * seconds
+                / float(activity.duration_seconds),
+            )
+            additions = [
+                addition
+                for piece in stretch_data(stretch, at, until, step, self.config)
+                for addition in recorder.activity_additions(piece)
+            ]
+            block = blocks.get(int(activity.obsid or 0))
+            if block is not None and activity.during_slew is None:
+                moved = block.model_copy(update={"fixed_data_gb": stretch.data_gb})
+                additions.extend(
+                    (segment, combine_amounts(0.0, amount, -1.0))
+                    for segment, amount in recorder.activity_additions(moved)
+                )
+            return additions
+
+        def fits(
+            additions: list[tuple[int, RecorderAmount]], more: dict[float, float]
+        ) -> bool:
+            if additions and not recorder.fits_all(volumes, additions):
+                return False
+            raised = [utime for utime, wh in more.items() if wh > 0.0]
+            if not raised:
+                return True
+            if energy is None:
+                return False
+            # Nothing more is drawn from the time the plan's own forecast
+            # goes below the level, and that time does not come earlier.
+            if over is not None and max(raised) >= over:
+                return False
+            return battery.first_over_limit(energy, {**drawn, **more}) == over
+
+        def within(
+            activity: ScheduledActivity, entry: PlanEntry, at: float, until: float
+        ) -> float:
+            nonlocal volumes
+            until = limit(activity, entry, at, until)
+            if until <= at:
+                return until
+            stores = recorder.active and activity.data_gb > 0.0
+
+            def trial(
+                end: float,
+            ) -> tuple[list[tuple[int, RecorderAmount]], dict[float, float]]:
+                return (
+                    data(activity, at, end) if stores else [],
+                    battery.beside_draw(entry, activity.parallel_mode, at, end)
+                    if battery.active
+                    else {},
+                )
+
+            additions, more = trial(until)
+            if not fits(additions, more):
+                if not fits(*trial(min(until, at + step))):
+                    return at
+                # The most whole steps that fit, fewer than the stretch has.
+                low, high = 1, ceil((until - at) / step - 1e-9) - 1
+                while low < high:
+                    middle = (low + high + 1) // 2
+                    if fits(*trial(at + middle * step)):
+                        low = middle
+                    else:
+                        high = middle - 1
+                until = at + low * step
+                additions, more = trial(until)
+            volumes = recorder.add_all(volumes, additions)
+            drawn.update(more)
+            return until
+
+        return within
+
+    def _check_parallel_modes(self) -> None:
+        """Raise unless each parallel activity puts its instrument in one of
+        that instrument's internal modes, as dispatch requires."""
+        for activity in self.activities:
+            name = activity.for_instrument
+            if not activity.parallel or name is None:
+                continue
+            instrument = next(
+                (i for i in self.config.payload.instruments if i.name == name), None
+            )
+            own = (
+                instrument.mode(activity.instrument_modes[name])
+                if instrument is not None
+                else None
+            )
+            if own is None or not own.internal:
+                raise ValueError(
+                    f"parallel activity {activity.name!r} needs "
+                    f"{activity.instrument_modes[name]!r} to be an internal mode "
+                    f"of {name!r} (InstrumentMode.internal)"
+                )
+
+    def _owner_of(self, entry: PlanEntry) -> Owner:
+        """The request an observation entry belongs to: its obsid, the
+        request's name and its category's. A step of a sequence visit
+        belongs to the visit's request."""
+        obsid = int(entry.obsid)
+        target = self._targets_by_obsid.get(obsid)
+        return (
+            obsid,
+            str(entry.name if target is None else target.name),
+            self.config.observation_categories.get_category(obsid).name,
+        )
+
+    def _attach_parallel_activities(self, plan: Plan) -> Plan:
+        """Write on the entries of the finished ``plan`` the stretches of
+        the parallel activities they have room for (see
+        :func:`~conops.schedulers.parallel.parallel_stretches`), and shorten
+        the block of each activity by what its stretches take: a block
+        taken whole in stretches is left out.
+
+        The stretches follow from the final timings of the entries, so this
+        runs once the plan is finished and nothing moves any more. Science
+        is not shortened and no block is added for a stretch."""
+        prior = self._parallel_prior
+        self._parallel_beside = {}
+        self._parallel_prior_met = True
+        # What the stretches of the plan before took of a shortened block is
+        # taken again as an activity of that length, up to where the block
+        # begins, or would have begun where it is taken whole.
+        wanted = [
+            *(a for a in self.activities if a.parallel and a.obsid not in prior),
+            *(
+                a.model_copy(
+                    update={
+                        "duration_seconds": beside,
+                        "data_gb": a.data_gb * beside / a.duration_seconds,
+                    }
+                )
+                for a, beside in prior.values()
+            ),
+        ]
+        if not wanted:
+            return plan
+        entries = sorted(plan.entries, key=lambda e: float(e.begin))
+        state = self.start_state
+        found = parallel_stretches(
+            entries,
+            [a for a in wanted if a.obsid not in self._skipped_activity_ids],
+            payload=self.config.payload,
+            ceil_step=self.ctx.ceil_step,
+            step_size=float(self.ctx.step_size),
+            run_begin=self.ctx.simulation_start.timestamp(),
+            owner_of=self._owner_of,
+            taken=state.parallel_taken if state is not None else None,
+            slews=state.parallel_slews if state is not None else (),
+            last_owner=state.last_observed if state is not None else None,
+            repeat_from=self._repeat_from,
+            begin_by=self._repeat_begin_by,
+            kept_from=self._within_resources(entries, self._stretch_limit(entries)),
+            block_begins={
+                int(a.obsid): a.latest_start
+                for a, _ in prior.values()
+                if a.obsid is not None
+            },
+        )
+        self._parallel_prior_met = all(
+            found.taken.get(int(a.obsid or 0), 0.0) >= beside - TIME_TOLERANCE_S
+            for a, beside in prior.values()
+        )
+        by_obsid = {a.obsid: a for a in wanted}
+        kept: list[PlanEntry] = []
+        held_again = {
+            int(e.obsid) for e in entries if entry_obstype(e) == ObsType.ACTIVITY
+        } & {int(obsid or 0) for obsid in prior}
+        for index, entry in enumerate(entries):
+            if entry_obstype(entry) != ObsType.ACTIVITY or entry.desaturation:
+                # A stretch that ends what a shortened block leaves to be
+                # taken in parallel does not complete the activity.
+                entry.parallel_activities = [
+                    stretch.model_copy(update={"completes": False})
+                    if stretch.obsid in held_again
+                    else stretch
+                    for stretch in found.stretches.get(index, [])
+                ]
+            activity = by_obsid.get(int(entry.obsid))
+            beside = found.taken.get(int(entry.obsid), 0.0)
+            if (
+                entry_obstype(entry) != ObsType.ACTIVITY
+                or activity is None
+                or beside <= 0.0
+                or entry.obsid in prior
+            ):
+                kept.append(entry)
+                continue
+            whole = float(activity.duration_seconds)
+            self._parallel_beside[activity.obsid] = min(beside, whole)
+            if beside >= whole - TIME_TOLERANCE_S:
+                continue
+            held = (
+                float(entry.begin)
+                if entry.activity_hold_begin is None
+                else float(entry.activity_hold_begin)
+            )
+            kept.append(
+                entry.model_copy(
+                    update={
+                        "end": min(float(entry.end), held + whole - beside),
+                        "activity_hold_end": held + whole - beside,
+                        "exptime": whole - beside,
+                        "ss_max": whole - beside,
+                        "fixed_data_gb": float(activity.data_gb)
+                        * (1.0 - beside / whole),
+                    }
+                )
+            )
+        plan.entries = kept
+        return plan
 
     def _skip_unused_activities(self) -> bool:
         """Skip each activity that falls inside a consecutive group which
@@ -1598,6 +2200,11 @@ class PriorityScheduler:
         assert self._momentum is not None
         dump = self.config.spacecraft_bus.attitude_control.stored_momentum.thruster_dump
         assert dump is not None
+        run = self._run_without_dumps(crossing)
+        if run is not None:
+            around = self._dump_around_run(*run, capacity)
+            if around is not None:
+                return around
         block = next(
             (
                 b
@@ -1616,6 +2223,19 @@ class PriorityScheduler:
         )
         # The wheels go on filling through the dump: it must end within the capacity.
         after = self.ctx.ceil_step(float(block.end))
+        if (
+            run is None
+            and dump.before_observation
+            and self._under_level_after_dump(block)
+        ):
+            return (
+                self.ctx.floor_step(float(block.entry.begin)),
+                f"before observation {obsid}, which would reach the planning level",
+            )
+        if run is None and dump.inside_interruptible:
+            inside = self._dump_inside(block, crossing, at_capacity)
+            if inside is not None:
+                return inside
         if at_capacity is None or at_capacity > after + dump.duration_seconds:
             return after, f"after observation {obsid}"
         assert capacity is not None
@@ -1638,6 +2258,489 @@ class PriorityScheduler:
             self.ctx.ceil_step(crossing),
             f"inside observation {obsid}, which stores more than the capacity",
         )
+
+    def _run_without_dumps(
+        self, time: float
+    ) -> tuple[ObservationGroup, list[_Block]] | None:
+        """The consecutive group that takes no dump between its first
+        observation and its last (``ObservationGroup.momentum_dumps_inside``)
+        and is under way on the timeline at ``time``, with its members'
+        blocks in time order; None where there is none.
+
+        A group is under way from the start of its first block to the end
+        of its last. One that collected science before this plan, as a
+        rolling run's replan finds a group it cut through, is under way
+        from the plan's start."""
+        for group in self.config.observation_groups.consecutive:
+            if group.momentum_dumps_inside:
+                continue
+            members = set(group.members)
+            blocks = sorted(
+                (
+                    block
+                    for block in self.timeline
+                    if not block.is_fixed and int(block.entry.obsid) in members
+                ),
+                key=lambda block: float(block.entry.begin),
+            )
+            if not blocks:
+                continue
+            begin = (
+                self.ctx.ustart
+                if self._begun_before_horizon(group)
+                else float(blocks[0].entry.begin)
+            )
+            if begin <= time < float(blocks[-1].end):
+                return group, blocks
+        return None
+
+    def _dump_around_run(
+        self, group: ObservationGroup, blocks: Sequence[_Block], capacity: float | None
+    ) -> tuple[float, str] | None:
+        """Where the dump goes for a crossing of the planning level inside
+        the run of a group that takes no dump inside; None where the
+        capacity leaves it to the rules for any observation.
+
+        The forecast along the timeline covers the members the group still
+        has to observe, with the slews and waits between them. Where the
+        group has not begun, and the forecast with the wheels unloaded
+        where its first block begins stays under the planning level until
+        the group's last block has ended, the dump goes before the first
+        block. Otherwise the dump waits for the last block to end, as long
+        as the capacity is not reached before the dump would end there.
+
+        Where the capacity would be reached by then, a dump before the
+        first block is taken if the group then stays within the capacity.
+        If it does not, or the group has begun, the dump goes between two
+        members: before the member in which the capacity would be reached,
+        or after the last member that ends before it is reached."""
+        forecast = self._momentum
+        dump = self.config.spacecraft_bus.attitude_control.stored_momentum.thruster_dump
+        assert forecast is not None and dump is not None
+        level = forecast.level_n_m_s
+        assert level is not None
+        first, last = blocks[0], blocks[-1]
+        begin = self.ctx.floor_step(float(first.entry.begin))
+        after = self.ctx.ceil_step(float(last.end))
+        clear_by = after + dump.duration_seconds
+        name = repr(group.name)
+        may_precede = not self._begun_before_horizon(
+            group
+        ) and not self._unloaded_before(first)
+
+        def reached(limit: float, *, demand: bool = False) -> float | None:
+            # When the group reaches ``limit`` with a dump before its first block.
+            return forecast.first_crossing(
+                self.timeline,
+                limit,
+                after=begin,
+                reset_at=[*self._forecast_resets, begin],
+                demand=demand,
+            )
+
+        if may_precede:
+            at_level = reached(level)
+            if at_level is None or at_level > clear_by:
+                return begin, f"before group {name}, which takes no dump inside"
+        at_capacity = (
+            self._next_momentum_crossing(capacity, demand=True)
+            if capacity is not None
+            else None
+        )
+        if at_capacity is None or at_capacity > clear_by:
+            return after, f"after group {name}, which takes no dump inside"
+        assert capacity is not None
+        if may_precede:
+            full = reached(capacity, demand=True)
+            if full is None or full > clear_by:
+                return (
+                    begin,
+                    f"before group {name}, which would reach the capacity inside",
+                )
+        under_way = [b for b in blocks if float(b.entry.begin) <= at_capacity]
+        if not under_way:
+            return None
+        member = under_way[-1]
+        obsid = int(member.entry.obsid)
+        before = self.ctx.floor_step(float(member.entry.begin))
+        if at_capacity >= float(member.end):
+            return (
+                self.ctx.ceil_step(float(member.end)),
+                f"after observation {obsid} of group {name}: the capacity would "
+                "be reached before the group ends",
+            )
+        if (
+            member is not first or self._begun_before_horizon(group)
+        ) and at_capacity > before + dump.duration_seconds:
+            if self._unloaded_before(member):
+                return None
+            return (
+                before,
+                f"before observation {obsid} of group {name}, which would reach "
+                "the capacity",
+            )
+        return None
+
+    def _unloaded_before(self, block: _Block) -> bool:
+        """Whether a dump already ends where ``block`` begins: another dump
+        before the block would find the wheels as that one leaves them."""
+        begin = self.ctx.floor_step(float(block.entry.begin))
+        step = self.ctx.step_size
+        return any(
+            begin - step <= d.begin + d.duration_seconds <= begin + step
+            for d in [*self.dumps, *(a for a in self.activities if a.desaturation)]
+        )
+
+    def _level_after_dump_before(self, block: _Block) -> float | None:
+        """When the forecast reaches the planning level after ``block``
+        begins with the wheels unloaded there, as a dump before the block
+        would leave them; None where it does not."""
+        forecast = self._momentum
+        assert forecast is not None
+        level = forecast.level_n_m_s
+        assert level is not None
+        begin = self.ctx.floor_step(float(block.entry.begin))
+        return forecast.first_crossing(
+            self.timeline,
+            level,
+            after=begin,
+            reset_at=[*self._forecast_resets, begin],
+        )
+
+    def _under_level_after_dump(self, block: _Block) -> bool:
+        """Whether a dump taken before ``block`` keeps the forecast under the
+        planning level until the block has ended
+        (``thruster_dump.before_observation``): the forecast along the
+        timeline with the wheels unloaded where the block begins, compared
+        with the forecast as it stands, which reaches the level inside the
+        block. The dump delays the block by its own length, so the second
+        forecast has to stay under the level for that much longer."""
+        dump = self.config.spacecraft_bus.attitude_control.stored_momentum.thruster_dump
+        assert dump is not None
+        if self._unloaded_before(block):
+            return False
+        crossing = self._level_after_dump_before(block)
+        return crossing is None or crossing > float(block.end) + dump.duration_seconds
+
+    def _dump_inside(
+        self, block: _Block, crossing: float, at_capacity: float | None
+    ) -> tuple[float, str] | None:
+        """Where a dump called for at ``crossing`` goes for a block that can
+        be split (``thruster_dump.inside_interruptible``); None where the
+        block is not one.
+
+        A block can be split where it is a plain observation of an
+        interruptible category. The dump is reserved as a fixed activity,
+        so the pass that follows ends the observation's collection its
+        cleanup and handoff budget before the firing, and places what is
+        left of its exposure after the dump with the other science. The
+        firing begins once that budget is paid from the crossing, where the
+        wheels stay under the capacity until the firing ends; at the
+        crossing otherwise, with the collection ended that much earlier.
+
+        A plan holds no snapshot shorter than the target's minimum, so
+        where the level is reached before that much is collected the dump
+        goes before the observation, which then begins after it. A replan
+        made where an earlier plan split an observation finds the level
+        reached as the second part begins, and reserves the dump there
+        again. No dump goes before an observation that would reach the level
+        again before its minimum snapshot is collected.
+        """
+        dump = self.config.spacecraft_bus.attitude_control.stored_momentum.thruster_dump
+        assert dump is not None
+        entry = block.entry
+        obsid = int(entry.obsid)
+        target = self._targets_by_obsid.get(obsid)
+        if block.steps or target is None or entry.collection_begin is None:
+            return None
+        if not self._merit_model.category(target).interruptible:
+            return None
+        if self._quiet_pointing(block, block.attitude_out) is not None:
+            return None
+        budget = self.ctx.timing_for(obsid).post_collection_seconds
+        collects = float(entry.collection_begin)
+        ss_min = float(snapshot_min_seconds(target))
+        for begin in (
+            self.ctx.ceil_step(crossing + budget),
+            self.ctx.ceil_step(crossing),
+        ):
+            if at_capacity is not None and at_capacity <= begin + dump.duration_seconds:
+                continue
+            if begin < float(block.end) and _long_enough(
+                begin - budget - collects, ss_min
+            ):
+                return begin, f"inside observation {obsid}, which is interruptible"
+        if crossing - collects >= ss_min or self._unloaded_before(block):
+            return None
+        # The dump delays the block by its own length.
+        delay = dump.duration_seconds
+        later = self._level_after_dump_before(block)
+        if (
+            later is None
+            or later > float(block.end) + delay
+            or later - budget - collects - delay >= ss_min
+        ):
+            return (
+                self.ctx.floor_step(float(entry.begin)),
+                f"before observation {obsid}, which reaches the planning level "
+                "before its minimum snapshot is collected",
+            )
+        return None
+
+    def _quiet_targets(self) -> list[Pointing]:
+        """The targets of the categories that take no thruster dump at the
+        pointing of their observations
+        (``ObservationCategory.thruster_dumps_at_pointing``); empty where
+        the dumps fire at a fixed attitude of their own, which is at no
+        target's pointing."""
+        dump = self.config.spacecraft_bus.attitude_control.stored_momentum.thruster_dump
+        if (
+            dump is None
+            or dump.attitude.kind != "inherited"
+            or all(
+                category.thruster_dumps_at_pointing
+                for category in self.config.observation_categories.categories
+            )
+        ):
+            return []
+        model = MeritModel(self.config)
+        return [
+            target
+            for target in self.targets
+            if not model.category(target).thruster_dumps_at_pointing
+        ]
+
+    def _quiet_pointing(self, block: _Block | None, attitude: Attitude) -> int | None:
+        """The obsid of the target at whose pointing the spacecraft is while
+        it holds ``attitude`` after ``block``, where that target's category
+        takes no thruster dump there; None where a dump may fire.
+
+        The spacecraft is at a target's pointing after a plain observation
+        of the target, wherever a visit window pointed that observation. It
+        is also there while the boresight, or the coordinates of the
+        observation it holds the attitude of, are those of the target, of
+        one of the target's visit windows or of the attitude the target is
+        observed at, which differs from the target's coordinates for an
+        instrument mounted off the boresight."""
+        quiet = self._quiet_targets()
+        if not quiet:
+            return None
+        here = [(float(attitude[0]), float(attitude[1]))]
+        if block is not None and block is not self._origin and not block.is_fixed:
+            obsid = int(block.entry.obsid)
+            if not block.steps and any(int(t.obsid) == obsid for t in quiet):
+                return obsid
+            here.append((float(block.entry.ra), float(block.entry.dec)))
+        for target in quiet:
+            body = target.target_body_attitude()
+            there = [
+                (float(target.ra), float(target.dec)),
+                (float(body[0]), float(body[1])),
+                *(
+                    (float(window.ra), float(window.dec))
+                    for window in target.visit_windows
+                    if window.ra is not None and window.dec is not None
+                ),
+            ]
+            if any(
+                angular_separation(ra, dec, other_ra, other_dec) <= _SAME_POINTING_DEG
+                for ra, dec in here
+                for other_ra, other_dec in there
+            ):
+                return int(target.obsid)
+        return None
+
+    def _held_at(self, time: float) -> tuple[_Block | None, Attitude]:
+        """The attitude a dump that begins at ``time`` would hold, and the
+        block the spacecraft was last slewed to; None for the attitude the
+        plan starts from. An observation under way at ``time`` is that
+        block: a dump reserved inside it follows its first part."""
+        ended = [
+            block
+            for block in sorted(self.timeline, key=lambda b: float(b.entry.begin))
+            if float(block.end) <= time + TIME_TOLERANCE_S
+            or (
+                not block.is_fixed
+                and float(block.entry.begin) < time - TIME_TOLERANCE_S
+            )
+        ]
+        if not ended:
+            return None, self._start_attitude(self._origin, time)
+        attitude = ended[-1].attitude_out
+        slewed_to = next(
+            (block for block in reversed(ended) if not block.follows), None
+        )
+        if slewed_to is not None and slewed_to.attitude_out != attitude:
+            slewed_to = None
+        return slewed_to, attitude
+
+    def _dump_away_from_quiet(
+        self, placement: tuple[float, str] | None, capacity: float | None
+    ) -> tuple[float, str] | None:
+        """``placement``, the place found for a dump, or another place
+        where the dump would fire at the pointing of a target whose
+        category takes no thruster dump there
+        (``ObservationCategory.thruster_dumps_at_pointing``).
+
+        The attitude tested is the one the dump would hold: that of the
+        block the spacecraft was last slewed to before the dump begins, or
+        the attitude the plan starts from. Where it is such a pointing,
+        the forecast along the timeline is followed to the first block
+        after it that leaves the spacecraft at another attitude. The
+        timeline holds the waits before that block, such as the wait for a
+        time with no antenna repoint before an observation that takes
+        none, so the forecast covers them. The dump goes, in this order of
+        preference:
+
+        * after that block, where the capacity is not reached before the
+          dump would end there;
+        * before that block, at the attitude of that block, where that
+          block is an observation and the capacity is not reached before
+          the dump would end;
+        * before the slew to the first of the observations that keep the
+          spacecraft at the pointing, where the wheels unloaded there stay
+          within the capacity until a dump can next be taken;
+        * where ``placement`` put it, logged as taken at the pointing,
+          where none of these keeps the wheels within the capacity.
+
+        With nothing later on the timeline that leaves the pointing and the
+        capacity not reached, the dump is left to the next plan."""
+        if placement is None:
+            return None
+        begin, where = placement
+        self._firing_away.pop(begin, None)
+        at = self._quiet_pointing(*self._held_at(begin))
+        if at is None:
+            return placement
+        dump = self.config.spacecraft_bus.attitude_control.stored_momentum.thruster_dump
+        assert dump is not None and self._momentum is not None
+        duration = dump.duration_seconds
+        rule = f"the pointing of {at}, whose category takes no thruster dump there"
+        blocks = sorted(self.timeline, key=lambda b: float(b.entry.begin))
+        at_capacity = (
+            self._next_momentum_crossing(capacity, demand=True)
+            if capacity is not None
+            else None
+        )
+        # When the last block that keeps the spacecraft at the pointing ends.
+        leaves = begin
+        away: _Block | None = None
+        for block in blocks:
+            if float(block.end) <= begin or block.follows:
+                continue
+            if self._quiet_pointing(block, block.attitude_out) is None:
+                away = block
+                break
+            leaves = max(leaves, self.ctx.ceil_step(float(block.end)))
+        until = leaves
+        if away is not None:
+            name = away.entry.name or str(away.entry.obsid)
+            after = self.ctx.ceil_step(float(away.end))
+            if at_capacity is None or at_capacity > after + duration:
+                return after, f"after {name}, away from {rule}"
+            # The slew the block is reached by is flown before the firing.
+            fired = leaves + (float(away.ready) - float(away.entry.begin)) + duration
+            until = fired
+            if not away.is_fixed and at_capacity > fired:
+                self._firing_away[leaves] = away.attitude_in
+                return leaves, f"at the attitude of {name}, away from {rule}"
+        elif at_capacity is None:
+            self._log(
+                begin,
+                f"A thruster dump is called for at {rule}, and nothing planned "
+                "later leaves it; the dump is left to the next plan",
+            )
+            return self.ctx.uend, where
+        assert capacity is not None
+        earlier = self._dump_before_quiet(begin, until, capacity)
+        if earlier is not None:
+            first, obsid = earlier
+            return (
+                first,
+                f"before the slew to observation {obsid}: the capacity would be "
+                f"reached before a dump can be taken away from {rule}",
+            )
+        return begin, f"{where}, at {rule}: no earlier dump keeps within the capacity"
+
+    def _move_dump_from_quiet(self, capacity: float | None) -> float | None:
+        """Move the first reserved dump that the plan as built leaves at a
+        pointing that takes no dump, and return the time to plan on from;
+        None where no dump is moved.
+
+        A dump is placed against the plan it was called for in. The plan
+        built with the dump reserved can differ before it, for one where a
+        planner leaves out the first part of an observation the dump was
+        to split, and the dump then holds the attitude of whatever that
+        plan has before it. Such a dump is placed again against the plan
+        as built (see :meth:`_dump_away_from_quiet`), and the dumps after
+        it are found again."""
+        if not self._quiet_targets():
+            return None
+        for index, dump in enumerate(self.dumps):
+            begin = dump.begin
+            if (
+                dump.attitude.fixed_pointing is not None
+                or begin in self._fired_at_quiet
+                or self._quiet_pointing(*self._held_at(begin)) is None
+            ):
+                continue
+            assert dump.obsid is not None
+            placed = self._dump_away_from_quiet(
+                (begin, "where it was placed"), capacity
+            )
+            assert placed is not None
+            if placed[0] == begin and begin not in self._firing_away:
+                self._fired_at_quiet.add(begin)
+                self._log(begin, f"Thruster dump taken {placed[1]}", dump.obsid)
+                continue
+            self.dumps = self.dumps[:index]
+            later = self._dump_activity(placed[0], dump.obsid)
+            if later is not None and later.end <= self.ctx.uend:
+                self.dumps.append(later)
+            self._log(
+                begin,
+                f"The plan leaves the dump reserved at {unixtime2date(begin)} at "
+                f"a pointing that takes none; it is reserved {placed[1]}",
+                dump.obsid,
+            )
+            return min(begin, placed[0])
+        return None
+
+    def _dump_before_quiet(
+        self, begin: float, until: float, capacity: float
+    ) -> tuple[float, int] | None:
+        """When a dump goes before the observations that keep the
+        spacecraft at a pointing that takes no dump at ``begin``, and the
+        obsid of the first of them; None where no such dump keeps the
+        wheels within ``capacity`` until ``until``, or the spacecraft has
+        been at the pointing since the plan started."""
+        assert self._momentum is not None
+        ended = [
+            block
+            for block in sorted(self.timeline, key=lambda b: float(b.entry.begin))
+            if float(block.end) <= begin + TIME_TOLERANCE_S and not block.follows
+        ]
+        first: _Block | None = None
+        while ended:
+            first = ended.pop()
+            before = self._held_at(float(first.entry.begin))
+            if self._quiet_pointing(*before) is None:
+                break
+        else:
+            return None
+        start = self.ctx.floor_step(float(first.entry.begin))
+        if first.is_fixed or start < self.ctx.ustart or self._unloaded_before(first):
+            return None
+        full = self._momentum.first_crossing(
+            self.timeline,
+            capacity,
+            after=start,
+            reset_at=[*self._forecast_resets, start],
+            demand=True,
+        )
+        if full is not None and full <= until:
+            return None
+        return start, int(first.entry.obsid)
 
     def _dump_around_fixed(
         self, crossing: float, capacity: float | None, duration: float
@@ -1771,6 +2874,7 @@ class PriorityScheduler:
                 ),
                 cache=getattr(self, "_momentum_cache", None),
             )
+            self._momentum.expand = self._with_slew_dumps
         self._gap_charges_cache: dict[
             tuple[object, ...], tuple[list[_Block], Slew | None]
         ] = {}
@@ -1890,6 +2994,7 @@ class PriorityScheduler:
                 )
         self._energy = self._charged_energy(self.timeline)
         self._place_consecutive_groups()
+        self._place_at_openings()
         if self._skip_unused_activities():
             # The group was laid out around an activity that is now skipped:
             # lay the timeline out again without it.
@@ -1912,12 +3017,103 @@ class PriorityScheduler:
         finally:
             self._placing_groups = False
 
-    def _recorder_ledger(self) -> RecorderLedgers:
+    def _reserves_opening(self, target: Pointing) -> bool:
+        """Whether the plan places ``target`` at its opening before it
+        places other science: it collects at its opening
+        (``Pointing.collect_at_opening``), it is not in a consecutive group,
+        and it has an opening after the plan begins (see :meth:`_opens_at`).
+        For a target with visit windows that is the opening of a window;
+        which of them are still to visit is decided with its request (see
+        :meth:`_requests`). For any other target it is its earliest start,
+        and none of the target has been collected, committed or placed."""
+        obsid = int(target.obsid)
+        if getattr(target, "collect_at_opening", False) is not True or any(
+            obsid in group.members
+            for group in self.config.observation_groups.consecutive
+        ):
+            return False
+        if target.visit_windows:
+            return any(
+                self._opens_at(target, window.start) > self.ctx.ustart
+                for window in target.visit_windows
+            )
+        return (
+            self._opens_at(target, target.earliest_start) > self.ctx.ustart
+            and not target.collected_seconds > 0.0
+            and not self.reserved_seconds.get(obsid, 0.0) > 0.0
+            and not any(
+                int(block.entry.obsid) == obsid
+                for block in self.timeline
+                if not block.is_fixed
+            )
+        )
+
+    def _opens_at(self, target: Pointing, own: float | None) -> float:
+        """When ``target`` may begin collecting, as its request has it (see
+        ``_Request.earliest_start``): ``own``, its earliest start or the
+        start of one of its visit windows, or the start of its observation
+        group's window where that is later. Minus infinity with neither."""
+        group = self.config.observation_groups.group_of(int(target.obsid))
+        starts = (own, group.window_start if group is not None else None)
+        return max(
+            (float(start) for start in starts if start is not None), default=-inf
+        )
+
+    def _place_at_openings(self) -> None:
+        """Place the requests that collect at their opening (see
+        :meth:`_reserves_opening`) before any other science is planned: one
+        snapshot of a request with an earliest start, and one visit in each
+        visit window that opens after the plan begins and is still to visit.
+
+        Each begins collecting at the opening, or as soon after it as the
+        fixed blocks allow, and then stays where it is: every planner plans
+        the remaining science around it, and a snapshot placed before it
+        ends in time for the slew from its own attitude and the setup. The
+        rest of the request's exposure, and a visit whose window was open
+        when the plan began or has no place in this pass, is placed with the
+        other science.
+        """
+        self._opening_visits = {}
+        if not any(self._reserves_opening(target) for target in self.targets):
+            return
+        placed = {id(block) for block in self.timeline}
+        unplaced = list(self.unplaced)
+        self._placing_openings = True
+        try:
+            requests = self._requests()
+            for request in requests:
+                if not request.timed:
+                    request.remaining = min(
+                        request.remaining, float(request.target.ss_max)
+                    )
+            self._rest_of = {}
+            self._place_requests(requests)
+        finally:
+            self._placing_openings = False
+        # A request that has no place at its opening is placed with the rest.
+        self.unplaced = unplaced
+        for block in self.timeline:
+            if id(block) in placed:
+                continue
+            # It does not move later to make room before it.
+            self._movable.pop(id(block), None)
+            if block.entry.visit is not None and not block.is_fixed:
+                self._opening_visits.setdefault(int(block.entry.obsid), set()).add(
+                    block.entry.visit
+                )
+
+    def _recorder_ledger(
+        self, contacts: Sequence[PlanEntry] | None = None
+    ) -> RecorderLedgers:
+        """The recorder over the horizon with the ground contacts on the
+        timeline, or with ``contacts``."""
         return RecorderLedgers(
             self.config,
             self.ctx.ustart,
             self.ctx.uend,
-            [block.entry for block in self.timeline if block.is_pass],
+            [block.entry for block in self.timeline if block.is_pass]
+            if contacts is None
+            else contacts,
             start_volume_gb=self.start_volume_gb,
             step_size=self.ctx.step_size,
             origin=self.ctx.origin,
@@ -2243,9 +3439,10 @@ class PriorityScheduler:
             for step in block.steps:
                 step.visit_begin = float(block.entry.begin)
         self.timeline = timeline
+        self._flown = self._with_slew_dumps(timeline)
         self.plan = Plan(
             entries=[
-                step for block in timeline for step in (block.steps or [block.entry])
+                step for block in self._flown for step in (block.steps or [block.entry])
             ],
             ground_contacts=(
                 [
@@ -2313,11 +3510,17 @@ class PriorityScheduler:
         remainders."""
         continue_from: float | None = None
         """When that snapshot ends."""
+        self._ranked_after: _Block | None = None
+        """The snapshot placed last, which the next request is ranked as
+        slewing from (see :meth:`_ranking_value`)."""
         while active:
             shares = program_shares(self._program_seconds)
             pool = active
+            if self._follows:
+                # A request waits for the requests it follows to be placed.
+                pool = [r for r in active if self._may_follow_now(r)]
             if following is not None:
-                members = [r for r in active if r.group is following and r.wants_more]
+                members = [r for r in pool if r.group is following and r.wants_more]
                 if members:
                     pool = members
                 else:
@@ -2327,7 +3530,10 @@ class PriorityScheduler:
             if not pool:
                 # Every remaining request follows a group member that this
                 # plan is not placing, so none of them can be placed.
+                waiting = len(active)
                 self._drop_members_waiting(active)
+                if self._follows and len(active) == waiting:
+                    self._drop_followers_waiting(active)
                 following = None
                 continue
             # The original order breaks ties only; a merge can change value
@@ -2379,7 +3585,10 @@ class PriorityScheduler:
             if block is None and request.timed and request.visit is not None:
                 # This window cannot be met; the later ones may be.
                 request.skipped.add(request.visit)
-                request.remaining -= request.target.per_visit_seconds
+                if not request.one_visit:
+                    request.remaining -= request.target.per_visit_seconds
+                # A target visited in any one of its windows keeps its one
+                # visit for the next window.
                 if request.wants_more:
                     continue
             if block is not None:
@@ -2393,10 +3602,15 @@ class PriorityScheduler:
                 block.entry.merit = value
                 collected = _collection_seconds(block)
                 request.remaining -= collected
+                if request.one_visit:
+                    # Its one visit is placed: the other windows are dropped.
+                    request.visit_candidates = []
+                    request.remaining = 0.0
                 request.placed_before = True
                 placed[id(request)] += 1
                 self._record_visit(request, block)
                 self._plan_later_visits(request, block)
+                self._ranked_after = block
                 if request.short_remainder and self._continues(request, block):
                     continuing, continue_from = request, block.end
                 following = self._group_to_follow(request)
@@ -2506,6 +3720,30 @@ class PriorityScheduler:
             if left >= snapshot_min_seconds(target, self.ctx.step_size):
                 return obsid
         return None
+
+    def _may_follow_now(self, request: _Request) -> bool:
+        """Whether every request that ``request`` follows
+        (``Pointing.observe_after``) has its exposure used by what is on the
+        timeline, so that ``request`` can be placed after it."""
+        return all(
+            self._observed_before(obsid, self.timeline)
+            for obsid in self._follows.get(int(request.target.obsid), ())
+        )
+
+    def _drop_followers_waiting(self, active: list[_Request]) -> None:
+        """Remove each request that follows a request
+        (``Pointing.observe_after``) whose exposure this plan does not use:
+        it is left for a later plan."""
+        dropped = [r for r in active if not self._may_follow_now(r)]
+        active[:] = [r for r in active if self._may_follow_now(r)]
+        for request in dropped:
+            self._log(
+                self.ctx.ustart,
+                f"Target {request.target.obsid} follows "
+                f"{list(self._follows[int(request.target.obsid)])}, which this "
+                "plan does not observe in full: it is not placed",
+                request.target.obsid,
+            )
 
     def _drop_members_waiting(self, active: list[_Request]) -> None:
         """Remove each request whose consecutive group has an earlier member
@@ -2964,6 +4202,10 @@ class PriorityScheduler:
         self._sequence_pointings.clear()
         merit_model = MeritModel(self.config)
         self._merit_model = merit_model
+        self._sun_change_weight = float(self.config.targets.sun_vector_change_weight)
+        """Merit points a snapshot loses per degree its slew moves the Sun's
+        direction in the body frame."""
+        self._ranked_after = None
         # Science committed outside this plan or locked into it will be
         # collected before what this plan places.
         reserved = self._reserved_collection()
@@ -3081,14 +4323,28 @@ class PriorityScheduler:
                     index = target.visit_index_at(last - target.per_visit_seconds)
                 if index is not None:
                     visited.update(range(index + 1))
+                # Nor one that holds a visit placed at its opening. The pass
+                # that places those takes the windows that have yet to open.
+                visited.update(self._opening_visits.get(int(target.obsid), ()))
+                opens_after = self.ctx.ustart if self._placing_openings else -inf
                 candidates = [
                     k
                     for k, window in enumerate(target.visit_windows)
-                    if k not in visited and window.deadline >= self.ctx.ustart
+                    if k not in visited
+                    and window.deadline >= self.ctx.ustart
+                    and self._opens_at(target, window.start) > opens_after
                 ]
                 remaining = target.per_visit_seconds * len(candidates)
+                if getattr(target, "any_visit_window", False) is True:
+                    # One visit in all: none once a whole visit is collected
+                    # or committed, else one in any window still open.
+                    if visited:
+                        candidates = []
+                    remaining = target.per_visit_seconds * min(len(candidates), 1)
             grouped = merit_model.groups.position(int(target.obsid)) is not None
             if not self._in_this_pass(grouped):
+                continue
+            if self._placing_openings and not self._reserves_opening(target):
                 continue
             if (
                 target.done
@@ -3214,7 +4470,40 @@ class PriorityScheduler:
     ) -> tuple[float, ...]:
         """What the next request to place is chosen by, highest first, among
         those that can still take a full snapshot: its value."""
-        return (self._value(request, shares),)
+        return (self._ranking_value(request, shares),)
+
+    def _ranking_value(self, request: _Request, shares: Mapping[str, float]) -> float:
+        """A request's value less the price of the Sun-vector change of the
+        slew to it (``sun_vector_change_weight``), as dispatch ranks its
+        candidates.
+
+        The slew is taken to leave the snapshot placed last, when that one
+        ends, or the first attitude of the horizon before any is placed: the
+        request's own slew is not known until it has a place.
+        """
+        value = self._value(request, shares)
+        if not self._sun_change_weight:
+            return value
+        pred = self._ranked_after
+        utime = self._earliest_start(pred)
+        target = request.target
+        pointing = target.step_pointing(0) if target.sequence is not None else target
+        roll, _ = self.ctx.select_instrument_roll(pointing, utime)
+        change = sun_vector_change_deg(
+            self.ctx.ephem,
+            utime,
+            self._start_attitude(pred, utime),
+            pointing.target_body_attitude(roll, at=utime),
+        )
+        return value - self._sun_change_weight * change
+
+    def _sun_change_cost(self, block: _Block) -> float:
+        """Merit points the slew into ``block`` costs its snapshot: the
+        weight times the degrees the slew moves the Sun's direction in the
+        body frame, with the Sun where it is when the slew starts."""
+        if not self._sun_change_weight or block.slew is None:
+            return 0.0
+        return self._sun_change_weight * block.slew.sun_vector_change()
 
     def _rank(self, request: _Request) -> tuple[float, int]:
         """Planning order: value, then a stable tie-break.
@@ -3410,6 +4699,12 @@ class PriorityScheduler:
         the same whatever science is placed, hours before it, on the far
         side of idle time, and the block after it stays reachable.
         """
+        if not block.is_fixed and self._slew_dump_due(pred, int(block.entry.obsid)):
+            # The dump comes first, and the slew leaves from where it fires.
+            pred = self._slew_dump(pred)
+            if pred is None:
+                return None
+            earliest = max(earliest, self._earliest_start(pred))
         floor = self._cadence_floor(block)
         if floor is not None:
             earliest = max(earliest, floor)
@@ -4595,6 +5890,10 @@ class PriorityScheduler:
         request = self._movable.get(id(block))
         if request is None:
             return False
+        if (self._follows or self._waits) and self._in_a_rule(request):
+            # Its place among the requests it follows, waits after or is
+            # waited after by is fixed.
+            return False
         if request.group is not None and request.group.consecutive:
             # Its place among its group's blocks is fixed.
             return False
@@ -4604,6 +5903,19 @@ class PriorityScheduler:
         return end is not None and self._last_visit.get(
             int(request.target.obsid)
         ) == float(end)
+
+    def _in_a_rule(self, request: _Request) -> bool:
+        """Whether the request follows or waits after something, or another
+        request follows it or waits after it or its category
+        (``Pointing.observe_after``, ``Pointing.wait_after``)."""
+        obsid = int(request.target.obsid)
+        return (
+            obsid in self._follows
+            or obsid in self._waits
+            or ("request", obsid) in self._waiters
+            or ("category", request.category.name) in self._waiters
+            or any(obsid in first for first in self._follows.values())
+        )
 
     def _next_visit_after(self, block: _Block, start: int) -> _Block | None:
         """The next placed visit of ``block``'s target from timeline position
@@ -4867,6 +6179,134 @@ class PriorityScheduler:
         begin late does, else when it does."""
         return block.latest_ready if block.latest_ready is not None else block.ready
 
+    def _ends_in(self, block: _Block) -> list[tuple[tuple[str, str | int], float]]:
+        """What ``block`` ends, for the requests that wait after it
+        (``Pointing.wait_after``), each with when: an activity's block ends
+        the activity, an observation's last collection ends its request and
+        its category, and a stretch of an activity taken beside an
+        observation ends the activity. A block that may begin late counts
+        from the latest end it was reserved with."""
+        ends: list[tuple[tuple[str, str | int], float]] = []
+        entries = block.steps or [block.entry]
+        if block.is_activity:
+            ends.append((("activity", str(block.entry.name)), float(block.end)))
+        elif not block.is_fixed:
+            stops = [
+                float(entry.collection_end)
+                for entry in entries
+                if entry.collection_end is not None
+            ]
+            if stops:
+                obsid = int(block.entry.obsid)
+                category = self.config.observation_categories.get_category(obsid)
+                ends.append((("request", obsid), max(stops)))
+                ends.append((("category", category.name), max(stops)))
+        for entry in entries:
+            for stretch in entry.parallel_activities:
+                ends.append((("activity", stretch.name), float(stretch.end)))
+        return ends
+
+    def _observed_before(self, obsid: int, before: Sequence[_Block]) -> bool:
+        """Whether the request ``obsid`` has used its exposure once the
+        blocks ``before`` have run: less is left than a visit of its
+        sequence or its minimum snapshot, as dispatch counts a request
+        observed. The exposure it has delivered and the science committed
+        outside the timeline count with the blocks. A request that is not
+        among the targets has not been observed."""
+        target = self._targets_by_obsid.get(obsid)
+        if target is None:
+            return False
+        exptime = target.exptime if target.exptime is not None else target.ss_max
+        left = (
+            float(exptime)
+            - self.reserved_seconds.get(obsid, 0.0)
+            - sum(
+                _collection_seconds(block)
+                for block in before
+                if not block.is_fixed and int(block.entry.obsid) == obsid
+            )
+        )
+        need = (
+            float(target.sequence.science_seconds)
+            if target.sequence is not None
+            else float(snapshot_min_seconds(target))
+        )
+        return left <= TIME_TOLERANCE_S or left < need
+
+    def _rule_release(
+        self, request: _Request, gap_start: float
+    ) -> tuple[float | None, float | None] | None:
+        """What the requests a request follows and waits after, and those
+        that wait after it, allow a snapshot of it in the gap that opens at
+        ``gap_start``: the earliest its collection may begin and the latest
+        it may end, each None where nothing bounds it, or None where the
+        snapshot may not be placed in the gap at all.
+
+        The timeline is read in time order, whatever order its blocks were
+        placed in. A request that follows others (``Pointing.observe_after``)
+        is placed only after the blocks that use each one's exposure. A
+        request that waits (``Pointing.wait_after``) begins collecting no
+        sooner than each wait after the last end, before the gap, of what
+        the wait names; an end before the horizon comes from the start
+        state. A snapshot of something a placed request waits after ends
+        that wait before the request's next collection after the gap.
+        """
+        obsid = int(request.target.obsid)
+        timeline = (
+            self._rule_timeline if self._rule_timeline is not None else self.timeline
+        )
+        follows = self._follows.get(obsid, ())
+        waits = self._waits.get(obsid, ())
+        before = (
+            [b for b in timeline if b.end <= gap_start + TIME_TOLERANCE_S]
+            if follows or waits
+            else []
+        )
+        if any(not self._observed_before(first, before) for first in follows):
+            return None
+        floor: float | None = None
+        if waits:
+            last = self._last_ended(before)
+            floor = max(
+                (last[wait.key] + wait.seconds for wait in waits if wait.key in last),
+                default=None,
+            )
+        cap: float | None = None
+        waiting = [
+            *self._waiters.get(("request", obsid), ()),
+            *self._waiters.get(("category", request.category.name), ()),
+        ]
+        for block in timeline if waiting else ():
+            if block.is_fixed or block.end <= gap_start + TIME_TOLERANCE_S:
+                continue
+            begins = float(block.entry.collection_begin or block.ready)
+            for waiter, seconds in waiting:
+                if int(block.entry.obsid) == waiter:
+                    cap = (
+                        begins - seconds if cap is None else min(cap, begins - seconds)
+                    )
+        return floor, cap
+
+    def _last_ended(
+        self, blocks: Sequence[_Block]
+    ) -> dict[tuple[str, str | int], float]:
+        """When each activity, request and category that a request waits
+        after last ended, before the horizon or in ``blocks``."""
+        last = (
+            {
+                key: end
+                for key, end in self.start_state.last_ended.items()
+                if key in self._waiters
+            }
+            if self.start_state is not None
+            else {}
+        )
+        for block in blocks:
+            for key, end in self._ends_in(block):
+                if key in self._waiters and end > last.get(key, -inf):
+                    last[key] = end
+        return last
+
     def _fit_in_gap(
         self,
         request: _Request,
@@ -4929,13 +6369,28 @@ class PriorityScheduler:
         """
         self._successor_blocked = False
         target = request.pointing
+        if succ is not None and self._dump_would_fire_at(target, succ):
+            return None
         timing = self.ctx.timing_for(int(target.obsid))
         ss_min = request.remaining if request.whole else request.minimum_snapshot
         budget_left = request.budget_left
         if budget_left is not None and budget_left < request.budget_takes:
             return None
+        if self._slew_dump_due(pred, int(request.target.obsid)):
+            # The dump comes first, and the slew leaves from where it fires.
+            pred = self._slew_dump(pred)
+            if pred is None:
+                return None
         earliest = self._earliest_start(pred)
         horizon_end = self.ctx.uend if until is None else min(until, self.ctx.uend)
+        floor: float | None = None
+        if self._follows or self._waits:
+            release = self._rule_release(request, earliest)
+            if release is None:
+                return None
+            floor, cap = release
+            if cap is not None:
+                horizon_end = min(horizon_end, cap)
         gap_end = self._reserved_ready(succ) if succ is not None else horizon_end
         start = earliest
         if not_before is not None:
@@ -5017,6 +6472,8 @@ class PriorityScheduler:
 
             collection_begin = float(slew.slewend) + timing.setup_seconds
             earliest_start = request.earliest_start
+            if floor is not None:
+                earliest_start = max(earliest_start or floor, floor)
             if (
                 earliest_start is not None
                 and 0.0 < earliest_start - collection_begin <= self.ctx.step_size
@@ -5094,6 +6551,9 @@ class PriorityScheduler:
                     succ_slewtime = self.ctx.slew(
                         departure, succ.attitude_in, collection_begin
                     ).slewtime
+                    succ_slewtime += self._slew_dump_seconds(
+                        request.target, departure, succ, collection_begin
+                    )
                 # The successor's slew must start on a step after this ends;
                 # a successor that may begin late settles after it.
                 latest_end = min(
@@ -5151,8 +6611,16 @@ class PriorityScheduler:
                         return None
                 start += self.ctx.step_size
                 continue
+            # A category that pauses for antenna repoints adds the paused
+            # time to the snapshot's length, where the gap leaves room.
             collection_end = min(
-                collection_begin + snapshot,
+                collection_begin
+                + self.ctx.paused_span(
+                    int(target.obsid),
+                    collection_begin,
+                    snapshot,
+                    latest_end - timing.post_collection_seconds,
+                ),
                 latest_end - timing.post_collection_seconds,
             )
 
@@ -5173,7 +6641,10 @@ class PriorityScheduler:
                     continue
                 collection_end = min(collection_end, cadence_end)
 
-            if not _long_enough(collection_end - collection_begin, ss_min):
+            if not _long_enough(
+                self._unpaused(int(target.obsid), collection_begin, collection_end),
+                ss_min,
+            ):
                 # Use the successor's actual reservation, without subtracting
                 # this attempt's return slew: that slew can shorten later too.
                 # Stop only when even an optimistic later arrival cannot fit.
@@ -5230,6 +6701,294 @@ class PriorityScheduler:
                     return None
             start += self.ctx.step_size
         return None
+
+    def _dump_would_fire_at(self, target: Pointing, succ: _Block) -> bool:
+        """Whether ``succ`` is a dump the planner called for that holds the
+        attitude it finds, and an observation of ``target`` placed before
+        it would leave the spacecraft at a pointing that takes no thruster
+        dump (see :meth:`_quiet_pointing`)."""
+        if not (succ.follows and succ.entry.desaturation):
+            return False
+        if not any(dump.obsid == succ.entry.obsid for dump in self.dumps):
+            return False
+        quiet = self._quiet_targets()
+        if not quiet:
+            return False
+        if any(int(t.obsid) == int(target.obsid) for t in quiet):
+            return True
+        return self._quiet_pointing(None, target.target_body_attitude()) is not None
+
+    def _slew_dump_due(self, pred: _Block | None, obsid: int) -> bool:
+        """Whether a thruster dump comes before the slew from ``pred`` to an
+        observation of the request ``obsid``, as far as ``pred`` alone says
+        (``thruster_dump.before_every_slew``).
+
+        Dispatch takes the dump before a slew to another request than the
+        last slew's, unless a dump has ended since that slew, a consecutive
+        group that takes no dump inside is under way, or the spacecraft is
+        at a pointing that takes no dump. Here ``pred`` is taken for the
+        last observation where it is one, and a pass, a charge or another
+        activity that is no dump for the start of a new stretch, so a slew
+        found with this rule has room for every dump dispatch would take.
+        :meth:`_with_slew_dumps` leaves out those the entries before
+        ``pred`` make unnecessary."""
+        dump = self.config.spacecraft_bus.attitude_control.stored_momentum.thruster_dump
+        if dump is None or not dump.before_every_slew:
+            return False
+        group = self._consecutive_group(obsid)
+        if group is not None and group.momentum_dumps_inside:
+            group = None
+        if pred is None or pred is self._origin:
+            state = self.start_state
+            if state is not None and (
+                state.dumped_since_slew or state.last_slewed_to == obsid
+            ):
+                return False
+            if group is not None and self._begun_before_horizon(group):
+                return False
+        elif pred.is_fixed:
+            if pred.entry.desaturation and pred.entry.activity_finishes:
+                return False
+        else:
+            last = (pred.steps or [pred.entry])[-1]
+            before = int(pred.entry.obsid)
+            if (
+                before == obsid
+                or (last.desaturation and last.activity_finishes)
+                or (group is not None and before in group.members)
+            ):
+                return False
+        attitude = self._start_attitude(pred, self._earliest_start(pred))
+        return self._quiet_pointing(pred, attitude) is None
+
+    def _slew_dump(self, pred: _Block | None) -> _Block | None:
+        """The thruster dump taken after ``pred`` and before the slew to
+        another request: it begins when ``pred`` ends and holds the attitude
+        ``pred`` leaves, or is reached by a slew to the dump's fixed firing
+        attitude and fires there once that attitude can be held. The slew
+        to the observation then leaves from the dump's end and its
+        attitude. None where the dump cannot be held or does not end inside
+        the horizon. The block is shared: a plan takes a copy."""
+        dump = self.config.spacecraft_bus.attitude_control.stored_momentum.thruster_dump
+        assert dump is not None
+        ctx = self.ctx
+        begin = self._earliest_start(pred)
+        attitude = self._start_attitude(pred, begin)
+        key = (begin, attitude)
+        if key in self._slew_dump_memo:
+            return self._slew_dump_memo[key]
+        duration = dump.duration_seconds
+        fixed = dump.attitude.fixed_pointing
+        held = attitude if fixed is None else fixed
+        slew = ctx.slew(
+            attitude, held, begin, obstype=ObsType.IDLE, obsid=SLEW_DUMP_OBSID
+        )
+        firing: float | None = begin
+        if fixed is not None:
+            arrival = ctx.ceil_step(float(slew.slewend))
+            firing = ctx.first_legal_hold(
+                fixed, arrival, duration, ACSMode.DESAT, ctx.uend - duration
+            )
+            if firing is not None and firing > arrival:
+                # The spacecraft stays where it is until the firing attitude
+                # can be held, and slews there then.
+                depart = max(begin, ctx.floor_step(firing - float(slew.slewtime)))
+                if (
+                    ctx.first_hold_violation(attitude, begin, depart, ACSMode.IDLE)
+                    is not None
+                ):
+                    firing = None
+                else:
+                    slew = ctx.slew(
+                        attitude,
+                        fixed,
+                        depart,
+                        obstype=ObsType.IDLE,
+                        obsid=SLEW_DUMP_OBSID,
+                    )
+                    firing = max(firing, ctx.ceil_step(float(slew.slewend)))
+        block: _Block | None = None
+        if firing is not None and firing + duration <= ctx.uend:
+            activity = ScheduledActivity(
+                name="Desaturation",
+                begin=firing,
+                duration_seconds=duration,
+                desaturation=True,
+                obsid=SLEW_DUMP_OBSID,
+                attitude=dump.attitude,
+            )
+            entry = activity.plan_entry(self.config, held)
+            entry.activity_requires_stationary = True
+            block = _Block(
+                entry=entry,
+                attitude_in=held,
+                attitude_out=held,
+                ready=firing,
+                end=firing + duration,
+                follows=fixed is None,
+            )
+            if self._connection_verdict(block, slew, held) is _Verdict.OK:
+                self._apply_slew(block, slew)
+            else:
+                block = None
+        self._slew_dump_memo[key] = block
+        return block
+
+    def _slew_dump_seconds(
+        self, target: Pointing, departure: Attitude, succ: _Block, at: float
+    ) -> float:
+        """How much longer than the slew from ``departure`` it takes to
+        reach ``succ`` after an observation of ``target``, where a dump
+        comes before that slew (see :meth:`_slew_dump_due`): the dump's
+        length in whole steps, and with a fixed firing attitude the longer
+        way through it. 0 where no dump comes between the two."""
+        dump = self.config.spacecraft_bus.attitude_control.stored_momentum.thruster_dump
+        if dump is None or not dump.before_every_slew or succ.is_fixed:
+            return 0.0
+        obsid, other = int(target.obsid), int(succ.entry.obsid)
+        group = self._consecutive_group(other)
+        sequence = target.sequence
+        if (
+            other == obsid
+            or (sequence is not None and sequence.steps[-1].momentum_dump)
+            or (
+                group is not None
+                and not group.momentum_dumps_inside
+                and obsid in group.members
+            )
+        ):
+            return 0.0
+        step = self.ctx.step_size
+        hold = ceil(dump.duration_seconds / step) * step
+        fixed = dump.attitude.fixed_pointing
+        if fixed is None:
+            return float(hold)
+        there = float(self.ctx.slew(departure, fixed, at).slewtime)
+        away = float(self.ctx.slew(fixed, succ.attitude_in, at).slewtime)
+        direct = float(self.ctx.slew(departure, succ.attitude_in, at).slewtime)
+        return max(0.0, hold + ceil(there / step) * step + away - direct)
+
+    def _with_slew_dumps(self, timeline: Sequence[_Block]) -> list[_Block]:
+        """``timeline`` with the thruster dumps taken before its slews to
+        another request (``thruster_dump.before_every_slew``), each a copy
+        of the block its observation's slew was found from (see
+        :meth:`_slew_dump`), moved to end where that slew begins if it holds
+        the attitude it finds (see :meth:`_fire_before_slew`). The plan's
+        entries and the momentum forecast
+        are made from it; the timeline itself holds no such dump, so what
+        is placed, moved or removed later needs no dump taken out again.
+
+        A dump is left out where the entries before the observation make it
+        unnecessary as dispatch counts: the last observation before a pass,
+        a charge or an activity was of the same request, a dump has ended
+        since the last observation slew, or a consecutive group that takes
+        no dump inside is under way. The time found for it then stays idle.
+        With a fixed firing attitude the observation's slew was found from
+        that attitude, so the observation is written with a slew from the
+        entry before it instead (see :meth:`_slewed_directly`). Where no
+        such slew is allowed, the dump is taken and the spacecraft leaves
+        from the firing attitude."""
+        dump = self.config.spacecraft_bus.attitude_control.stored_momentum.thruster_dump
+        if dump is None or not dump.before_every_slew:
+            return list(timeline)
+        state = self.start_state
+        last = state.last_slewed_to if state is not None else None
+        dumped = state.dumped_since_slew if state is not None else False
+        fixed = dump.attitude.fixed_pointing is not None
+        observed: set[int] = set()
+        result: list[_Block] = []
+        count = 0
+        pred = self._origin
+        for block in timeline:
+            if block.is_fixed:
+                if block.entry.desaturation and block.entry.activity_finishes:
+                    dumped = True
+            else:
+                obsid = int(block.entry.obsid)
+                if self._slew_dump_due(pred, obsid):
+                    group = self._consecutive_group(obsid)
+                    under_way = (
+                        group is not None
+                        and not group.momentum_dumps_inside
+                        and (
+                            bool(observed & set(group.members))
+                            or self._begun_before_horizon(group)
+                        )
+                    )
+                    lead = self._slew_dump(pred)
+                    fire = not (dumped or last == obsid or under_way)
+                    if (
+                        lead is not None
+                        and lead.end <= float(block.entry.begin) + TIME_TOLERANCE_S
+                    ):
+                        direct = None
+                        if fixed and not fire:
+                            direct = self._slewed_directly(pred, block)
+                        if direct is not None:
+                            block = direct
+                        elif fire or fixed:
+                            taken = self._copy_for_reconnection(lead)
+                            taken.entry.obsid = SLEW_DUMP_OBSID + count
+                            count += 1
+                            if not fixed:
+                                self._fire_before_slew(taken, float(block.entry.begin))
+                            result.append(taken)
+                last = obsid
+                observed.add(obsid)
+                final = (block.steps or [block.entry])[-1]
+                dumped = bool(final.desaturation and final.activity_finishes)
+            result.append(block)
+            pred = block
+        return result
+
+    def _slewed_directly(self, pred: _Block | None, block: _Block) -> _Block | None:
+        """A copy of the observation ``block`` with the slew into it found
+        from ``pred``, for a block whose slew was found from a dump at a
+        fixed firing attitude that is not taken. The observation begins to
+        collect when it did. None where no slew from ``pred`` is allowed."""
+        earliest = self._earliest_start(pred)
+        floor = self._cadence_floor(block)
+        if floor is not None:
+            earliest = max(earliest, floor)
+        copy = self._copy_for_reconnection(block)
+        limit = self._idle_limit(pred, earliest, copy.ready)
+        slew = self._connect_to(pred, copy, earliest, None, limit)
+        if slew is None:
+            return None
+        self._apply_slew(copy, slew)
+        return copy
+
+    def _fire_before_slew(self, taken: _Block, slew_start: float) -> None:
+        """Move a dump that holds the attitude it finds from the end of the
+        entry before it to the last step from which it ends by
+        ``slew_start``, as dispatch takes the dump when it selects the next
+        observation. The wheels are then unloaded closest to that
+        observation. The dump stays where it is where the attitude cannot
+        be held idle until then or in the dump's mode from then."""
+        duration = float(taken.end) - float(taken.ready)
+        late = self.ctx.floor_step(slew_start - duration)
+        attitude = taken.attitude_out
+        if (
+            late <= taken.ready
+            or self.ctx.first_hold_violation(attitude, taken.ready, late, ACSMode.IDLE)
+            is not None
+            or self.ctx.first_hold_violation(
+                attitude,
+                late,
+                self.ctx.ceil_step(late + duration),
+                taken.entry.activity_mode,
+            )
+            is not None
+        ):
+            return
+        taken.ready, taken.end = late, late + duration
+        entry = taken.entry
+        entry.begin, entry.end = late, late + duration
+        entry.activity_hold_begin, entry.activity_hold_end = late, late + duration
+        if taken.slew is not None:
+            taken.slew = taken.slew.model_copy(
+                update={"slewstart": late, "slewend": late}
+            )
 
     @staticmethod
     def _minimum_sequence_end(
@@ -5316,12 +7075,31 @@ class PriorityScheduler:
         # End the observation at the step the attitude stops being allowed.
         assert entry.collection_begin is not None
         collection_end = violation - self.ctx.post_collection_for(int(entry.obsid))
-        if not _long_enough(collection_end - entry.collection_begin, ss_min):
+        collected = self._unpaused(
+            int(entry.obsid), entry.collection_begin, collection_end
+        )
+        if not _long_enough(collected, ss_min):
             return None
         entry.collection_end = collection_end
+        entry.collection_pauses = self.ctx.repoint_pauses(
+            int(entry.obsid), entry.collection_begin, collection_end
+        )
+        entry.exptime = collected
         entry.end = violation
         block.end = violation
         return self._science_departure(block, slew)
+
+    def _unpaused(self, obsid: int, begin: float, end: float) -> float:
+        """The seconds an observation of ``obsid`` collects over
+        ``[begin, end)``: the interval less its pauses for antenna repoints."""
+        return (
+            end
+            - begin
+            - sum(
+                stop - start
+                for start, stop in self.ctx.repoint_pauses(obsid, begin, end)
+            )
+        )
 
     def _science_departure(self, block: _Block, slew: Slew) -> _Block | None:
         """Finish a science block at the tracked departure state, after braking."""
@@ -5508,6 +7286,11 @@ class PriorityScheduler:
                 visit=request.visit if request.timed else None,
             )
             entry.exptime = step.duration_seconds
+            # A step keeps its duration: a pause for an antenna repoint is
+            # taken from what it collects.
+            entry.collection_pauses = self.ctx.repoint_pauses(
+                int(target.obsid), step_begin, step_end
+            )
             steps.append(entry)
             slews.append(step_slew)
             rest = self.ctx.science_rest(entry, step_slew)
@@ -5598,7 +7381,12 @@ class PriorityScheduler:
             ss_max=target.ss_max,
             visit=request.visit if request.timed else None,
         )
-        entry.exptime = collection_end - collection_begin
+        entry.collection_pauses = self.ctx.repoint_pauses(
+            int(target.obsid), collection_begin, collection_end
+        )
+        entry.exptime = self._unpaused(
+            int(target.obsid), collection_begin, collection_end
+        )
         return entry
 
     # ── Charging ─────────────────────────────────────────────────────────

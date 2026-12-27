@@ -647,9 +647,9 @@ The :class:`~conops.config.AttitudeControlSystem` defines slew performance and p
     estimated along a slew are those of the same profile. The time reserved before a
     ground-station pass and the idle-safety reserve allow for two rotations of 180
     degrees, each from rest to rest, which is at least as long as any blended slew.
-    The estimates that
-    do not have both rolls still assume a single rotation: the queue's own estimate
-    when it is used without ``QueueDITL`` and the sequential planner's estimate.
+    ``QueueScheduler`` and ``SequentialScheduler`` time their slews with the same
+    slew model. The queue's own estimate, which it uses when it is called with no
+    slew estimator, does not have both rolls and still assumes a single rotation.
 
 * ``stop_at_slew_waypoint`` (bool, default True): Whether a ``SUN_LINE_TWO_LEG`` slew comes to rest at the waypoint between its two legs. With False, the second leg starts before the first has stopped, as described under ``SUN_LINE_TWO_LEG`` above. The other slew algorithms cannot pass a waypoint without stopping, and a configuration that sets False with one of them is rejected.
 * ``slew_constraint`` (ConstraintConfig | None): Optional rust-ephem constraint for slew path planning. When it is set and ``slew_algorithm`` is ``CONSTRAINT_AVOIDING``, this constraint is used in place of the spacecraft's general pointing constraint, so that slewing and science pointing can have different safety margins.
@@ -1703,9 +1703,19 @@ The available weights are:
   candidates whose slews have short thermal settles, and it does so without a
   table as well. ``QueueDITL`` works the angle out from the same start attitude,
   target roll and time as its slew-time estimate, for every candidate, including
-  those of a category with ``skip_thermal_settling``. The weight is used in
-  dispatch only: the planning schedulers do not read it, as they do not read the
-  other weights in this list.
+  those of a category with ``skip_thermal_settling``. The planning schedulers
+  read this weight too, and none of the other weights in this list. When a
+  planner chooses the next request to place, it subtracts the weight times the
+  change of the slew from the snapshot it placed last (or from the first attitude
+  of the horizon) from the request's value. The schedulers that score a plan
+  (local search, CP-SAT, time network and the MIP schedulers) subtract the weight
+  times the change of the slew that the plan gives each snapshot from that
+  snapshot's value, down to zero at the lowest, so they compare two orders of
+  the same visits by the changes of all their slews. The CP-SAT-only and
+  MIP-only schedulers, whose solver models do not contain the term, also decode
+  their order with each pair of neighboring visits exchanged and keep an
+  exchange that scores higher. The merit recorded on a plan entry does not
+  include the term, as in dispatch.
 * ``config.targets.collection_time_weight`` - Merit reward per minute of useful
   science collection. Collection time is capped by the target visibility window,
   remaining target exposure, and ``ss_max``, the target's maximum snapshot
@@ -2724,8 +2734,7 @@ Each :class:`~conops.config.ObservationCategory` also has:
 * ``antenna_repoints`` (``allowed``, ``reported``, ``forbidden`` or ``pauses``,
   default ``allowed``): How an antenna repoint during one of the category's
   observations is treated. ``forbidden`` keeps the category's snapshots between
-  repoints. ``pauses`` stops collection for each repoint and is applied in dispatch
-  mode only (see :doc:`communications`)
+  repoints. ``pauses`` stops collection for each repoint (see :doc:`communications`)
 * ``repoint_reacquisition_seconds`` (float, default 0): With ``antenna_repoints:
   pauses``, the seconds after the antenna stops moving before the observation
   collects again
@@ -2734,11 +2743,11 @@ Each :class:`~conops.config.ObservationCategory` also has:
   `Science in eclipse`_)
 * ``interruptible`` (bool, default ``True``): Whether a Target of Opportunity may cut
   short the category's observations (see :doc:`target_of_opportunity`)
-* ``thruster_dumps_at_pointing`` (bool, default ``True``): Whether dispatch may
-  take a thruster dump while the spacecraft is at the pointing of one of the
+* ``thruster_dumps_at_pointing`` (bool, default ``True``): Whether a thruster
+  dump may be taken while the spacecraft is at the pointing of one of the
   category's observations. With ``False``, a dump that the capacity would force
-  there is taken before the slew to that pointing. The setting is applied in
-  dispatch mode only (see :doc:`momentum`)
+  there is taken before the slew to that pointing. Dispatch and the planners both
+  apply the setting (see :doc:`momentum`)
 * ``slew_instrument_modes`` (mapping of instrument name to mode name, default empty):
   The mode each named instrument is in during the slew into one of the category's
   observations. An instrument that is not named is in its mode called

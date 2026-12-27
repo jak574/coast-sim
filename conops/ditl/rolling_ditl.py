@@ -26,6 +26,7 @@ from ..schedulers.context import (
     tracking_rest,
 )
 from ..schedulers.local_search_scheduler import LocalSearchScheduler
+from ..schedulers.parallel import stretch_data
 from ..schedulers.priority_scheduler import PriorityScheduler, StartState
 from ..schedulers.recorder import (
     RecorderAmount,
@@ -37,9 +38,8 @@ from ..simulation.attitude import AttitudeState, AttitudeTrajectory
 from ..simulation.passes import Pass
 from ..simulation.slew import Slew
 from ..targets import Plan, PlanEntry, Pointing, ScheduledActivity, assign_obsids
-from ..targets.activity import refuse_dispatch_only
+from ..targets.activity import exclusion_starts, exclusion_waits, with_repeats
 from ..targets.merit import MeritModel
-from ..targets.plan_entry import ParallelActivity
 from ..targets.too import PLAIN_SNAPSHOT_MIN_S, UNBOUNDED_SNAPSHOT_S, TOORequest
 from .ditl import DITL
 from .ditl_log import DITLLog
@@ -293,9 +293,12 @@ class RollingHorizonDITL(DITL):
             calculate_field_of_regard=calculate_field_of_regard,
         )
         self.targets = list(targets)
-        refuse_dispatch_only(activities)
         self.activities = assign_obsids(activities)
         """Fixed-time activities every plan reserves."""
+        self._placed_activities: list[ScheduledActivity] = list(self.activities)
+        """The activities as the plan being built reserves them: each
+        repeat of a repeating activity is one of them (see
+        :meth:`_place_activities`)."""
         self.horizon = horizon
         self.context = horizon if context is None else context
         """How far ahead each replan plans; the horizon unless longer."""
@@ -336,42 +339,6 @@ class RollingHorizonDITL(DITL):
         """Science cutoff of an accepted cut, recorded only once it is flown."""
         self._next_replan: float | None = None
         self._series_begun = False
-        self.parallel_activities: list[dict[str, object]] = []
-        """Each stretch of a scheduled activity taken beside an observation
-        (``ScheduledActivity.parallel_lead_seconds``), in time order: the
-        activity's name and obsid, the observation's obsid and name, when
-        the stretch begins and ends, and whether it completed the activity."""
-        self._parallel_done: dict[int, float] = {}
-        """Seconds of each parallel activity taken so far, by its obsid."""
-        self._parallel_complete: set[int] = set()
-        self._parallel_slews: list[tuple[float, float]] = []
-        """When each slew flown ended, and the change of the Sun vector in
-        the body frame over it."""
-        self._parallel_host: PlanEntry | None = None
-        self._parallel_taken = False
-        """Whether an activity was completed beside an observation since the
-        last plan, whose block the next plan leaves out."""
-        self._parallel_whole: dict[int, ScheduledActivity] = {}
-        for activity in self.activities:
-            if not activity.parallel or activity.obsid is None:
-                continue
-            name = activity.for_instrument
-            assert name is not None
-            instrument = next(
-                (i for i in self.config.payload.instruments if i.name == name), None
-            )
-            own = (
-                instrument.mode(activity.instrument_modes[name])
-                if instrument is not None
-                else None
-            )
-            if own is None or not own.internal:
-                raise ValueError(
-                    f"parallel activity {activity.name!r} needs "
-                    f"{activity.instrument_modes[name]!r} to be an internal mode "
-                    f"of {name!r} (InstrumentMode.internal)"
-                )
-            self._parallel_whole[activity.obsid] = activity
 
     # ── Public API ────────────────────────────────────────────────────────
 
@@ -420,182 +387,7 @@ class RollingHorizonDITL(DITL):
                 self._finish_expired_entry(utime)
                 changed = had_active and self._active_entry is None
         changed = super()._execute_plan(utime) or changed
-        if self._parallel_whole and not self.acs.in_safe_mode:
-            self._take_activities_in_parallel(utime)
         return changed
-
-    def _command_entry(self, entry: PlanEntry, utime: float) -> bool:
-        """Leave out the block of an activity already completed beside
-        observations, where a plan committed before then still holds it."""
-        if (
-            entry_obstype(entry) == ObsType.ACTIVITY
-            and int(entry.obsid) in self._parallel_complete
-        ):
-            self.plan.entries = [e for e in self.plan.entries if e is not entry]
-            return False
-        return super()._command_entry(entry, utime)
-
-    def _activity_block_ahead(self, obsid: int, utime: float) -> bool:
-        """Whether the plan holds the whole of the activity's block after
-        ``utime``: none of it begun, and some of it planned."""
-        blocks = [
-            entry
-            for entry in self.plan.entries
-            if entry_obstype(entry) == ObsType.ACTIVITY and int(entry.obsid) == obsid
-        ]
-        return bool(blocks) and all(float(entry.begin) > utime for entry in blocks)
-
-    def _settled_for(self, activity: ScheduledActivity, utime: float) -> bool:
-        """Whether the spacecraft has been at rest long enough for
-        ``activity`` since the last slew that counts for it."""
-        if activity.settled_seconds <= 0.0:
-            return True
-        for stopped, change in reversed(self._parallel_slews):
-            if change >= activity.settled_sun_vector_change_deg:
-                return utime - stopped >= activity.settled_seconds
-        return utime - self.ustart >= activity.settled_seconds
-
-    def _take_activities_in_parallel(self, utime: float) -> None:
-        """Take a step of the first parallel activity that can be taken beside
-        the observation the plan is collecting now
-        (``ScheduledActivity.parallel_lead_seconds``).
-
-        An activity is taken while the plan still holds its whole block
-        ahead, its instrument is in a non-observing mode in the observation,
-        and the spacecraft has been settled for as long as the activity
-        asks. The stretch is recorded on the observation's entry and its
-        data stored. Once the whole activity is taken its block is left out:
-        the next plan, built at once where rapid replans are on, does not
-        hold it, and a block already committed is not commanded."""
-        host = self._active_entry
-        if host is not None and host is not self._parallel_host:
-            self._parallel_host = host
-            if float(host.slewtime or 0.0) > 0.0:
-                self._parallel_slews.append(
-                    (
-                        float(host.begin)
-                        + float(host.slewtime)
-                        - float(getattr(host, "settle_seconds", 0.0) or 0.0),
-                        float(getattr(host, "sun_vector_change_deg", 0.0) or 0.0),
-                    )
-                )
-        if (
-            host is None
-            or entry_obstype(host) not in PLAN_SCIENCE_OBSTYPES
-            or self.acs.acsmode != ACSMode.SCIENCE
-            or host.collection_begin is None
-            or host.collection_end is None
-            or not float(host.collection_begin) <= utime < float(host.collection_end)
-        ):
-            return
-        host_modes = host.instrument_modes_at(utime)
-        payload = self.config.payload
-        for obsid, activity in self._parallel_whole.items():
-            if obsid in self._parallel_complete or activity.parallel_from > utime:
-                continue
-            name = activity.for_instrument
-            assert name is not None
-            host_mode = host_modes.get(name)
-            if host_mode is not None and payload.observes_in(name, host_mode):
-                continue
-            if activity.parallel_only:
-                if utime >= activity.parallel_until:
-                    continue
-            elif not self._activity_block_ahead(obsid, utime):
-                continue
-            if not self._settled_for(activity, utime):
-                continue
-            self._take_parallel_step(activity, host, utime)
-            return
-
-    def _take_parallel_step(
-        self, activity: ScheduledActivity, host: PlanEntry, utime: float
-    ) -> None:
-        assert activity.obsid is not None and host.collection_end is not None
-        whole = float(activity.duration_seconds)
-        before = self._parallel_done.get(activity.obsid, 0.0)
-        left = whole - before
-        taken = min(float(self.step_size), left, float(host.collection_end) - utime)
-        if activity.parallel_only:
-            taken = min(taken, activity.parallel_until - utime)
-        if taken <= 0.0:
-            return
-        data_gb = float(activity.data_gb) * taken / whole
-        if data_gb > 0.0:
-            piece = activity.model_copy(update={"data_gb": data_gb})
-            self._add_activity_data(
-                data_gb,
-                piece.plan_entry(
-                    self.config,
-                    (float(self.acs.ra), float(self.acs.dec), float(self.acs.roll)),
-                    begin=utime,
-                ),
-            )
-        end = utime + taken
-        stretches = host.parallel_activities
-        last = stretches[-1] if stretches else None
-        record = self.parallel_activities[-1] if self.parallel_activities else None
-        if (
-            last is not None
-            and record is not None
-            and last.obsid == activity.obsid
-            and last.end == utime
-            and record["host_obsid"] == host.obsid
-            and record["end"] == utime
-        ):
-            stretches[-1] = last.model_copy(
-                update={"end": end, "data_gb": last.data_gb + data_gb}
-            )
-            record["end"] = end
-        else:
-            stretches.append(
-                ParallelActivity(
-                    name=activity.name,
-                    obsid=activity.obsid,
-                    begin=utime,
-                    end=end,
-                    instrument_modes=activity.parallel_mode,
-                    data_gb=data_gb,
-                )
-            )
-            record = {
-                "name": activity.name,
-                "obsid": activity.obsid,
-                "host_obsid": host.obsid,
-                "host_name": host.name,
-                "begin": utime,
-                "end": end,
-                "completed": False,
-            }
-            self.parallel_activities.append(record)
-            self.log.log_event(
-                utime=utime,
-                event_type="ACTIVITY",
-                description=(
-                    f"Scheduled activity {activity.name} taken beside "
-                    f"{host.name} (obsid={host.obsid}), "
-                    f"{before:.0f}s of {whole:.0f}s done before"
-                ),
-                obsid=activity.obsid,
-                acs_mode=self.acs.acsmode,
-            )
-        self._parallel_done[activity.obsid] = before + taken
-        if left <= taken:
-            record["completed"] = True
-            self._parallel_complete.add(activity.obsid)
-            # A parallel-only activity has no block for a new plan to leave out.
-            if not activity.parallel_only:
-                self._parallel_taken = True
-            self.log.log_event(
-                utime=end,
-                event_type="ACTIVITY",
-                description=(
-                    f"Scheduled activity {activity.name} completed beside "
-                    "observations: no block is held for it"
-                ),
-                obsid=activity.obsid,
-                acs_mode=self.acs.acsmode,
-            )
 
     def _credit_collection(self, entry: PlanEntry, start: float, stop: float) -> None:
         """Credit collected science to the target that requested it."""
@@ -714,8 +506,6 @@ class RollingHorizonDITL(DITL):
                     reverse=True,
                 )
         begun, self._series_begun = self._series_begun, False
-        # A block no longer needed frees its time for science.
-        begun, self._parallel_taken = begun or self._parallel_taken, False
         if scheduled:
             return ReplanReason.SCHEDULED, triggers
         if triggers or (begun and self.rapid_replans):
@@ -1053,7 +843,19 @@ class RollingHorizonDITL(DITL):
         committed, dropped = self._committed_at(cutoff)
         leading = [*committed, *pinned]
         targets = self._planning_targets(leading, cut_entry=cut_entry)
+        repeat_from, repeat_begin_by = self._place_activities(leading)
         start_state = self._start_state(leading, utime, cutoff)
+        if start_state is not None:
+            start_state = start_state.model_copy(
+                update={
+                    "activities_placed": True,
+                    "exclusion_waits": exclusion_waits(
+                        self.activities, self.targets, self._category_name
+                    ),
+                    "repeat_from": repeat_from,
+                    "repeat_begin_by": repeat_begin_by,
+                }
+            )
         start = start_state.time if start_state is not None else cutoff
         horizon_end = min(utime + self.horizon.total_seconds(), self.uend)
         if horizon_end <= start:
@@ -1137,8 +939,13 @@ class RollingHorizonDITL(DITL):
                 activity_starts[obsid] = min(activity_starts.get(obsid, began), began)
         activity_holds: dict[int, tuple[float, float]] = {}
         activities = []
-        for activity in self.activities:
+        taken = self._parallel_taken_at(leading, utime)
+        for activity in self._placed_activities:
             assert activity.obsid is not None
+            if activity.during_slew is not None:
+                # Tied to slews, with no time of its own to bring forward.
+                activities.append(activity)
+                continue
             actual_start = activity_starts.get(activity.obsid)
             if activity.begin < self.ustart:
                 assumed = activity.hold_start_for_run(self.ustart)
@@ -1154,18 +961,20 @@ class RollingHorizonDITL(DITL):
                 # being in use. It is not offered again, since it could no
                 # longer be reserved.
                 continue
-            if activity.obsid in self._parallel_complete or activity.parallel_only:
-                continue  # Taken whole beside observations, or only there.
+            # What was taken in parallel, flown or committed, is not held
+            # or taken again.
+            beside = min(activity.duration_seconds, taken.get(activity.obsid, 0.0))
+            if activity.parallel_only:
+                # Never a block: the planner takes what is left of it, from
+                # the whole activity and ``StartState.parallel_taken``.
+                if beside < activity.duration_seconds:
+                    activities.append(activity)
+                continue
             begin = max(start, activity.begin)
             # A queued request still needs its full duration, even if overdue.
-            duration = activity.duration_seconds
-            beside = 0.0
+            duration = activity.duration_seconds - beside
             if actual_start is not None:
                 duration -= begin - actual_start
-            else:
-                # What was taken beside observations is not held again.
-                beside = min(duration, self._parallel_done.get(activity.obsid, 0.0))
-                duration -= beside
             if duration <= 0:
                 continue  # Already completed by the committed entries.
             if actual_start is not None:
@@ -1437,6 +1246,18 @@ class RollingHorizonDITL(DITL):
         )
         volumes: list[RecorderAmount] = [0.0] * ledger.segments
         for entry in committed:
+            # The stretches of parallel activities still to be flown beside
+            # the entry store their data step by step.
+            for stretch in entry.parallel_activities:
+                for piece in stretch_data(
+                    stretch,
+                    utime,
+                    min(start, float(entry.end)),
+                    self.step_size,
+                    self.config,
+                ):
+                    for segment, volume in ledger.activity_additions(piece):
+                        volumes[segment] = combine_amounts(volumes[segment], volume)
             if (
                 entry_obstype(entry) == ObsType.ACTIVITY
                 and utime <= activity_data_time(entry) < start
@@ -1452,7 +1273,7 @@ class RollingHorizonDITL(DITL):
                 continue
             for segment, volume in ledger.science_additions(
                 entry,
-                end - begin,
+                end - begin - entry.paused_seconds_between(begin, end),
                 begin,
                 # Already collecting: its fixed amount is on the recorder.
                 include_fixed=float(entry.collection_begin) >= utime,
@@ -1535,6 +1356,24 @@ class RollingHorizonDITL(DITL):
                     )
                 add(addition)
                 cursor = max(cursor, addition.end)
+            # The stretches of parallel activities still to be flown beside
+            # the entry draw the power of their own modes.
+            for stretch in entry.parallel_activities:
+                more = ledger.beside_draw(
+                    entry,
+                    stretch.instrument_modes,
+                    max(float(stretch.begin), utime),
+                    min(float(stretch.end), float(entry.end), start),
+                )
+                if any(more.values()):
+                    add(
+                        Addition(
+                            min(more),
+                            max(more) + self.step_size,
+                            sum(more.values()),
+                            tuple(more.values()),
+                        )
+                    )
             previous = self._rest_after(entry)[1]
         if start > cursor:
             add(ledger.hold_addition(previous, ACSMode.IDLE, cursor, start))
@@ -1720,6 +1559,9 @@ class RollingHorizonDITL(DITL):
                 time=max(cutoff, rest_time),
                 attitude=attitude,
                 instrument_last_used=self._instrument_last_used(committed, cutoff),
+                last_ended=self._last_ended(committed),
+                **self._slew_dump_start(committed),  # type: ignore[arg-type]
+                **self._parallel_start(committed, utime, cutoff),  # type: ignore[arg-type]
             )
         # Before the first command, the real ACS may already have an explicit
         # initial pose. With no pending entry, keep the pose it actually holds;
@@ -1728,7 +1570,137 @@ class RollingHorizonDITL(DITL):
             time=cutoff,
             attitude=(float(self.acs.ra), float(self.acs.dec), float(self.acs.roll)),
             instrument_last_used=self._instrument_last_used(committed, cutoff),
+            last_ended=self._last_ended(committed),
+            **self._parallel_start(committed, utime, cutoff),  # type: ignore[arg-type]
+            **self._slew_dump_start(committed),  # type: ignore[arg-type]
         )
+
+    @staticmethod
+    def _slew_dump_start(committed: Sequence[PlanEntry]) -> dict[str, object]:
+        """What a new plan needs to go on taking a thruster dump before each
+        slew to another request (``thruster_dump.before_every_slew``): the
+        request the last observation slew among the ``committed`` entries
+        goes to, and whether a dump ends after that slew."""
+        last: int | None = None
+        dumped = False
+        for entry in sorted(committed, key=lambda e: float(e.begin)):
+            if entry_obstype(entry) in PLAN_SCIENCE_OBSTYPES:
+                last = int(entry.obsid)
+                dumped = False
+            if entry.desaturation and entry.activity_finishes:
+                dumped = True
+        return {"last_slewed_to": last, "dumped_since_slew": dumped}
+
+    def _category_name(self, target: object) -> str:
+        """The name of the observation category of ``target``."""
+        categories = self.config.observation_categories
+        return str(categories.get_category(int(getattr(target, "obsid"))).name)
+
+    def _place_activities(
+        self, committed: Sequence[PlanEntry]
+    ) -> tuple[dict[int, float], dict[int, float]]:
+        """Set the activities the next plan reserves, with the repeats of
+        each repeating activity and each activity moved clear of its
+        exclusions (see :func:`~conops.targets.activity.with_repeats`).
+
+        A repeat that has begun among the ``committed`` entries, as a block
+        or as a stretch beside an observation, fixes the window of the
+        repeat after it, and an activity whose block has begun is not
+        moved. Returns the earliest a part of each repeat may be taken
+        beside an observation and the latest its first part may begin, by
+        obsid."""
+        began: dict[int, float] = {}
+        held: set[int] = set()
+        for entry in committed:
+            if entry_obstype(entry) == ObsType.ACTIVITY:
+                obsid = int(entry.obsid)
+                hold = float(
+                    entry.activity_hold_begin
+                    if entry.activity_hold_begin is not None
+                    else entry.begin
+                )
+                began[obsid] = min(began.get(obsid, hold), hold)
+                held.add(obsid)
+            for stretch in entry.parallel_activities:
+                at = float(stretch.begin)
+                if stretch.obsid is not None and at < float(entry.end):
+                    began[stretch.obsid] = min(began.get(stretch.obsid, at), at)
+
+        def clear(activity: ScheduledActivity) -> ScheduledActivity:
+            if (
+                not activity.exclusions
+                or activity.parallel_only
+                or activity.obsid in held
+            ):
+                return activity
+            return activity.clear_of(
+                exclusion_starts(activity, self.targets, self._category_name)
+            )
+
+        self._placed_activities, earliest, begin_by = with_repeats(
+            self.activities,
+            run_begin=self.ustart,
+            run_end=self.uend,
+            clear=clear,
+            started=began,
+        )
+        return earliest, begin_by
+
+    def _parallel_taken_at(
+        self, committed: Sequence[PlanEntry], utime: float
+    ) -> dict[int, float]:
+        """Seconds of each parallel activity taken once the ``committed``
+        entries are flown, by the activity's obsid: what has been flown by
+        ``utime``, and what the stretches on those entries take after it."""
+        taken = dict(self._parallel_done)
+        for entry in committed:
+            for stretch in entry.parallel_activities:
+                # An entry cut short by an interrupt flies no stretch past
+                # its new end.
+                ahead = min(float(stretch.end), float(entry.end)) - max(
+                    float(stretch.begin), utime
+                )
+                if ahead > 0.0 and stretch.obsid is not None:
+                    taken[stretch.obsid] = taken.get(stretch.obsid, 0.0) + ahead
+        return taken
+
+    def _parallel_start(
+        self, committed: Sequence[PlanEntry], utime: float, cutoff: float
+    ) -> dict[str, object]:
+        """What a new plan needs to go on taking the parallel activities
+        (see :class:`~conops.schedulers.priority_scheduler.StartState`)."""
+        taken = self._parallel_taken_at(committed, utime)
+        only = {a.obsid for a in self._placed_activities if a.parallel_only}
+        slews = {
+            id(entry): (
+                float(entry.begin)
+                + float(entry.slewtime)
+                - float(getattr(entry, "settle_seconds", 0.0) or 0.0),
+                float(getattr(entry, "sun_vector_change_deg", 0.0) or 0.0),
+            )
+            for entry in [*self.plan.entries, *committed]
+            if entry_obstype(entry) in PLAN_SCIENCE_OBSTYPES
+            and float(entry.slewtime or 0.0) > 0.0
+            and float(entry.begin) < cutoff
+        }
+        observed = [
+            entry
+            for entry in committed
+            if entry_obstype(entry) in PLAN_SCIENCE_OBSTYPES
+        ]
+        last = max(observed, key=lambda e: float(e.begin), default=None)
+        target = self._target_for(int(last.obsid)) if last is not None else None
+        return {
+            "last_observed": None
+            if last is None
+            else (
+                int(last.obsid),
+                str(last.name if target is None else target.name),
+                self.merit_model.categories.get_category(int(last.obsid)).name,
+            ),
+            "parallel_taken": {k: v for k, v in taken.items() if k in only},
+            "parallel_slews": tuple(sorted(slews.values())),
+        }
 
     def _instrument_last_used(
         self, committed: Sequence[PlanEntry], cutoff: float
@@ -1746,6 +1718,37 @@ class RollingHorizonDITL(DITL):
             last[name] = max(last.get(name, ended), ended)
         return last
 
+    def _last_ended(
+        self, committed: Sequence[PlanEntry]
+    ) -> dict[tuple[str, str | int], float]:
+        """When each request, observation category and scheduled activity
+        last ends among the entries flown and committed, for the requests
+        that wait after it (``Pointing.wait_after``): the end of an
+        observation's collection, of an activity's block and of a stretch
+        of an activity taken beside an observation."""
+        last: dict[tuple[str, str | int], float] = {}
+        if not any(target.wait_after for target in self.targets) and not any(
+            activity.exclusions for activity in self.activities
+        ):
+            return last
+
+        def note(key: tuple[str, str | int], end: float) -> None:
+            last[key] = max(last.get(key, end), end)
+
+        categories = self.config.observation_categories
+        for entry in committed:
+            kind = entry_obstype(entry)
+            if kind == ObsType.ACTIVITY:
+                note(("activity", str(entry.name)), float(entry.end))
+            elif kind in PLAN_SCIENCE_OBSTYPES and entry.collection_end is not None:
+                obsid = int(entry.obsid)
+                end = float(entry.collection_end)
+                note(("request", obsid), end)
+                note(("category", categories.get_category(obsid).name), end)
+            for stretch in entry.parallel_activities:
+                note(("activity", stretch.name), float(stretch.end))
+        return last
+
     @property
     def skipped_activities(self) -> list[ScheduledActivity]:
         """The activities that may be skipped while their instrument is
@@ -1758,7 +1761,7 @@ class RollingHorizonDITL(DITL):
         }
         return [
             activity
-            for activity in self.activities
+            for activity in self._placed_activities
             if activity.skippable
             and activity.obsid not in held
             and activity.latest_start + activity.duration_seconds <= self.uend
@@ -1808,7 +1811,12 @@ class RollingHorizonDITL(DITL):
             for k, (b0, b1) in enumerate(allocation.bins):
                 if b0 <= begin < b1:
                     per_bin = used.setdefault(int(entry.obsid), {})
-                    per_bin[k] = per_bin.get(k, 0.0) + float(end) - float(begin)
+                    per_bin[k] = (
+                        per_bin.get(k, 0.0)
+                        + float(end)
+                        - float(begin)
+                        - entry.paused_seconds_between(float(begin), float(end))
+                    )
                     break
         return used
 
