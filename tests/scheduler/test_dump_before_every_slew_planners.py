@@ -10,6 +10,7 @@ from conops.common import ACSMode, ObsType
 from conops.common.vector import angular_separation
 from conops.config import (
     ActivityAttitude,
+    Battery,
     MissionConfig,
     ObservationGroup,
     ObservationGroups,
@@ -37,6 +38,9 @@ from .planning_scenario import (
     run_kind,
 )
 from .test_dump_placement_planners import CAPACITY, LEVEL, STEP, dump_config, stored
+from .test_parallel_activities import IMAGER
+from .test_parallel_activities import _config as two_instruments
+from .test_parallel_activities_planners import flown, part_fits, planned
 
 FIRING = 120.0
 FIRST, SECOND, THIRD, FOURTH, AWAY = PATCH
@@ -387,12 +391,20 @@ def _away(sky: tuple[float, float] = AWAY) -> ActivityAttitude:
 
 
 def _return_after_a_hold(
-    kind: SchedulerKind, mode: SchedulerMode, held_at: tuple[float, float]
+    kind: SchedulerKind,
+    mode: SchedulerMode,
+    held_at: tuple[float, float],
+    lamp: list[ScheduledActivity] | None = None,
 ) -> DITL:
     """A run whose dumps fire at the fixed attitude ``AWAY``, with a hold at
     ``held_at`` between two snapshots of request 1 and a second request
-    after them."""
+    after them. With ``lamp``, a list of parallel activities that may be
+    empty, the payload has an imager that observes and a spectrograph the
+    activities use, and the plan may draw 412.2 Wh from the battery."""
     config = _config(attitude=_away())
+    if lamp is not None:
+        config.payload = two_instruments().payload
+        config.battery = Battery(watthour=10_000.0, planning_level=0.95878)
     hold = ScheduledActivity(
         name="Hold",
         begin=T0 + 35 * MIN,
@@ -404,7 +416,9 @@ def _return_after_a_hold(
         make_target(config, 1, *FIRST, minutes=40, snapshot=20, deadline=T0 + 55 * MIN),
         _target(config, 2, SECOND, 20, opens=70),
     ]
-    return _run(config, kind, mode, targets, 20 * MIN, [hold])
+    for target in targets if lamp is not None else ():
+        target.instrument_modes = {IMAGER: "SCIENCE"}
+    return _run(config, kind, mode, targets, 20 * MIN, [hold, *(lamp or [])])
 
 
 @pytest.mark.parametrize("held_at", [AWAY, FOURTH], ids=["firing", "elsewhere"])
@@ -427,6 +441,36 @@ def test_no_dump_at_a_fixed_attitude_follows_an_activity_inside_a_request(
         assert sum(end - begin for begin, end in collection_spans(run, 1)) == (
             pytest.approx(40 * MIN, abs=2 * STEP)
         )
+
+
+@pytest.mark.parametrize("mode", MODE_PARAMS)
+@pytest.mark.parametrize("kind", KIND_PARAMS)
+def test_a_stretch_beside_a_directly_slewed_snapshot_counts_against_the_battery(
+    kind: SchedulerKind, mode: SchedulerMode
+) -> None:
+    """The second snapshot of request 1 is written with a slew from the
+    hold, where its slew was found from a dump that is not taken. A parallel
+    activity that draws 0.5 Wh more a minute may be taken beside the first
+    snapshot, and the plan without it leaves 2.2 Wh above the planning
+    level. Four minutes of it are taken, the battery stays at or above the
+    level, and both requests are observed as they are without it."""
+    plain = _return_after_a_hold(kind, mode, AWAY, lamp=[])
+    run = _return_after_a_hold(kind, mode, AWAY, lamp=[part_fits()])
+    assert _flown(run) == _flown(plain) == ["dump", "1", "Hold", "1", "dump", "2"]
+    for obsid in (1, 2):
+        assert collection_spans(run, obsid) == collection_spans(plain, obsid)
+    assert sum(end - begin for begin, end in collection_spans(run, 1)) == (
+        pytest.approx(40 * MIN, abs=2 * STEP)
+    )
+    assert sum(end - begin for begin, end in collection_spans(run, 2)) == (
+        pytest.approx(20 * MIN, abs=STEP)
+    )
+    assert min(plain.batterylevel) == pytest.approx(0.9590, abs=1e-6)
+    assert min(run.batterylevel) >= 0.95878
+    assert ACSMode.SAFE not in run.mode
+    ((begin, end),) = planned(run)
+    assert end - begin == 4 * MIN
+    assert flown(run) == pytest.approx(4 * MIN)
 
 
 def test_dispatch_takes_no_dump_after_an_activity_inside_a_request() -> None:

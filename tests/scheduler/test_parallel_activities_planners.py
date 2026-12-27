@@ -4,6 +4,7 @@ flies the plan puts the instrument in the activity's mode, stores the
 stretch's data and counts its time once."""
 
 from collections.abc import Callable
+from datetime import timedelta
 from math import ceil
 
 import pytest
@@ -19,10 +20,12 @@ from conops.config import (
     SchedulerMode,
 )
 from conops.ditl import DITL, RollingHorizonDITL
-from conops.targets import ActivitySlew, Pointing, ScheduledActivity
+from conops.schedulers import PriorityScheduler
+from conops.targets import ActivitySlew, Plan, Pointing, ScheduledActivity
 from conops.targets.sequence import ObservationSequence, SequenceStep
 
 from .planning_scenario import (
+    BEGIN,
     HOUR,
     KIND_PARAMS,
     MIN,
@@ -684,6 +687,28 @@ class TestBatteryLevel:
         assert ACSMode.SAFE not in ditl.mode
         if mode is SchedulerMode.ROLLING:
             assert any(begin < r.utime < end for r in ditl.replans)
+
+
+def test_no_stretch_that_draws_more_is_taken_without_a_battery_forecast() -> None:
+    """The battery forecast is made from the blocks the scheduler wrote its
+    plan from. Eight minutes of the activity fit beside those entries. For
+    copies of the entries there is no forecast, and no part of the activity,
+    which draws more power than the idle instrument, is taken."""
+    config = tight_battery()
+    scheduler = PriorityScheduler(
+        config,
+        _targets(config),
+        BEGIN,
+        BEGIN + timedelta(hours=8),
+        activities=[part_fits()],
+    )
+    plan = scheduler.schedule()
+    assert [s.end - s.begin for e in plan for s in e.parallel_activities] == [8 * MIN]
+    copies = Plan(
+        entries=[e.model_copy(update={"parallel_activities": []}) for e in plan]
+    )
+    again = scheduler._attach_parallel_activities(copies)
+    assert not any(e.parallel_activities for e in again)
 
 
 def test_a_new_plan_starts_from_what_the_committed_stretches_leave() -> None:

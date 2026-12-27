@@ -390,6 +390,7 @@ class LocalSearchScheduler(PriorityScheduler):
         self.incumbent_retained = True
         self.score = incumbent.score
         self.timeline, self.plan = incumbent.timeline, incumbent.plan
+        self._flown = incumbent._flown
         self.dumps, self.unplaced = incumbent.dumps, incumbent.unplaced
         self.ctx = incumbent.ctx
         self._ledger, self._battery = incumbent._ledger, incumbent._battery
@@ -958,6 +959,7 @@ class LocalSearchScheduler(PriorityScheduler):
             return plan
         self.score = trial.score
         self.timeline, self.plan = trial.timeline, filled
+        self._flown = trial._flown
         self.unplaced = trial.unplaced
         self._kept_priority_plan = True
         self.log.add_events(trial.log.events)
@@ -1186,6 +1188,7 @@ class LocalSearchScheduler(PriorityScheduler):
         )
         self._log(self.ctx.ustart, message)
         self.timeline, self.plan = trial.timeline, trial.plan
+        self._flown = trial._flown
         return self.plan
 
     # ── Objective ────────────────────────────────────────────────────────
