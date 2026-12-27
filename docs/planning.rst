@@ -2244,7 +2244,9 @@ while it builds the plan:
   selected.
 * A request with ``collect_at_opening`` is selected on the last step from which its
   slew and setup end by the opening, and the ``collection_begin`` of its entry is the
-  opening. The observation before it ends when the slew from its own attitude to the
+  opening. The queue counts its minimum snapshot from the opening, so the request is
+  passed over when less than the minimum is left between the opening and the end of
+  the plan. The observation before it ends when the slew from its own attitude to the
   request has to begin (see `Timed requests in dispatch`_).
 
 Limitations

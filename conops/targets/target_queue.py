@@ -466,6 +466,10 @@ class TargetQueue:
         collection_start, collection_end = self._timing(target).collection_window(
             utime, float(target.slewtime if slewtime is None else slewtime), end
         )
+        collection_start = min(
+            collection_end,
+            collection_start + self._opening_wait(target, utime, slewtime),
+        )
         window_seconds = max(0.0, collection_end - collection_start)
         max_snapshot = float(target.ss_max)
         overhead = self._visit_overhead(target)
@@ -812,6 +816,23 @@ class TargetQueue:
         if not self._collects_at_opening(target):
             return None
         return self._bounds(target, utime)[0]
+
+    def _opening_wait(
+        self, target: Pointing, utime: float, slewtime: float | None = None
+    ) -> float:
+        """Seconds an observation of ``target`` selected at ``utime`` waits
+        for its opening after its slew and setup, in a plan built from the
+        queue (:attr:`plan_end` is set). Zero in dispatch, which holds the
+        collection to the opening itself and checks the snapshot again from
+        there when it flies the slew."""
+        if self.plan_end is None:
+            return 0.0
+        opening = self.collection_opening(target, utime)
+        if opening is None:
+            return 0.0
+        slew = float(target.slewtime if slewtime is None else slewtime)
+        ready = utime + max(0.0, slew) + self._timing(target).setup_seconds
+        return max(0.0, opening - ready)
 
     def _finished(self, target: Pointing) -> bool:
         """Whether ``target`` takes no more science: done, or with less
@@ -1824,6 +1845,7 @@ class TargetQueue:
                     float(visibility_window[1]),
                     utime
                     + target.slewtime
+                    + self._opening_wait(target, utime)
                     + collection
                     + timing.total_seconds
                     + self._visit_overhead(target),

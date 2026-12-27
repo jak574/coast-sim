@@ -279,3 +279,33 @@ class TestPlanEnd:
         assert plan[-1].end <= T0 + HOUR
         assert long.exptime == 70 * MIN and not long.done
         assert short.exptime == 0 and short.done
+
+    @pytest.mark.parametrize(
+        "seconds, ss_min, collected",
+        [(5400, 30, 0), (5430, 30, 1800), (5400, 10, 1770)],
+    )
+    def test_minimum_is_counted_from_the_opening_a_selection_waits_for(
+        self, seconds: int, ss_min: int, collected: int
+    ) -> None:
+        config = make_config(HOURS, open_sky=True)
+        # A 30 minute request collected from an opening 30 seconds after a
+        # dispatch step, so its slew and setup end before the opening.
+        opening = T0 + 3630
+        request = make_target(
+            config, 1, 40.0, 0.0, minutes=30, ss_min=ss_min, earliest_start=opening
+        )
+        request.collect_at_opening = True
+        queue = TargetQueue(config=config, ephem=config.constraint.ephem)
+        queue.add_request(request)
+        end = BEGIN + timedelta(seconds=seconds)
+
+        plan = QueueScheduler(queue, BEGIN, end).schedule()
+
+        assert [(e.collection_begin, e.collection_end) for e in plan] == (
+            [(opening, opening + collected)] if collected else []
+        )
+        assert request.exptime == 30 * MIN - collected
+        if collected:
+            assert plan[0].begin + plan[0].slewtime < opening
+            run = replay(config, plan, end=END, pose=(0.0, 0.0, 0.0))
+            assert collected_seconds(run, 1) == collected
