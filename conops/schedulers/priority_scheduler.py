@@ -3015,11 +3015,11 @@ class PriorityScheduler:
         """Whether the plan places ``target`` at its opening before it
         places other science: it collects at its opening
         (``Pointing.collect_at_opening``), it is not in a consecutive group,
-        and it has an opening after the plan begins. For a target with visit
-        windows that is the start of a window; which of them are still to
-        visit is decided with its request (see :meth:`_requests`). For any
-        other target it is an earliest start of its own, and none of the
-        target has been collected, committed or placed."""
+        and it has an opening after the plan begins (see :meth:`_opens_at`).
+        For a target with visit windows that is the opening of a window;
+        which of them are still to visit is decided with its request (see
+        :meth:`_requests`). For any other target it is its earliest start,
+        and none of the target has been collected, committed or placed."""
         obsid = int(target.obsid)
         if getattr(target, "collect_at_opening", False) is not True or any(
             obsid in group.members
@@ -3028,11 +3028,11 @@ class PriorityScheduler:
             return False
         if target.visit_windows:
             return any(
-                window.start > self.ctx.ustart for window in target.visit_windows
+                self._opens_at(target, window.start) > self.ctx.ustart
+                for window in target.visit_windows
             )
         return (
-            target.earliest_start is not None
-            and float(target.earliest_start) > self.ctx.ustart
+            self._opens_at(target, target.earliest_start) > self.ctx.ustart
             and not target.collected_seconds > 0.0
             and not self.reserved_seconds.get(obsid, 0.0) > 0.0
             and not any(
@@ -3040,6 +3040,17 @@ class PriorityScheduler:
                 for block in self.timeline
                 if not block.is_fixed
             )
+        )
+
+    def _opens_at(self, target: Pointing, own: float | None) -> float:
+        """When ``target`` may begin collecting, as its request has it (see
+        ``_Request.earliest_start``): ``own``, its earliest start or the
+        start of one of its visit windows, or the start of its observation
+        group's window where that is later. Minus infinity with neither."""
+        group = self.config.observation_groups.group_of(int(target.obsid))
+        starts = (own, group.window_start if group is not None else None)
+        return max(
+            (float(start) for start in starts if start is not None), default=-inf
         )
 
     def _place_at_openings(self) -> None:
@@ -4316,7 +4327,7 @@ class PriorityScheduler:
                     for k, window in enumerate(target.visit_windows)
                     if k not in visited
                     and window.deadline >= self.ctx.ustart
-                    and window.start > opens_after
+                    and self._opens_at(target, window.start) > opens_after
                 ]
                 remaining = target.per_visit_seconds * len(candidates)
                 if getattr(target, "any_visit_window", False) is True:

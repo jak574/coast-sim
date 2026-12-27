@@ -5,6 +5,7 @@ before it runs up to the slew to it."""
 import pytest
 
 from conops.config import MissionConfig, SchedulerKind, SchedulerMode
+from conops.config.observation_groups import ObservationGroup, ObservationGroups
 from conops.ditl import DITL, RollingHorizonDITL
 from conops.targets import Pointing, visit_windows
 
@@ -116,6 +117,39 @@ def test_a_visit_collects_at_the_opening_of_its_visit_window(
     assert _filler_before_opening(run) >= 10 * MIN
     assert all(end <= OPENING or begin >= spans[0][1] for begin, end in filler)
     assert sum(end - begin for begin, end in filler) == pytest.approx(180 * MIN)
+
+
+@pytest.mark.parametrize("own", ["no_start", "window_open_before_the_run"])
+@pytest.mark.parametrize("mode", MODE_PARAMS)
+@pytest.mark.parametrize("kind", KIND_PARAMS)
+def test_the_request_collects_at_the_opening_of_its_group_window(
+    kind: SchedulerKind, mode: SchedulerMode, own: str
+) -> None:
+    """The request's observation group, which is not consecutive, has a
+    window that opens an hour into the run. The request has no earliest
+    start of its own, or a visit window that opened before the run began."""
+    config = make_config(HOURS, open_sky=True)
+    if own == "no_start":
+        targets = _targets(config)
+        targets[1].earliest_start = None
+    else:
+        targets = _targets(config, openings=(-10 * MIN,), slack=SLACK + 70 * MIN)
+    config.observation_groups = ObservationGroups(
+        groups=[
+            ObservationGroup(name="bin", members=[TIMED], window_start=T0 + OPENING)
+        ]
+    )
+    run = run_kind(config, kind, mode, targets, replan_seconds=REPLAN)
+    spans = collection_spans(run, TIMED)
+    assert len(spans) == 1
+    assert spans[0] == pytest.approx((OPENING, OPENING + 30 * MIN))
+    filler = collection_spans(run, FILLER)
+    assert _filler_before_opening(run) >= 10 * MIN
+    assert all(end <= OPENING or begin >= spans[0][1] for begin, end in filler)
+    assert sum(end - begin for begin, end in filler) == pytest.approx(180 * MIN)
+    if isinstance(run, RollingHorizonDITL):
+        replans = [record.utime - run.ustart for record in run.replans]
+        assert any(0 < at < OPENING for at in replans)
 
 
 @pytest.mark.parametrize("mode", MODE_PARAMS)

@@ -2248,8 +2248,11 @@ that has not collected yet. For a request with visit windows the planner reserve
 visit in each window that opens after the start of the plan and has no visit yet, in
 the order of the windows, and each of those visits begins collecting when its window
 opens. A visit whose window was already open when the plan began, or that could not
-be placed in this step, is placed with the other science, anywhere in its window. A
-request in a consecutive group
+be placed in this step, is placed with the other science, anywhere in its window.
+Where the request is in an observation group whose ``window_start`` is later than
+the request's own ``earliest_start`` or the start of its visit window, or the request
+has no earliest start of its own, the opening the planner reserves is the group's
+``window_start``, as in dispatch. A request in a consecutive group
 is placed as it is without the setting, and a request without the setting is placed
 by merit, which can put it after an observation of higher merit that covers its
 opening. The ``mip_only`` planner selects each observation in whole slots

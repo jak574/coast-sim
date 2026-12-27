@@ -147,8 +147,9 @@ class Pointing(PlanEntry):
             "when its window "
             "opens, and collection begins a slew and the setup later. The "
             "planners place a request that sets it at its earliest start, "
-            "or at the start of each visit window that has yet to open, "
-            "before they place other science"
+            "or at the start of each visit window that has yet to open, or "
+            "at its group's start where that is later, before they place "
+            "other science"
         ),
     )
     observe_after: list[int] = Field(
