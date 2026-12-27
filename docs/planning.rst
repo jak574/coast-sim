@@ -1508,8 +1508,17 @@ whose window would close while the group runs, does not wait for a held follower
 follower's own ``earliest_start``, ``deadline`` and visit windows apply as usual, so
 a follower whose deadline passes while it waits is not observed.
 
-``observe_after`` is honored by dispatch only. A planning scheduler raises an error
-when it is given a target that sets it, in a planned run and in rolling replanning.
+The planning schedulers apply ``observe_after`` in a planned run and in rolling
+replanning. A planner places a snapshot of the follower only after the snapshots
+that use the exposure of every request it lists, counting the exposure those
+requests had collected before the plan began, so in a rolling run a request that was
+observed before a replan releases its followers in the new plan. A follower of a
+request that the plan does not observe in full, or that is not among the planner's
+targets, is left out of that plan and reported as unplaced. A planner ranks the
+follower by its own merit and does not raise the rank of the requests it follows.
+The MIP-only and CP-SAT-only planners (``mip_only`` and ``cp_sat_only``) solve a
+model that does not contain the order, so they solve it again without a follower
+that the first solution could not place after the requests it follows.
 
 A member of a consecutive group that names a request outside its group can stop
 dispatch from selecting any target: once the group is under way it holds back the
@@ -1583,8 +1592,26 @@ start is held as a block unless the activity is ``parallel_only``, and a block i
 held at its time whatever waits after it, so a block inside that time delays the
 request as described above.
 
-``wait_after`` is honored by dispatch only. A planning scheduler raises an error
-when it is given a target that sets it, in a planned run and in rolling replanning.
+The planning schedulers apply ``wait_after`` in a planned run and in rolling
+replanning. A planner begins the request's collection no sooner than each wait after
+the last end, earlier in the plan, of what the wait names: the end of an
+observation's collection for a request or a category, and the end of the block for
+an activity. In a rolling run the ends that were executed or committed before a
+replan are passed to the new plan, including the stretches of a parallel activity
+taken beside observations, so a wait that began before the replan or that runs past
+the horizon of one plan holds in the next. A planner also does not place an
+observation of a named request or category where it would end less than the wait
+before an observation, later in the plan, of the request that waits. The wait
+applies to the start of collection for every request, so a planned request can slew
+and set up during the wait, which dispatch allows only with ``collect_at_opening``.
+A rolling run takes no step of a parallel activity beside an observation of a
+request that waits after it, or where the step would end less than the wait before a
+planned observation of such a request begins collecting. The solver models of the
+MIP and CP-SAT planners do not contain the wait: the observations a model selects
+are placed in its order under the wait, which can leave idle time before a request
+that waits. Where that order leaves a waiting request out, the ``mip_only`` and
+``cp_sat_only`` planners also try it before the first observation of what it waits
+after, and keep the plan that scores higher.
 
 Time budgets
 ^^^^^^^^^^^^
@@ -2110,6 +2137,31 @@ where that is later. Dispatch then does the following:
   at once and collects when it is ready.
 
 A request with ``collect_at_opening`` can set its ``deadline`` equal to its opening.
+
+The planning schedulers reserve the opening of a request with ``collect_at_opening``
+before they place other science, in a planned run and at each replan of a rolling
+run. The planner places one snapshot of the request so that its collection begins at
+its ``earliest_start``, or as soon after it as the activities and contacts already
+reserved allow, and every planner kind then plans the other science around that
+snapshot. An observation placed before it ends on the last step from which the slew
+from its own attitude and the request's setup still finish by the opening, so a
+shorter slew to the request leaves more time for the observation before it. The rest
+of the request's exposure is placed with the other science by merit. The opening is
+reserved for a request whose ``earliest_start`` lies after the start of the plan and
+that has not collected yet. For a request with visit windows the planner reserves one
+visit in each window that opens after the start of the plan and has no visit yet, in
+the order of the windows, and each of those visits begins collecting when its window
+opens. A visit whose window was already open when the plan began, or that could not
+be placed in this step, is placed with the other science, anywhere in its window.
+Where the request is in an observation group whose ``window_start`` is later than
+the request's own ``earliest_start`` or the start of its visit window, or the request
+has no earliest start of its own, the opening the planner reserves is the group's
+``window_start``, as in dispatch. A request in a consecutive group
+is placed as it is without the setting, and a request without the setting is placed
+by merit, which can put it after an observation of higher merit that covers its
+opening. The ``mip_only`` planner gives each observation a whole number of slots
+(``slot_seconds``), so the observation before the request can end earlier than the
+slew to the request requires.
 
 Where dispatch may take a thruster dump before an observation
 (``thruster_dump.before_observation`` or ``before_every_slew``, see :doc:`momentum`),

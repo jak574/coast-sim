@@ -323,7 +323,7 @@ class MipOnlyScheduler(GroupChoices, LocalSearchScheduler):
         self._greedy_timeline = list(self.timeline)
         self.initial_score = self.start_score = 0.0
         self._kept_priority_plan = False
-        best = self._decoded_from_program()
+        best = self._decoded_in_order()
         if best is None:
             # Nothing selected: the fixed activities alone.
             self.score = 0.0
@@ -333,6 +333,79 @@ class MipOnlyScheduler(GroupChoices, LocalSearchScheduler):
         self.score = self._objective(best.final)
         self._set_unplaced(best.final.remaining)
         return self._finish(best.final.timeline)
+
+    def _decoded_in_order(self) -> _Decoded | None:
+        """The plan decoded from the program (see
+        :meth:`_decoded_from_program`), solved again without each request
+        that follows others (``Pointing.observe_after``) and that the
+        decoder left out. The program does not know the order: it can give
+        such a request time that the decoder then leaves empty, because the
+        requests it follows are not observed before it."""
+        requests = self._by_obsid
+        best = self._decoded_from_program()
+        while best is not None:
+            left_out = {
+                obsid
+                for obsid in self._follows
+                if obsid in self._by_obsid
+                and 0.0 < self._initial_remaining[obsid] <= best.final.remaining[obsid]
+            }
+            if not left_out:
+                break
+            self._by_obsid = {
+                obsid: request
+                for obsid, request in self._by_obsid.items()
+                if obsid not in left_out
+            }
+            best = self._decoded_from_program()
+        self._by_obsid = requests
+        return self._decoded_before_sources(best)
+
+    def _decoded_before_sources(self, best: _Decoded | None) -> _Decoded | None:
+        """``best``, or the plan decoded from its sequence with each request
+        that waits (``Pointing.wait_after``) and was left out moved before
+        the first snapshot of what it waits after, where that scores higher.
+        The program does not know the wait: it can order a request less than
+        its wait after another, where the decoder then leaves it out."""
+        if best is None:
+            return None
+        left_out = {
+            obsid
+            for obsid in self._waits
+            if obsid in self._by_obsid
+            and 0.0 < self._initial_remaining[obsid] <= best.final.remaining[obsid]
+        }
+        if not left_out:
+            return best
+        categories = self.config.observation_categories
+        sequence = list(best.sequence)
+        for obsid in sorted(left_out):
+            keys = {wait.key for wait in self._waits[obsid]}
+            first = next(
+                (
+                    k
+                    for k, snapshot in enumerate(sequence)
+                    if ("request", snapshot.obsid) in keys
+                    or ("category", categories.get_category(snapshot.obsid).name)
+                    in keys
+                ),
+                None,
+            )
+            if first is None:
+                continue
+            # Released from the times the program gave them after the source.
+            own = [
+                s.model_copy(update={"release": None})
+                for s in sequence[first:]
+                if s.obsid == obsid
+            ]
+            rest = [s for s in sequence[first:] if s.obsid != obsid]
+            sequence = [*sequence[:first], *own, *rest]
+        trial = self._decode(sequence)
+        if self._objective(trial.final) > self._objective(best.final):
+            self.decoded_scores.append(self._objective(trial.final))
+            return trial
+        return best
 
     def _decoded_from_program(self) -> _Decoded | None:
         """The best plan decoded from the program's selections; None where

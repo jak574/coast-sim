@@ -505,8 +505,40 @@ class RollingHorizonDITL(DITL):
                 continue
             if not self._settled_for(activity, utime):
                 continue
+            if self._kept_for_waiting_request(activity, host, utime):
+                continue
             self._take_parallel_step(activity, host, utime)
             return
+
+    def _kept_for_waiting_request(
+        self, activity: ScheduledActivity, host: PlanEntry, utime: float
+    ) -> bool:
+        """Whether a step of the parallel ``activity`` from ``utime`` is not
+        taken because of a request that waits after it
+        (``Pointing.wait_after``): ``host`` is an observation of such a
+        request, or the step would end less than the wait before a planned
+        observation of one begins collecting. The plan placed that
+        observation by when the activity had last ended."""
+        step_end = utime + self.step_size
+        for target in self.targets:
+            seconds = [
+                wait.seconds
+                for wait in target.wait_after
+                if wait.activity == activity.name
+            ]
+            if not seconds:
+                continue
+            obsid = int(target.obsid)
+            if int(host.obsid) == obsid:
+                return True
+            if any(
+                int(entry.obsid) == obsid
+                and entry.collection_begin is not None
+                and utime < float(entry.collection_begin) < step_end + max(seconds)
+                for entry in self.plan.entries
+            ):
+                return True
+        return False
 
     def _take_parallel_step(
         self, activity: ScheduledActivity, host: PlanEntry, utime: float
@@ -1720,6 +1752,7 @@ class RollingHorizonDITL(DITL):
                 time=max(cutoff, rest_time),
                 attitude=attitude,
                 instrument_last_used=self._instrument_last_used(committed, cutoff),
+                last_ended=self._last_ended(committed),
             )
         # Before the first command, the real ACS may already have an explicit
         # initial pose. With no pending entry, keep the pose it actually holds;
@@ -1728,6 +1761,7 @@ class RollingHorizonDITL(DITL):
             time=cutoff,
             attitude=(float(self.acs.ra), float(self.acs.dec), float(self.acs.roll)),
             instrument_last_used=self._instrument_last_used(committed, cutoff),
+            last_ended=self._last_ended(committed),
         )
 
     def _instrument_last_used(
@@ -1744,6 +1778,35 @@ class RollingHorizonDITL(DITL):
                 continue
             ended = min(float(entry.end), cutoff)
             last[name] = max(last.get(name, ended), ended)
+        return last
+
+    def _last_ended(
+        self, committed: Sequence[PlanEntry]
+    ) -> dict[tuple[str, str | int], float]:
+        """When each request, observation category and scheduled activity
+        last ends among the entries flown and committed, for the requests
+        that wait after it (``Pointing.wait_after``): the end of an
+        observation's collection, of an activity's block and of a stretch
+        of an activity taken beside an observation."""
+        last: dict[tuple[str, str | int], float] = {}
+        if not any(target.wait_after for target in self.targets):
+            return last
+
+        def note(key: tuple[str, str | int], end: float) -> None:
+            last[key] = max(last.get(key, end), end)
+
+        categories = self.config.observation_categories
+        for entry in committed:
+            kind = entry_obstype(entry)
+            if kind == ObsType.ACTIVITY:
+                note(("activity", str(entry.name)), float(entry.end))
+            elif kind in PLAN_SCIENCE_OBSTYPES and entry.collection_end is not None:
+                obsid = int(entry.obsid)
+                end = float(entry.collection_end)
+                note(("request", obsid), end)
+                note(("category", categories.get_category(obsid).name), end)
+            for stretch in entry.parallel_activities:
+                note(("activity", stretch.name), float(stretch.end))
         return last
 
     @property
