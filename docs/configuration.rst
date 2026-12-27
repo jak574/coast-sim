@@ -647,9 +647,9 @@ The :class:`~conops.config.AttitudeControlSystem` defines slew performance and p
     estimated along a slew are those of the same profile. The time reserved before a
     ground-station pass and the idle-safety reserve allow for two rotations of 180
     degrees, each from rest to rest, which is at least as long as any blended slew.
-    The estimates that
-    do not have both rolls still assume a single rotation: the queue's own estimate
-    when it is used without ``QueueDITL`` and the sequential planner's estimate.
+    ``QueueScheduler`` and ``SequentialScheduler`` time their slews with the same
+    slew model. The queue's own estimate, which it uses when it is called with no
+    slew estimator, does not have both rolls and still assumes a single rotation.
 
 * ``stop_at_slew_waypoint`` (bool, default True): Whether a ``SUN_LINE_TWO_LEG`` slew comes to rest at the waypoint between its two legs. With False, the second leg starts before the first has stopped, as described under ``SUN_LINE_TWO_LEG`` above. The other slew algorithms cannot pass a waypoint without stopping, and a configuration that sets False with one of them is rejected.
 * ``slew_constraint`` (ConstraintConfig | None): Optional rust-ephem constraint for slew path planning. When it is set and ``slew_algorithm`` is ``CONSTRAINT_AVOIDING``, this constraint is used in place of the spacecraft's general pointing constraint, so that slewing and science pointing can have different safety margins.
