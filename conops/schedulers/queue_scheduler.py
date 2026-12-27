@@ -104,7 +104,7 @@ class QueueScheduler:
                 )
                 continue
             if isinstance(self.queue, TargetQueue) and isinstance(item, Pointing):
-                self._hold_to_opening(self.queue, item, utime, uend)
+                self._hold_to_opening(self.queue, item, utime)
             duration: float = item.end - item.begin
             # Sanity check: avoid infinite loops on zero/negative-duration items
             if duration <= 0:
@@ -211,28 +211,15 @@ class QueueScheduler:
         return step
 
     @staticmethod
-    def _hold_to_opening(
-        queue: TargetQueue, item: Pointing, utime: float, uend: float
-    ) -> None:
+    def _hold_to_opening(queue: TargetQueue, item: Pointing, utime: float) -> None:
         """Begin the collection of a selection that collects at its opening
         (``Pointing.collect_at_opening``) at the opening, where its slew and
-        setup end before it, as dispatch does. The collection keeps its
-        length where nothing had shortened it and the target stays visible
-        until the later end; otherwise it ends when it did."""
+        setup end before it, as dispatch does. The queue has counted the
+        wait in the selection's end and in the collection it admitted."""
         opening = queue.collection_opening(item, utime)
-        begin, end = item.collection_begin, item.collection_end
-        if opening is None or begin is None or end is None or begin >= opening:
-            return
-        wait = opening - begin
-        item.collection_begin = opening
-        wanted = item.ss_max if item.exptime is None else min(item.exptime, item.ss_max)
-        if (
-            end - begin >= wanted
-            and item.end + wait <= uend
-            and item.visible(opening, item.end + wait)
-        ):
-            item.collection_end = end + wait
-            item.end += wait
+        begin = item.collection_begin
+        if opening is not None and begin is not None and begin < opening:
+            item.collection_begin = min(opening, item.collection_end or opening)
 
     @staticmethod
     def _note_ended(queue: TargetQueue, entry: Pointing) -> None:
